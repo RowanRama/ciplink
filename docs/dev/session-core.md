@@ -15,7 +15,7 @@ work.
 | Topic | Decision |
 |---|---|
 | Threads per driver | One **session thread** (the tickler) that does all I/O, started lazily on the first request, and one **callback thread** that runs every user callback, started lazily on the first callback. |
-| Protocol state | Stays in a `Mutex<P>` inside the session. Only the session thread does I/O with it. Other threads lock it for accessors that do no I/O (`tags()`, `connection_size()`, ...); these wait for the request in flight, a background reconnect included. `connected()` and `target_connected()` read the connection's atomic flags instead and never wait. |
+| Protocol state | Stays in a `Mutex<P>` inside the session. Only the session thread does I/O with it. Accessors that do no I/O (`tags()`, `connection_size()`, `name()`, ...) read `Protocol::Facts`, a snapshot the session publishes (under the state lock) after every unit of work and after `Session::update`, so they never wait for the request in flight, a background reconnect included. A few Logix accessors (`tags_py`, `data_types_py`, `aoi_probe`, `share_tags_from`) still lock the state. `connected()` and `target_connected()` read the connection's atomic flags and never wait. |
 | Packing across callers | When the session thread takes work, it takes **every read at the head of the queue up to the first non-read** and issues them as one `read` of the merged tag list. The first caller's list goes in unchanged, so a caller alone sends exactly today's bytes. A tag asked for by two callers is read once. |
 | Writes | Never merged and never reordered. A write, a closure or an open is a barrier: reads queued behind it wait for it. |
 | Everything else | Runs as a closure `FnOnce(&mut P) -> Result<R>` on the session thread, so today's code is unchanged. |
@@ -151,8 +151,9 @@ pub enum ConnectionEvent {
     Connected,
     /// An open link was lost; `error` is what failed (the request's CommError, or the keep-alive's).
     Disconnected { error: Error },
-    /// Reconnect attempt `attempt` (1, 2, ...) is due after `delay`.
-    Reconnecting { attempt: u32, delay: Duration },
+    /// Reconnect attempt `attempt` (1, 2, ...) is due after `delay`; `cause` is the loss (attempt 1) or the previous
+    /// attempt's failure (`CommError("reconnect refused by the target")` for Ok(false)).
+    Reconnecting { attempt: u32, delay: Duration, cause: Error },
 }
 
 /// The connection-state callback.

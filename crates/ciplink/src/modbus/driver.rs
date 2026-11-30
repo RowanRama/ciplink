@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::address::{Area, Target, WordOrder, resolve};
@@ -165,9 +165,20 @@ pub(crate) struct Modbus {
     last_io: Instant,
     /// RTU: drain stale input before the next request.
     drain: bool,
+    /// The reply timeout in nanoseconds, shared with the driver so its accessors never wait for I/O.
+    timeout: Arc<AtomicU64>,
+}
+
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl Modbus {
+    /// The reply timeout (`ModbusDriver::set_socket_timeout` changes it between requests).
+    fn socket_timeout(&self) -> Duration {
+        Duration::from_nanos(self.timeout.load(Ordering::Relaxed))
+    }
+
     fn set_link(&mut self, link: Option<Box<dyn Link>>) {
         self.opened.store(link.is_some(), Ordering::SeqCst);
         self.link = link;
@@ -227,7 +238,7 @@ impl Modbus {
         result.map_err(|error| match error {
             LinkError::Timeout => Error::comm(format!(
                 "no reply from unit {unit} within {}",
-                seconds(self.options.socket_timeout)
+                seconds(self.socket_timeout())
             )),
             LinkError::BadFrame(message) => Error::comm(message),
             LinkError::Broken(message) => {
@@ -240,7 +251,7 @@ impl Modbus {
     fn tcp_transact(&mut self, unit: u8, request: &[u8]) -> Result<Vec<u8>, LinkError> {
         self.transaction = self.transaction.wrapping_add(1);
         let id = self.transaction;
-        let timeout = self.options.socket_timeout;
+        let timeout = self.socket_timeout();
         let result = (|| {
             let link = self
                 .link
@@ -275,7 +286,7 @@ impl Modbus {
     /// After a failed request: reads and discards input until the line has been silent for
     /// max(t3.5, socket_timeout / 4), so a slightly late reply is gone before the next request.
     fn drain_input(&mut self) -> Result<(), LinkError> {
-        let quiet = self.t35().max(self.options.socket_timeout / 4);
+        let quiet = self.t35().max(self.socket_timeout() / 4);
         let Some(link) = self.link.as_deref_mut() else {
             return Ok(());
         };
@@ -306,7 +317,7 @@ impl Modbus {
             std::thread::sleep(wait);
         }
         let frame = rtu_frame(unit, request);
-        let timeout = self.options.socket_timeout + self.wire_time(frame.len() + RTU_MAX);
+        let timeout = self.socket_timeout() + self.wire_time(frame.len() + RTU_MAX);
         let link = self
             .link
             .as_deref_mut()
@@ -684,9 +695,17 @@ fn gather(data: &[(Block, Data)], k: usize, target: &Target) -> Option<Value> {
 }
 
 impl Protocol for Modbus {
+    type Facts = ();
+
+    fn facts(&self, _: Option<&()>) {}
+
+    fn endpoint(&self) -> String {
+        self.endpoint.to_string()
+    }
+
     fn open(&mut self) -> Result<bool> {
         self.set_link(None);
-        let link = (self.connector)(&self.endpoint, self.options.socket_timeout)?;
+        let link = (self.connector)(&self.endpoint, self.socket_timeout())?;
         self.set_link(Some(link));
         self.last_io = Instant::now();
         Ok(true)
@@ -767,6 +786,8 @@ pub struct ModbusDriver {
     session: Session<Modbus>,
     map: Arc<TagMap>,
     opened: Arc<AtomicBool>,
+    /// The reply timeout in nanoseconds, shared with the session's state.
+    timeout: Arc<AtomicU64>,
     name: String,
 }
 
@@ -821,6 +842,7 @@ impl ModbusDriver {
                 .map_err(|e| Error::request(format!("keep_alive_address: {}", e.message)))?;
         }
         let opened = Arc::new(AtomicBool::new(false));
+        let timeout = Arc::new(AtomicU64::new(nanos(options.socket_timeout)));
         let name = match &endpoint {
             Endpoint::Rtu { .. } => format!("{endpoint}&unit={unit}"),
             _ => format!("{endpoint}?unit={unit}"),
@@ -836,11 +858,13 @@ impl ModbusDriver {
             transaction: 0,
             last_io: Instant::now(),
             drain: false,
+            timeout: Arc::clone(&timeout),
         };
         Ok(ModbusDriver {
             session: Session::new(state, session),
             map,
             opened,
+            timeout,
             name,
         })
     }
@@ -918,17 +942,17 @@ impl ModbusDriver {
         self.session.subscribe(tags, options)
     }
 
-    /// The reply timeout.
+    /// The reply timeout. Never waits for I/O.
     pub fn socket_timeout(&self) -> Duration {
-        self.session.lock().options.socket_timeout
+        Duration::from_nanos(self.timeout.load(Ordering::Relaxed))
     }
 
-    /// Sets the reply timeout (more than zero).
+    /// Sets the reply timeout (more than zero) of the next requests. Never waits for I/O.
     pub fn set_socket_timeout(&self, timeout: Duration) -> Result<()> {
         if timeout.is_zero() {
             return Err(Error::request("socket_timeout must be more than zero"));
         }
-        self.session.lock().options.socket_timeout = timeout;
+        self.timeout.store(nanos(timeout), Ordering::Relaxed);
         Ok(())
     }
 

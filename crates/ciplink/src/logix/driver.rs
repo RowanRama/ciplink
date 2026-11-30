@@ -2242,7 +2242,70 @@ pub struct LogixDriver {
     link: Arc<LinkFlags>,
 }
 
+/// What [`LogixDriver`]'s accessors read without waiting for the request in flight: published by the session
+/// after every request (and by the setters), so they never wait for I/O such as a reconnect or an upload.
+pub(crate) struct LogixFacts {
+    connection_size: u16,
+    socket_timeout: Option<Duration>,
+    info: Info,
+    micro800: bool,
+    use_instance_ids: bool,
+    tag_table_version: Option<TagTableVersion>,
+    /// `definitions` at the time `tags`, `data_types` and `probes` were taken.
+    definitions: u64,
+    tags_generation: u64,
+    tags: Arc<IndexMap<String, TagDef>>,
+    data_types: Arc<IndexMap<Option<String>, Arc<DataType>>>,
+    probes: Arc<Vec<(Arc<DataType>, AoiProbe)>>,
+}
+
 impl Protocol for Logix {
+    type Facts = LogixFacts;
+
+    /// The tag definitions are copied only when they changed since `previous`.
+    fn facts(&self, previous: Option<&LogixFacts>) -> LogixFacts {
+        let definitions = self.definitions.load(Ordering::Acquire);
+        let (tags, data_types, probes) = match previous {
+            Some(p)
+                if p.definitions == definitions && p.tags_generation == self.tags_generation =>
+            {
+                (
+                    Arc::clone(&p.tags),
+                    Arc::clone(&p.data_types),
+                    Arc::clone(&p.probes),
+                )
+            }
+            _ => (
+                Arc::new(self.tags.clone()),
+                Arc::new(self.data_types.clone()),
+                Arc::new(
+                    self.aoi_applied
+                        .0
+                        .values()
+                        .map(|(dt, probe)| (Arc::clone(dt), probe.clone()))
+                        .collect(),
+                ),
+            ),
+        };
+        LogixFacts {
+            connection_size: self.conn.connection_size(),
+            socket_timeout: self.conn.socket_timeout(),
+            info: self.info.clone(),
+            micro800: self.micro800,
+            use_instance_ids: self.use_instance_ids,
+            tag_table_version: self.tag_table_version,
+            definitions,
+            tags_generation: self.tags_generation,
+            tags,
+            data_types,
+            probes,
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("{}:{}", self.conn.host(), self.conn.port())
+    }
+
     fn open(&mut self) -> Result<bool> {
         Logix::open(self)
     }
@@ -2389,24 +2452,26 @@ impl LogixDriver {
         self.session.subscribe(tags, options)
     }
 
-    /// Maximum connected message size.
+    /// Maximum connected message size. Never waits for I/O.
     pub fn connection_size(&self) -> u16 {
-        self.lock().conn.connection_size()
+        self.session.facts().connection_size
     }
 
     /// Sets the connection size used by the next Forward Open.
     pub fn set_connection_size(&self, size: u16) -> Result<()> {
-        self.lock().conn.set_connection_size(size)
+        self.session
+            .update(|state| state.conn.set_connection_size(size))
     }
 
-    /// The socket timeout.
+    /// The socket timeout. Never waits for I/O.
     pub fn socket_timeout(&self) -> Option<Duration> {
-        self.lock().conn.socket_timeout()
+        self.session.facts().socket_timeout
     }
 
     /// Sets the socket timeout.
     pub fn set_socket_timeout(&self, timeout: Option<Duration>) -> Result<()> {
-        self.lock().conn.set_socket_timeout(timeout)
+        self.session
+            .update(|state| state.conn.set_socket_timeout(timeout))
     }
 
     /// Sends a generic CIP message.
@@ -2517,35 +2582,40 @@ impl LogixDriver {
         self.run(Logix::get_plc_name)
     }
 
-    /// The program name read on connect, None before.
+    /// The program name read on connect, None before. Never waits for I/O.
     pub fn name(&self) -> Option<String> {
-        self.lock().info.str("name").map(str::to_owned)
+        self.session.facts().info.str("name").map(str::to_owned)
     }
 
-    /// The controller's major revision, 0 if not known.
+    /// The controller's major revision, 0 if not known. Never waits for I/O.
     pub fn revision_major(&self) -> u32 {
-        self.lock().revision_major()
+        self.session
+            .facts()
+            .info
+            .revision("major")
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0)
     }
 
-    /// True if the target is a Micro800.
+    /// True if the target is a Micro800. Never waits for I/O.
     pub fn micro800(&self) -> bool {
-        self.lock().micro800
+        self.session.facts().micro800
     }
 
-    /// True if tags are requested by symbol instance ID.
+    /// True if tags are requested by symbol instance ID. Never waits for I/O.
     pub fn use_instance_ids(&self) -> bool {
-        self.lock().use_instance_ids
+        self.session.facts().use_instance_ids
     }
 
     /// Turns requests by instance ID on or off (Python's `_cfg["use_instance_ids"]`, for tests and tools).
     #[doc(hidden)]
     pub fn set_use_instance_ids(&self, on: bool) {
-        self.lock().use_instance_ids = on;
+        self.session.update(|state| state.use_instance_ids = on);
     }
 
-    /// The tag table version the tag definitions were loaded at, None if unknown.
+    /// The tag table version the tag definitions were loaded at, None if unknown. Never waits for I/O.
     pub fn tag_table_version(&self) -> Option<TagTableVersion> {
-        self.lock().tag_table_version
+        self.session.facts().tag_table_version
     }
 
     /// Reads the PLC clock: the value is `{"microseconds": us since 1970 UTC}` (see
@@ -2671,18 +2741,19 @@ impl LogixDriver {
         })
     }
 
-    /// The tag definitions by name.
+    /// The tag definitions by name, as of the latest request. Never waits for I/O.
     pub fn tags(&self) -> IndexMap<String, TagDef> {
-        self.lock().tags.clone()
+        IndexMap::clone(&self.session.facts().tags)
     }
 
     /// Replaces the tag definitions, e.g. with another connection's to the same controller (their version is
     /// unknown, so the next checked read or write loads them again).
     pub fn set_tags(&self, tags: IndexMap<String, TagDef>) {
-        let mut state = self.lock();
-        state.tags = tags;
-        state.tags_generation += 1;
-        state.definitions_changed();
+        self.session.update(|state| {
+            state.tags = tags;
+            state.tags_generation += 1;
+            state.definitions_changed();
+        });
     }
 
     /// Shares the tag definitions of another connection to the same controller (Python's
@@ -2703,12 +2774,13 @@ impl LogixDriver {
             }
             (from.tags.clone(), probes)
         };
-        let mut state = self.lock();
-        state.tags = tags;
-        state.tags_generation += 1;
-        state.aoi_applied.0.extend(probes.0);
-        state.aoi_applied.prune();
-        state.definitions_changed();
+        self.session.update(|state| {
+            state.tags = tags;
+            state.tags_generation += 1;
+            state.aoi_applied.0.extend(probes.0);
+            state.aoi_applied.prune();
+            state.definitions_changed();
+        });
     }
 
     /// A number that changes whenever the tag definitions, the data types or their AOI probes change (an
@@ -2725,38 +2797,34 @@ impl LogixDriver {
     }
 
     /// [`definitions`](Self::definitions) with only the tags after the first `count`, when the tag definitions
-    /// are still those of `tags_generation` (lazy loads only add tags at the end); else all of them.
+    /// are still those of `tags_generation` (lazy loads only add tags at the end); else all of them. As of the
+    /// latest request: never waits for I/O.
     pub fn definitions_since(&self, tags_generation: u64, count: usize) -> Definitions {
-        let state = self.lock();
-        let from = if state.tags_generation == tags_generation && count <= state.tags.len() {
+        let facts = self.session.facts();
+        let from = if facts.tags_generation == tags_generation && count <= facts.tags.len() {
             count
         } else {
             0
         };
-        let tags = state
+        let tags = facts
             .tags
             .get_range(from..)
             .map_or_else(IndexMap::new, |new| {
                 new.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
             });
         Definitions {
-            version: state.definitions.load(Ordering::Acquire),
-            tags_generation: state.tags_generation,
+            version: facts.definitions,
+            tags_generation: facts.tags_generation,
             tags_from: from,
             tags,
-            data_types: state.data_types.clone(),
-            probes: state
-                .aoi_applied
-                .0
-                .values()
-                .map(|(dt, probe)| (Arc::clone(dt), probe.clone()))
-                .collect(),
+            data_types: IndexMap::clone(&facts.data_types),
+            probes: Vec::clone(&facts.probes),
         }
     }
 
-    /// The structure data types by name.
+    /// The structure data types by name, as of the latest request. Never waits for I/O.
     pub fn data_types(&self) -> IndexMap<Option<String>, Arc<DataType>> {
-        self.lock().data_types.clone()
+        IndexMap::clone(&self.session.facts().data_types)
     }
 
     /// The AOI probe of a data type, None if it is not an AOI or was not probed.
@@ -2782,9 +2850,9 @@ impl LogixDriver {
         PyObj::List(tags.iter().map(|tag| state.tag_py(tag)).collect())
     }
 
-    /// `info` as the Python driver's dict (`status` as a list of its two bytes).
+    /// `info` as the Python driver's dict (`status` as a list of its two bytes). Never waits for I/O.
     pub fn info_py(&self) -> PyObj {
-        self.lock().info.to_py()
+        self.session.facts().info.to_py()
     }
 
     /// Moves the driver's clock (the reload backoff) forward, for tests.
@@ -2796,9 +2864,10 @@ impl LogixDriver {
 }
 
 impl fmt::Display for LogixDriver {
+    /// Never waits for I/O.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = self.lock();
-        let info = &state.info;
+        let facts = self.session.facts();
+        let info = &facts.info;
         let revision = |part| info.revision(part).unwrap_or(-1);
         write!(
             f,

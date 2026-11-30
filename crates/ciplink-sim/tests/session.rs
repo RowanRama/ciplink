@@ -47,6 +47,7 @@ fn reconnecting(min_ms: u64, max_ms: u64) -> SessionOptions {
         reconnect_min: Duration::from_millis(min_ms),
         reconnect_max: Duration::from_millis(max_ms),
         keep_alive: None,
+        ..SessionOptions::default()
     }
 }
 
@@ -274,8 +275,13 @@ fn logix_reconnects_after_close_connections() {
     let mut delays = Vec::new();
     loop {
         match rx.recv_timeout(WAIT).unwrap() {
-            ConnectionEvent::Reconnecting { attempt, delay } => {
+            ConnectionEvent::Reconnecting {
+                attempt,
+                delay,
+                cause,
+            } => {
                 assert_eq!(attempt as usize, delays.len() + 1);
+                assert!(matches!(cause, Error::Comm(_)), "{cause:?}");
                 delays.push(delay);
             }
             ConnectionEvent::Connected => break,

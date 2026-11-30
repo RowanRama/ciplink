@@ -294,6 +294,15 @@ pub(crate) struct Slc {
 }
 
 impl Protocol for Slc {
+    type Facts = ();
+
+    fn facts(&self, _: Option<&()>) {}
+
+    fn endpoint(&self) -> String {
+        let conn = self.cip.lock();
+        format!("{}:{}", conn.host(), conn.port())
+    }
+
     fn open(&mut self) -> Result<bool> {
         self.cip.open() // a session only, as before sessions
     }

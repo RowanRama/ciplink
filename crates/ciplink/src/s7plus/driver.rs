@@ -563,7 +563,33 @@ fn failed(tag: &str, error: TagError) -> TagResult {
     }
 }
 
+/// What [`S7PlusDriver`]'s accessors read without waiting for the request in flight (a browse, a reconnect):
+/// published by the session after every request.
+pub(crate) struct S7PlusFacts {
+    tree: Option<Arc<SymbolTree>>,
+    tree_generation: u64,
+    name: Option<String>,
+    firmware: Option<String>,
+    socket_timeout: Option<Duration>,
+}
+
 impl Protocol for S7Plus {
+    type Facts = S7PlusFacts;
+
+    fn facts(&self, _: Option<&S7PlusFacts>) -> S7PlusFacts {
+        S7PlusFacts {
+            tree: self.tree.clone(),
+            tree_generation: self.tree_generation,
+            name: self.info.name.clone(),
+            firmware: self.info.firmware.clone(),
+            socket_timeout: self.options.socket_timeout,
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
     fn open(&mut self) -> Result<bool> {
         if self.link.is_some() {
             return Ok(true);
@@ -773,10 +799,10 @@ impl S7PlusDriver {
     }
 
     /// Top-level tags: every data block and every PLC tag of the I, Q and M areas, in browse order. Empty
-    /// before the first browse. Waits for the request in flight; no I/O.
+    /// before the first browse. As of the latest request: never waits for I/O (a browse or a reconnect).
     pub fn tags(&self) -> IndexMap<String, S7Tag> {
         self.session
-            .lock()
+            .facts()
             .tree
             .as_ref()
             .map(|t| t.tags())
@@ -784,9 +810,10 @@ impl S7PlusDriver {
     }
 
     /// The structure types the tags use (UDTs, STRUCT members, FB interfaces, system types), by type name.
+    /// Never waits for I/O.
     pub fn data_types(&self) -> IndexMap<String, S7Type> {
         self.session
-            .lock()
+            .facts()
             .tree
             .as_ref()
             .map(|t| t.data_types())
@@ -822,9 +849,9 @@ impl S7PlusDriver {
     }
 
     /// The number of browses whose result differed (0 before the first browse); a change means the tags or
-    /// types changed. No I/O.
+    /// types changed. Never waits for I/O.
     pub fn tags_version(&self) -> u64 {
-        self.session.lock().tree_generation
+        self.session.facts().tree_generation
     }
 
     /// CPU name, order number, serial number, hardware and firmware versions, TIA version, project name and
@@ -833,9 +860,9 @@ impl S7PlusDriver {
         self.run(S7Plus::plc_info)
     }
 
-    /// The PLC (station) name read at open; None before.
+    /// The PLC (station) name read at open; None before. Never waits for I/O.
     pub fn name(&self) -> Option<String> {
-        self.session.lock().info.name.clone()
+        self.session.facts().name.clone()
     }
 
     /// `"AB:CD:..."` of the certificate presented at the latest handshake (accepted or refused by the pin),
@@ -848,9 +875,9 @@ impl S7PlusDriver {
             .map(tls::format_fingerprint)
     }
 
-    /// The socket timeout.
+    /// The socket timeout. Never waits for I/O.
     pub fn socket_timeout(&self) -> Option<Duration> {
-        self.session.lock().options.socket_timeout
+        self.session.facts().socket_timeout
     }
 
     /// Sets the socket timeout, of the open link too.
@@ -866,15 +893,16 @@ impl S7PlusDriver {
 }
 
 impl fmt::Display for S7PlusDriver {
+    /// Never waits for I/O.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = self.session.lock();
+        let facts = self.session.facts();
         write!(
             f,
             "S7PlusDriver({}:{}, {}, {})",
             self.host,
             self.port,
-            state.info.name.as_deref().unwrap_or("None"),
-            state.info.firmware.as_deref().unwrap_or("None")
+            facts.name.as_deref().unwrap_or("None"),
+            facts.firmware.as_deref().unwrap_or("None")
         )
     }
 }
@@ -1129,6 +1157,53 @@ mod tests {
             message.contains(&format!("{LID_MISSING:016X}")),
             "{message}"
         );
+    }
+
+    #[test]
+    fn accessors_answer_while_a_browse_is_in_flight() {
+        let plc = FakePlc::start();
+        let d = Arc::new(driver(&plc, SessionOptions::off(), None));
+        d.open().expect("open");
+        let tags = d.tags();
+        assert!(!tags.is_empty());
+        let (arrived_tx, arrived) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        plc.lock().hold_explore = Some((arrived_tx, release_rx));
+        let browsing = {
+            let d = Arc::clone(&d);
+            std::thread::spawn(move || d.refresh_tags())
+        };
+        arrived
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the browse is held");
+        // the session thread holds the state in the browse: every accessor still answers
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let d = Arc::clone(&d);
+            std::thread::spawn(move || {
+                let _ = tx.send((
+                    d.tags().len(),
+                    d.data_types().len(),
+                    d.tags_version(),
+                    d.name(),
+                    d.socket_timeout(),
+                    d.to_string(),
+                ));
+            });
+        }
+        let (count, _, version, _, timeout, text) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("accessors did not wait for the browse");
+        assert_eq!(count, tags.len());
+        assert_eq!(version, d.tags_version());
+        assert_eq!(timeout, Some(Duration::from_secs(5)));
+        assert!(text.starts_with("S7PlusDriver(127.0.0.1:"), "{text}");
+        release.send(()).expect("release");
+        assert!(
+            !browsing.join().expect("join").expect("browse"),
+            "unchanged"
+        );
+        d.close().expect("close");
     }
 
     #[test]
