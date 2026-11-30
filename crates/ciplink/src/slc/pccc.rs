@@ -859,21 +859,7 @@ pub fn request_status(raw: &[u8]) -> Option<String> {
 
 /// `PCCC_ERROR_CODE` text of a PCCC status byte.
 pub fn pccc_error_text(status: u8) -> Option<&'static str> {
-    Some(match status {
-        0x10 => {
-            "Illegal Command or Format, Address may not exist or not enough elements in data file"
-        }
-        0x20 => "PLC Has a Problem and Will Not Communicate",
-        0x30 => "Remote Node Host is Missing, Disconnected, or Shut Down",
-        0x40 => "Host Could Not Complete Function Due To Hardware Fault",
-        0x50 => "Addressing problem or Memory Protect Rungs",
-        0x60 => "Function not allows due to command protection selection",
-        0x70 => "Processor is in Program mode",
-        0x80 => "Compatibility mode file missing or communication zone problem",
-        0x90 => "Remote node cannot buffer command",
-        0xF0 => "Error code in EXT STS Byte",
-        _ => return None,
-    })
+    crate::status::pccc_error_text(status.into())
 }
 
 // --- diagnostics, data log, file directory ---
