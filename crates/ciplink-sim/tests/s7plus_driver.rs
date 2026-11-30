@@ -928,3 +928,119 @@ fn failed_items_with_a_negative_return_value_keep_the_link() {
     assert!(d.connected());
     d.close().expect("close");
 }
+
+/// FBs, a large array of structures and comments (all names invented).
+const PROGRAM: &str = r#"{"s7plus": {
+  "max_read": 5,
+  "max_struct_array_bytes": 40,
+  "types": {"Part": {"members": {"Weight": "REAL", "Count": "DINT"}}},
+  "fbs": {
+    "Valve": {"members": {"Open": "BOOL", "Position": "REAL"}},
+    "Pump": {"members": {
+      "Speed": "INT",
+      "Inlet": "Valve",
+      "Last": "Part",
+      "Stamp": "DTL"}}},
+  "dbs": [{"name": "Plant", "number": 3, "comment": "Pumps of line 1", "members": {
+    "Pump1": "Pump",
+    "Parts": "ARRAY[1..12] OF Part",
+    "Few": "ARRAY[0..1] OF Part"}}]
+}}"#;
+
+#[test]
+fn a_large_array_of_structures_is_read_element_by_element() {
+    let (sim, server) = start(PROGRAM);
+    sim.set_value("Plant.Parts[12].Count", &json!(12))
+        .expect("set");
+    sim.set_value("Plant.Parts[1].Weight", &json!(0.5))
+        .expect("set");
+    sim.set_value("Plant.Few[1].Count", &json!(7)).expect("set");
+    let d = open(&server);
+    sim.record(true);
+    let r = d.read(&["Plant.Parts", "Plant.Few"]).expect("read");
+    let Some(Value::Array(parts)) = &r[0].value else {
+        panic!("Parts: {:?}", r[0].error)
+    };
+    assert_eq!(parts.len(), 12);
+    let Value::Struct(first) = &parts[0] else {
+        panic!("a struct")
+    };
+    assert_eq!(first["Weight"], Value::Real(0.5));
+    let Value::Struct(last) = &parts[11] else {
+        panic!("a struct")
+    };
+    assert_eq!(last["Count"], Value::DInt(12));
+    assert!(
+        r[0].data_type
+            .as_deref()
+            .is_some_and(|t| t.ends_with("[12]"))
+    );
+    // the small array came whole in the first request
+    let Some(Value::Array(few)) = &r[1].value else {
+        panic!("Few: {:?}", r[1].error)
+    };
+    assert_eq!(few.len(), 2);
+    // one request with both, then the 12 elements in requests of the PLC's max_read (5)
+    let sizes: Vec<u32> = requests(&sim, function::GET_MULTI_VARIABLES)
+        .iter()
+        .map(|p| item_count(p))
+        .collect();
+    assert_eq!(sizes, vec![2, 5, 5, 2]);
+    // an element that fails fails the array, with the element named
+    sim.inject(S7PlusFault::ItemError {
+        tag: "Plant.Parts[3]".into(),
+        code: 0x8104_8800_0000_FF80,
+    });
+    let r = d.read(&["Plant.Parts"]).expect("read");
+    let e = r[0].error.as_ref().expect("an error");
+    assert_eq!(e.kind, ErrorKind::Device);
+    assert!(e.message.contains("Plant.Parts[3]"), "{}", e.message);
+    d.close().expect("close");
+}
+
+#[test]
+fn an_fb_instance_reads_as_a_structure_of_its_members() {
+    let (sim, server) = start(PROGRAM);
+    sim.set_value("Plant.Pump1.Inlet.Open", &json!(true))
+        .expect("set");
+    sim.set_value("Plant.Pump1.Inlet.Position", &json!(12.5))
+        .expect("set");
+    sim.set_value("Plant.Pump1.Speed", &json!(1450))
+        .expect("set");
+    sim.set_value("Plant.Pump1.Stamp", &json!("2026-11-18T16:34:46.1"))
+        .expect("set");
+    let d = open(&server);
+    assert_eq!(value(&d, "Plant.Pump1.Speed"), Value::Int(1450));
+    let r = d.read(&["Plant.Pump1"]).expect("read").remove(0);
+    let Some(Value::Struct(pump)) = r.value else {
+        panic!("Pump1: {:?} {:?}", r.value, r.error)
+    };
+    assert_eq!(
+        pump.keys().collect::<Vec<_>>(),
+        vec!["Speed", "Inlet", "Last", "Stamp"]
+    );
+    assert_eq!(pump["Speed"], Value::Int(1450));
+    let Value::Struct(inlet) = &pump["Inlet"] else {
+        panic!("a nested FB instance is a struct too")
+    };
+    assert_eq!(inlet["Open"], Value::Bool(true));
+    assert_eq!(inlet["Position"], Value::Real(12.5));
+    let Value::Struct(last) = &pump["Last"] else {
+        panic!("a UDT member is a struct")
+    };
+    assert_eq!(last["Count"], Value::DInt(0));
+    assert_eq!(pump["Stamp"], s("2026-11-18T16:34:46.100000000"));
+    // a member that fails fails the instance, with the member named
+    sim.inject(S7PlusFault::ItemError {
+        tag: "Plant.Pump1.Inlet.Position".into(),
+        code: 0x8104_8800_0000_FF80,
+    });
+    let r = d.read(&["Plant.Pump1"]).expect("read").remove(0);
+    let e = r.error.expect("an error");
+    assert!(
+        e.message.contains("Plant.Pump1.Inlet.Position"),
+        "{}",
+        e.message
+    );
+    d.close().expect("close");
+}

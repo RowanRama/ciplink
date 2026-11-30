@@ -44,6 +44,11 @@ impl Layout {
         matches!(self.kind, 5 | 12 | 15)
     }
 
+    /// An FB or SFB instance (offset-info type 15).
+    pub fn is_fb_instance(&self) -> bool {
+        self.kind == 15
+    }
+
     /// An array of structures or FB instances.
     pub fn is_struct_array(&self) -> bool {
         matches!(self.kind, 0 | 6 | 7 | 13 | 14)

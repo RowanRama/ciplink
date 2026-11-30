@@ -176,6 +176,123 @@ fn session_firmware(version: &[u8]) -> Option<String> {
     text.rsplit(';').next().map(str::to_string)
 }
 
+/// Low 16 bits of the item error a CPU gives for a whole array of structures it will not send in one piece,
+/// while its elements read (spec 11.6).
+const TOO_LARGE: i16 = -47;
+/// FB instances inside FB instances are read member by member this deep at most.
+const MAX_FB_DEPTH: usize = 8;
+
+/// Why an item, or a part of a name read in pieces, failed: its item error and where below the name
+/// (`.Member`, `[3]`, empty for the name itself).
+#[derive(Clone, Debug)]
+struct Failure {
+    code: u64,
+    at: String,
+}
+
+impl Failure {
+    fn new(code: u64) -> Self {
+        Failure {
+            code,
+            at: String::new(),
+        }
+    }
+
+    /// The same failure seen one step up, from the part `step` names.
+    fn at(self, step: &str) -> Self {
+        Failure {
+            code: self.code,
+            at: format!("{step}{}", self.at),
+        }
+    }
+
+    fn error(&self, tag: &str) -> TagError {
+        let mut e = item_error(self.code);
+        if !self.at.is_empty() {
+            e.message = format!("{tag}{}: {}", self.at, e.message);
+        }
+        e
+    }
+}
+
+/// One item's value and data type, or why it failed.
+type ItemRead = std::result::Result<(Value, String), Failure>;
+
+/// What a name reads: one item, or the members of an FB instance read one by one and assembled into a structure
+/// by member name (a whole FB instance comes back as a structure of numbered elements, spec 13.5 offset-info
+/// type 15 and the bench notes).
+enum Plan {
+    Item(Address),
+    Members {
+        data_type: String,
+        members: Vec<(String, Plan)>,
+    },
+}
+
+impl Plan {
+    fn new(tree: &SymbolTree, a: Address, depth: usize) -> Plan {
+        if a.leaf.layout.is_fb_instance()
+            && !a.element
+            && depth < MAX_FB_DEPTH
+            && let Some(members) = tree.members_of(&a)
+        {
+            return Plan::Members {
+                data_type: tree.data_type(&a),
+                members: members
+                    .into_iter()
+                    .map(|(name, m)| (name, Plan::new(tree, m, depth + 1)))
+                    .collect(),
+            };
+        }
+        Plan::Item(a)
+    }
+
+    /// The items to read, in the order `assemble` takes their results.
+    fn addresses(&self, out: &mut Vec<Address>) {
+        match self {
+            Plan::Item(a) => out.push(a.clone()),
+            Plan::Members { members, .. } => {
+                for (_, plan) in members {
+                    plan.addresses(out);
+                }
+            }
+        }
+    }
+
+    fn data_type(&self, tree: &SymbolTree) -> String {
+        match self {
+            Plan::Item(a) => tree.data_type(a),
+            Plan::Members { data_type, .. } => data_type.clone(),
+        }
+    }
+
+    /// The value from the results of `addresses`, in order. A failed member fails the whole name.
+    fn assemble(&self, reads: &mut impl Iterator<Item = ItemRead>) -> ItemRead {
+        match self {
+            // read_addresses returns one result per address, so this always has one
+            Plan::Item(_) => reads.next().unwrap_or_else(|| Err(Failure::new(0))),
+            Plan::Members { data_type, members } => {
+                let mut values = IndexMap::new();
+                let mut failure = None;
+                for (name, plan) in members {
+                    match plan.assemble(reads) {
+                        Ok((value, _)) => {
+                            values.insert(name.clone(), value);
+                        }
+                        Err(f) => {
+                            failure.get_or_insert(f.at(&format!(".{name}")));
+                        }
+                    }
+                }
+                match failure {
+                    Some(f) => Err(f),
+                    None => Ok((Value::Struct(values), data_type.clone())),
+                }
+            }
+        }
+    }
+}
+
 /// The S7comm-plus driver's state: the link, the symbol tree and what `open` read.
 pub(crate) struct S7Plus {
     host: String,
@@ -404,41 +521,120 @@ impl S7Plus {
         }
     }
 
-    /// Reads resolved items in requests of at most `max_read`; results go to `out` by position. Returns the
-    /// positions whose item error means the program changed.
-    fn read_items(
+    /// Reads `addresses` in requests of at most `max_read`, one result per address in order. A whole array of
+    /// structures the PLC refuses as too large (item error -47, spec 11.6) is read element by element and
+    /// assembled.
+    fn read_addresses(
+        &mut self,
+        tree: &SymbolTree,
+        addresses: &[Address],
+    ) -> Result<Vec<ItemRead>> {
+        let mut reads: Vec<Option<ItemRead>> = vec![None; addresses.len()];
+        let limit = self.max_read.max(1);
+        for (k, chunk) in addresses.chunks(limit).enumerate() {
+            let items: Vec<ItemAddress> = chunk.iter().map(|a| a.item.clone()).collect();
+            let reply = self.io(|l| l.get_multi(&items))?;
+            for (n, v) in reply.values {
+                let i = self.reply_index(chunk.len(), n)?;
+                reads[k * limit + i] = Some(Ok(values::decode(tree, &chunk[i], &v)));
+            }
+            for (n, code) in reply.errors {
+                let i = self.reply_index(chunk.len(), n)?;
+                reads[k * limit + i] = Some(Err(Failure::new(code)));
+            }
+        }
+        let refused: Vec<usize> = (0..addresses.len())
+            .filter(|&i| {
+                let a = &addresses[i];
+                matches!(&reads[i], Some(Err(f)) if error_code(f.code) == TOO_LARGE)
+                    && a.leaf.layout.is_struct_array()
+                    && a.leaf.layout.counts.len() == 1
+                    && !a.element
+            })
+            .collect();
+        if !refused.is_empty() {
+            let elements: Vec<Address> = refused
+                .iter()
+                .flat_map(|&i| {
+                    let a = &addresses[i];
+                    (0..a.leaf.layout.total()).map(move |e| tree.element_of(a, e as u32))
+                })
+                .collect();
+            log::debug!(
+                "S7comm-plus: {} arrays of structures refused whole, reading their {} elements",
+                refused.len(),
+                elements.len()
+            );
+            let mut element_reads = self.read_addresses(tree, &elements)?.into_iter();
+            for i in refused {
+                let a = &addresses[i];
+                let low = i64::from(a.leaf.layout.lower.first().copied().unwrap_or(0));
+                let mut values = Vec::new();
+                let mut failure = None;
+                for e in 0..a.leaf.layout.total() {
+                    match element_reads.next() {
+                        Some(Ok((value, _))) => values.push(value),
+                        Some(Err(f)) => {
+                            failure.get_or_insert(f.at(&format!("[{}]", low + e as i64)));
+                        }
+                        None => break,
+                    }
+                }
+                reads[i] = Some(match failure {
+                    Some(f) => Err(f),
+                    None => Ok((Value::Array(values), tree.data_type(a))),
+                });
+            }
+        }
+        reads
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Error::comm("S7comm-plus read reply left out an item"))
+    }
+
+    /// Reads the names at `positions` into `out`. Returns the positions whose item error means the program
+    /// changed.
+    fn read_positions(
         &mut self,
         tree: &SymbolTree,
         tags: &[&str],
-        items: &[(usize, Address)],
+        positions: &[usize],
         out: &mut [Option<TagResult>],
     ) -> Result<Vec<usize>> {
+        let mut plans = Vec::with_capacity(positions.len());
+        for &pos in positions {
+            match self.resolve(tree, tags[pos]) {
+                Ok(a) => plans.push((pos, Plan::new(tree, a, 0))),
+                Err(e) => out[pos] = Some(failed(tags[pos], e)),
+            }
+        }
+        let mut addresses = Vec::new();
+        for (_, plan) in &plans {
+            plan.addresses(&mut addresses);
+        }
+        let mut reads = self.read_addresses(tree, &addresses)?.into_iter();
         let mut changed = Vec::new();
-        for chunk in items.chunks(self.max_read.max(1)) {
-            let addresses: Vec<ItemAddress> = chunk.iter().map(|(_, a)| a.item.clone()).collect();
-            let reply = self.io(|l| l.get_multi(&addresses))?;
-            for (n, v) in reply.values {
-                let (pos, address) = &chunk[self.reply_index(chunk.len(), n)?];
-                let (value, data_type) = values::decode(tree, address, &v);
-                out[*pos] = Some(TagResult {
-                    tag: tags[*pos].to_string(),
+        for (pos, plan) in plans {
+            let tag = tags[pos].to_string();
+            out[pos] = Some(match plan.assemble(&mut reads) {
+                Ok((value, data_type)) => TagResult {
+                    tag,
                     value: Some(value),
                     data_type: Some(data_type),
                     error: None,
-                });
-            }
-            for (n, code) in reply.errors {
-                let (pos, address) = &chunk[self.reply_index(chunk.len(), n)?];
-                if program_changed(code) {
-                    changed.push(*pos);
+                },
+                Err(f) => {
+                    if program_changed(f.code) {
+                        changed.push(pos);
+                    }
+                    TagResult {
+                        tag,
+                        value: None,
+                        data_type: Some(plan.data_type(tree)),
+                        error: Some(f.error(tags[pos])),
+                    }
                 }
-                out[*pos] = Some(TagResult {
-                    tag: tags[*pos].to_string(),
-                    value: None,
-                    data_type: Some(tree.data_type(address)),
-                    error: Some(item_error(code)),
-                });
-            }
+            });
         }
         Ok(changed)
     }
@@ -449,14 +645,8 @@ impl S7Plus {
         }
         let tree = self.tree_for(tags)?;
         let mut out: Vec<Option<TagResult>> = vec![None; tags.len()];
-        let mut items = Vec::with_capacity(tags.len());
-        for (pos, tag) in tags.iter().enumerate() {
-            match self.resolve(&tree, tag) {
-                Ok(a) => items.push((pos, a)),
-                Err(e) => out[pos] = Some(failed(tag, e)),
-            }
-        }
-        let changed = self.read_items(&tree, tags, &items, &mut out)?;
+        let all: Vec<usize> = (0..tags.len()).collect();
+        let changed = self.read_positions(&tree, tags, &all, &mut out)?;
         let due = self
             .last_error_browse
             .is_none_or(|t| t.elapsed() >= ERROR_BROWSE_INTERVAL);
@@ -468,14 +658,7 @@ impl S7Plus {
             self.last_error_browse = Some(Instant::now());
             self.browse()?;
             let tree = self.tree()?;
-            let mut again = Vec::with_capacity(changed.len());
-            for pos in changed {
-                match self.resolve(&tree, tags[pos]) {
-                    Ok(a) => again.push((pos, a)),
-                    Err(e) => out[pos] = Some(failed(tags[pos], e)),
-                }
-            }
-            self.read_items(&tree, tags, &again, &mut out)?;
+            self.read_positions(&tree, tags, &changed, &mut out)?;
         }
         Ok(out
             .into_iter()

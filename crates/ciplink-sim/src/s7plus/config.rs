@@ -50,8 +50,14 @@ pub struct S7PlusConfig {
     pub max_write: u32,
     /// Effective protection level (session attribute 1842).
     pub protection_level: u32,
-    /// PLC data types (UDTs) by name, in declaration order.
+    /// PLC data types (UDTs) by name, in declaration order. The block list names them (class 3932).
     pub types: IndexMap<String, TypeConfig>,
+    /// Function blocks by name, in declaration order: their interface (static members). A member whose type is
+    /// an FB name is an FB instance (offset-info type 15); allowed in data blocks and FBs, not in UDTs.
+    pub fbs: IndexMap<String, TypeConfig>,
+    /// A whole array of structures larger than this many bytes is refused with item error -47, as a real CPU
+    /// refuses a large one in an optimized block; its elements still read. None (default): no limit.
+    pub max_struct_array_bytes: Option<u32>,
     /// Data blocks.
     pub dbs: Vec<DbConfig>,
     /// PLC tags of the `I`, `Q` and `M` areas, by area letter then tag name.
@@ -76,6 +82,8 @@ impl Default for S7PlusConfig {
             max_write: 100,
             protection_level: 0,
             types: IndexMap::new(),
+            fbs: IndexMap::new(),
+            max_struct_array_bytes: None,
             dbs: Vec::new(),
             areas: IndexMap::new(),
         }
@@ -120,6 +128,9 @@ pub struct DbConfig {
     /// Optimized block access (BOOLs are BBOOL); default true.
     #[serde(default = "yes")]
     pub optimized: bool,
+    /// Block comment (attribute 4288 of the block list); empty for none.
+    #[serde(default)]
+    pub comment: String,
     /// Members in declaration order.
     #[serde(default)]
     pub members: IndexMap<String, MemberConfig>,
