@@ -4,10 +4,14 @@
 use super::state::State;
 use super::wire::{self, Seg, reply, short_string};
 use super::{CIPLINK_OBJECT, CIPLINK_SIGNATURE};
+use crate::codes::general_status::{
+    ATTRIBUTE_NOT_SUPPORTED, NOT_ENOUGH_DATA, OBJECT_DOES_NOT_EXIST, OBJECT_STATE_CONFLICT,
+    PATH_DESTINATION_UNKNOWN, PATH_SEGMENT_ERROR, SERVICE_NOT_SUPPORTED,
+};
+use crate::codes::service::{GET_ATTRIBUTE_SINGLE, GET_ATTRIBUTES_ALL};
 use std::net::Ipv4Addr;
 
-const GET_ATTRIBUTES_ALL: u8 = 0x01;
-const GET_ATTRIBUTE_SINGLE: u8 = 0x0E;
+/// File object services.
 const INITIATE_UPLOAD: u8 = 0x4B;
 const UPLOAD_TRANSFER: u8 = 0x4F;
 
@@ -17,14 +21,6 @@ const EDS_INSTANCE: u32 = 0xC8;
 const MAX_TRANSFER: usize = 240;
 /// Connections the ciplink object lists at most, to fit an unconnected reply.
 const MAX_LISTED: usize = 16;
-
-/// General status codes.
-const NOT_SUPPORTED: u8 = 0x08;
-const ATTRIBUTE_NOT_SUPPORTED: u8 = 0x14;
-const PATH_UNKNOWN: u8 = 0x05;
-const NO_OBJECT: u8 = 0x16;
-const STATE_CONFLICT: u8 = 0x0C;
-const NOT_ENOUGH_DATA: u8 = 0x13;
 
 /// What a TCP session knows when it answers: the local address it is connected to and its subnet mask, and an
 /// EDS upload under way.
@@ -59,10 +55,10 @@ struct Upload {
 pub(crate) fn message(state: &mut State, ctx: &mut Ctx, message: &[u8]) -> Vec<u8> {
     let service = message.first().copied().unwrap_or(0);
     let Some(request) = wire::parse_request(message) else {
-        return reply(service, 0x04, &[], &[]); // path segment error
+        return reply(service, PATH_SEGMENT_ERROR, &[], &[]);
     };
     let Some((class, instance)) = wire::class_instance(&request.path) else {
-        return reply(service, PATH_UNKNOWN, &[], &[]);
+        return reply(service, PATH_DESTINATION_UNKNOWN, &[], &[]);
     };
     let attribute = wire::attribute(&request.path);
     let result = match class {
@@ -75,8 +71,8 @@ pub(crate) fn message(state: &mut State, ctx: &mut Ctx, message: &[u8]) -> Vec<u
             file(state, ctx, service, instance, attribute, request.data)
         }
         c if c == u32::from(CIPLINK_OBJECT) => ciplink(state, service, instance),
-        0x02 => Err(NOT_SUPPORTED),
-        _ => Err(PATH_UNKNOWN),
+        0x02 => Err(SERVICE_NOT_SUPPORTED),
+        _ => Err(PATH_DESTINATION_UNKNOWN),
     };
     match result {
         Ok(data) => reply(service, 0, &[], &data),
@@ -93,7 +89,7 @@ fn single(
     match (service, attribute) {
         (GET_ATTRIBUTE_SINGLE, Some(a)) => get(a).ok_or(ATTRIBUTE_NOT_SUPPORTED),
         (GET_ATTRIBUTE_SINGLE, None) => Err(NOT_ENOUGH_DATA),
-        _ => Err(NOT_SUPPORTED),
+        _ => Err(SERVICE_NOT_SUPPORTED),
     }
 }
 
@@ -125,7 +121,7 @@ pub(crate) fn list_identity(state: &State, ip: Ipv4Addr, port: u16) -> Vec<u8> {
     item.extend(wire::sockaddr(std::net::SocketAddrV4::new(ip, port)));
     item.extend(identity_all(state));
     item.push(3); // state: operational
-    wire::encode_items(&[(0x0C, &item)])
+    wire::encode_items(&[(crate::codes::item::LIST_IDENTITY, &item)])
 }
 
 fn identity(
@@ -153,7 +149,7 @@ fn identity(
                 })
             })
         }
-        _ => Err(NO_OBJECT),
+        _ => Err(OBJECT_DOES_NOT_EXIST),
     }
 }
 
@@ -178,7 +174,7 @@ fn assembly(
             _ => None,
         });
     }
-    let a = state.assembly(instance).ok_or(NO_OBJECT)?;
+    let a = state.assembly(instance).ok_or(OBJECT_DOES_NOT_EXIST)?;
     single(service, attribute, |attr| match attr {
         3 => Some(a.data.clone()),
         4 => Some((a.data.len() as u16).to_le_bytes().to_vec()),
@@ -204,7 +200,7 @@ fn port(ctx: &Ctx, service: u8, instance: u32, attribute: Option<u32>) -> Result
             }
             _ => None,
         }),
-        _ => Err(NO_OBJECT),
+        _ => Err(OBJECT_DOES_NOT_EXIST),
     }
 }
 
@@ -225,7 +221,7 @@ fn tcp_ip(ctx: &Ctx, service: u8, instance: u32, attribute: Option<u32>) -> Resu
             6 => Some(vec![0, 0]), // no host name
             _ => None,
         }),
-        _ => Err(NO_OBJECT),
+        _ => Err(OBJECT_DOES_NOT_EXIST),
     }
 }
 
@@ -243,7 +239,7 @@ fn ethernet_link(
             3 => Some(state.config.mac.to_vec()),
             _ => None,
         }),
-        _ => Err(NO_OBJECT),
+        _ => Err(OBJECT_DOES_NOT_EXIST),
     }
 }
 
@@ -277,7 +273,7 @@ fn file(
     match instance {
         0 => return single(service, attribute, class_attribute),
         EDS_INSTANCE => {}
-        _ => return Err(NO_OBJECT),
+        _ => return Err(OBJECT_DOES_NOT_EXIST),
     }
     match service {
         INITIATE_UPLOAD => {
@@ -295,7 +291,7 @@ fn file(
         }
         UPLOAD_TRANSFER => {
             let number = *data.first().ok_or(NOT_ENOUGH_DATA)?;
-            let upload = ctx.upload.as_mut().ok_or(STATE_CONFLICT)?;
+            let upload = ctx.upload.as_mut().ok_or(OBJECT_STATE_CONFLICT)?;
             let offset = match upload.last {
                 Some((last, offset)) if last == number => offset, // a retry
                 _ if number == upload.next => {
@@ -305,7 +301,7 @@ fn file(
                     upload.offset = (offset + upload.size).min(eds.len());
                     offset
                 }
-                _ => return Err(STATE_CONFLICT), // transfer out of sequence
+                _ => return Err(OBJECT_STATE_CONFLICT), // transfer out of sequence
             };
             let end = (offset + upload.size).min(eds.len());
             let (first, last) = (offset == 0, end == eds.len());
@@ -345,10 +341,10 @@ fn file(
 /// version and status text, its assemblies and its connections.
 fn ciplink(state: &State, service: u8, instance: u32) -> Result<Vec<u8>, u8> {
     if instance != 1 {
-        return Err(NO_OBJECT);
+        return Err(OBJECT_DOES_NOT_EXIST);
     }
     if service != GET_ATTRIBUTES_ALL {
-        return Err(NOT_SUPPORTED);
+        return Err(SERVICE_NOT_SUPPORTED);
     }
     let mut out = short_string(CIPLINK_SIGNATURE);
     out.extend(short_string(env!("CARGO_PKG_VERSION")));
@@ -528,7 +524,7 @@ mod tests {
         assert_eq!(ask(&mut s, &mut c, UPLOAD_TRANSFER, &path, &[2])[5], 2);
         assert_eq!(
             ask(&mut s, &mut c, UPLOAD_TRANSFER, &path, &[7])[2],
-            STATE_CONFLICT
+            OBJECT_STATE_CONFLICT
         );
         let name = ask(
             &mut s,
@@ -563,7 +559,7 @@ mod tests {
             &[0x20, 0x37, 0x24, 0xC8],
             &[0xFF],
         );
-        assert_eq!(reply[2], PATH_UNKNOWN);
+        assert_eq!(reply[2], PATH_DESTINATION_UNKNOWN);
     }
 
     #[test]

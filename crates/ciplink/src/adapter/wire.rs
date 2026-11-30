@@ -3,19 +3,13 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
+use crate::codes::item::{CONNECTED_DATA, SEQUENCED_ADDRESS};
+
 /// A connection triad: connection serial, originator vendor, originator serial.
 pub(crate) type Triad = (u16, u16, u32);
 
 /// Size of an encapsulation header.
 pub(crate) const HEADER: usize = 24;
-
-/// Common packet format item types.
-pub(crate) const NULL_ADDRESS: u16 = 0x0000;
-pub(crate) const CONNECTED_ADDRESS: u16 = 0x00A1;
-pub(crate) const CONNECTED_DATA: u16 = 0x00B1;
-pub(crate) const UNCONNECTED_DATA: u16 = 0x00B2;
-pub(crate) const SOCKADDR_T_O: u16 = 0x8001;
-pub(crate) const SEQUENCED_ADDRESS: u16 = 0x8002;
 
 pub(crate) fn u16_at(data: &[u8], at: usize) -> Option<u16> {
     data.get(at..at.checked_add(2)?)

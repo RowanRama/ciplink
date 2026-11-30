@@ -20,6 +20,17 @@
   level, naming the endpoint, on the `ciplink::traffic` log target (Python logger `ciplink.traffic`).
 - :loud_sound: an S7comm-plus receive that times out now fails with `S7comm-plus receive timed out: ...` (it said
   `S7comm-plus connection broken while receiving: ...`).
+- :zap: Logix reads and writes copy less: a received reply buffer is kept without copying it, a read with one waiting caller gets
+  its results moved instead of cloned, and a write no longer copies its value to encode it or the whole array into
+  every chunk of a write past 65535 elements (a 200,000-element DINT write took about 45% less time against the
+  simulator). Rust: `packets::Reply::parse` and `parse_multi_service_reply` now take
+  `impl Into<Cow<[u8]>>`, so a `Vec` can be passed by value; a caller passing another byte container (a
+  `&Box<[u8]>`, `&mut Vec<u8>`) passes `&x[..]`.
+- :recycle: Rust: the CIP and EtherNet/IP codes (encapsulation commands and statuses, packet items, services,
+  classes, general and extended statuses) are defined once in the new `ciplink::codes` module, which the drivers,
+  the adapter and the simulator share; `ciplink::packets` re-exports its service and status constants from it, and
+  `packets::CONNECTION_MANAGER` is now a `u16` like the other class codes. No change on the wire.
+  See [CIP reference](cip-reference.md).
 - :bug: a successful Forward Open reply too short to hold the target connection ID now fails the open with a
   `ResponseError` instead of opening with a truncated ID.
 - :bug: a TCP connect that fails keeps the OS error: `Failed to open socket to host:port: <reason>` (refused,

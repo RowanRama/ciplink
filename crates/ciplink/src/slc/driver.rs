@@ -7,7 +7,11 @@ use std::time::Duration;
 use indexmap::IndexMap;
 
 use crate::browse::{AppInfo, Node, PortInfo, Scan};
-use crate::cip::{CipConnection, CipDriver, CipOptions, GenericMessage, GenericReply, TagResult};
+use crate::cip::{
+    CipConnection, CipDriver, CipOptions, DEFAULT_VSN, GenericMessage, GenericReply, TagResult,
+    VENDOR_ID,
+};
+use crate::codes::service;
 use crate::identity::{ListIdentity, ModuleIdentity};
 use crate::packets::{Reply, ReplyKind};
 use crate::session::{
@@ -19,11 +23,6 @@ use crate::slc::pccc::{
 };
 use crate::transport::{Connector, Transport, tcp_connector};
 use crate::{Error, ErrorKind, Result, TagError, Value};
-
-/// The vendor ID the CIP driver sends in its Forward Open, and so in every PCCC requestor ID.
-const VENDOR_ID: [u8; 2] = [0x09, 0x10];
-/// The vendor serial number before the first Forward Open (Python's `_cfg["vsn"]` default).
-const DEFAULT_VSN: [u8; 4] = [0x09, 0x10, 0x19, 0x71];
 
 /// An EtherNet/IP driver for the data files of SLC 500 and MicroLogix processors.
 ///
@@ -633,7 +632,10 @@ struct VsnWatch {
 fn forward_open_vsn(frame: &[u8]) -> Option<[u8; 4]> {
     let header = frame.get(..46)?;
     let is_forward_open = header[0] == 0x6F
-        && matches!(header[40], 0x54 | 0x5B)
+        && matches!(
+            header[40],
+            service::FORWARD_OPEN | service::LARGE_FORWARD_OPEN
+        )
         && header[41..46] == [0x02, 0x20, 0x06, 0x24, 0x01];
     if !is_forward_open {
         return None;

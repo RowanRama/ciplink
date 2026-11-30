@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use ciplink::cip::{CipOptions, TagResult};
+use ciplink::codes::service::{GET_INSTANCE_ATTRIBUTE_LIST, READ_TAG, WRITE_TAG};
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
 use ciplink::session::{ConnectionEvent, ConnectionState, SessionOptions, SubscribeOptions};
@@ -18,9 +19,6 @@ use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE: [u8; 8] = [0x0E, 0x03, 0x20, 0x01, 0x24, 0x01, 0x30, 0x01];
-const READ_TAG: u8 = 0x4C;
-const WRITE_TAG: u8 = 0x4D;
-const SYMBOL_LIST: u8 = 0x55;
 
 fn sim() -> Simulator {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/sim/");
@@ -369,7 +367,7 @@ fn reconnect_keeps_tags_when_the_table_is_unchanged() {
         count(&frames, 0x54) + count(&frames, 0x5B) > 0,
         "reconnected"
     );
-    assert_eq!(count(&frames, SYMBOL_LIST), 0);
+    assert_eq!(count(&frames, GET_INSTANCE_ATTRIBUTE_LIST), 0);
     assert_eq!(plc.tags(), tags);
     // the programs, tasks and modules are kept with the tags: program-scoped descriptions still resolve
     assert_eq!(plc.info_py(), info);
@@ -455,7 +453,7 @@ fn reconnect_uploads_when_the_table_changed() {
     sim.record(true);
     sim.clear_faults();
     assert!(reconnected(&rx));
-    assert!(count(&sim.take_received(), SYMBOL_LIST) > 0);
+    assert!(count(&sim.take_received(), GET_INSTANCE_ATTRIBUTE_LIST) > 0);
     assert!(plc.tags().contains_key("fresh"));
     assert_eq!(value(&plc.read(&["fresh"]).unwrap(), 0), Value::DInt(5));
 }

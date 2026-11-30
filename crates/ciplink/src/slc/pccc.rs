@@ -6,6 +6,8 @@
 
 use indexmap::IndexMap;
 
+use crate::cip::{DEFAULT_VSN, VENDOR_ID};
+use crate::codes::pccc_status;
 use crate::reader::Reader;
 use crate::types::Elementary;
 use crate::value::py_bytes_repr;
@@ -623,8 +625,8 @@ impl Default for Requestor {
     /// The Python driver's defaults (`vid` `09 10`, `vsn` `09 10 19 71`).
     fn default() -> Self {
         Requestor {
-            vid: [0x09, 0x10],
-            vsn: [0x09, 0x10, 0x19, 0x71],
+            vid: VENDOR_ID,
+            vsn: DEFAULT_VSN,
         }
     }
 }
@@ -849,7 +851,7 @@ pub fn request_status(raw: &[u8]) -> Option<String> {
         Some(text) => text.to_owned(),
         None => format!("Unknown Status (0x{status:02x})"),
     };
-    if status == 0xF0
+    if status == pccc_status::EXTENDED
         && let Some(ext) = raw.get(SLC_REPLY_START)
     {
         msg.push_str(&format!(" (EXT STS 0x{ext:02x})"));
@@ -859,21 +861,7 @@ pub fn request_status(raw: &[u8]) -> Option<String> {
 
 /// `PCCC_ERROR_CODE` text of a PCCC status byte.
 pub fn pccc_error_text(status: u8) -> Option<&'static str> {
-    Some(match status {
-        0x10 => {
-            "Illegal Command or Format, Address may not exist or not enough elements in data file"
-        }
-        0x20 => "PLC Has a Problem and Will Not Communicate",
-        0x30 => "Remote Node Host is Missing, Disconnected, or Shut Down",
-        0x40 => "Host Could Not Complete Function Due To Hardware Fault",
-        0x50 => "Addressing problem or Memory Protect Rungs",
-        0x60 => "Function not allows due to command protection selection",
-        0x70 => "Processor is in Program mode",
-        0x80 => "Compatibility mode file missing or communication zone problem",
-        0x90 => "Remote node cannot buffer command",
-        0xF0 => "Error code in EXT STS Byte",
-        _ => return None,
-    })
+    crate::status::pccc_error_text(status.into())
 }
 
 // --- diagnostics, data log, file directory ---

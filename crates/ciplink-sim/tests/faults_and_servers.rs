@@ -60,10 +60,7 @@ fn delays_past_the_timeout_leave_a_late_reply() {
     assert!(matches!(client.transport.receive(), Err(Error::Comm(_))));
     sim.clear_faults();
     // the late reply answers the next receive, as on a socket
-    let late = Reply::parse(
-        ReplyKind::SendUnitData,
-        &client.transport.receive().unwrap(),
-    );
+    let late = Reply::parse(ReplyKind::SendUnitData, client.transport.receive().unwrap());
     assert_eq!(
         (late.raw.as_ref().unwrap()[44], data(&late)),
         (77, vec![0xC3, 0, 0xFE, 0xFF])
@@ -151,7 +148,7 @@ fn close_connections_closes_open_connections_at_their_next_request() {
         option: 0,
     };
     tcp.send(&register_session_request(&encap, 1, 0)).unwrap();
-    encap.session = Reply::parse(ReplyKind::RegisterSession, &tcp.receive().unwrap())
+    encap.session = Reply::parse(ReplyKind::RegisterSession, tcp.receive().unwrap())
         .session
         .unwrap();
 
@@ -171,7 +168,7 @@ fn close_connections_closes_open_connections_at_their_next_request() {
     let mut tcp =
         TcpTransport::connect("127.0.0.1", server.port(), Some(Duration::from_secs(2))).unwrap();
     tcp.send(&register_session_request(&encap, 1, 0)).unwrap();
-    assert!(Reply::parse(ReplyKind::RegisterSession, &tcp.receive().unwrap()).is_valid());
+    assert!(Reply::parse(ReplyKind::RegisterSession, tcp.receive().unwrap()).is_valid());
 }
 
 #[test]
@@ -227,7 +224,7 @@ fn tcp_server_serves_connections_in_parallel() {
                     option: 0,
                 };
                 tcp.send(&register_session_request(&encap, 1, 0)).unwrap();
-                let reply = Reply::parse(ReplyKind::RegisterSession, &tcp.receive().unwrap());
+                let reply = Reply::parse(ReplyKind::RegisterSession, tcp.receive().unwrap());
                 encap.session = reply.session.unwrap();
                 tcp.send(&list_identity_request(&encap)).unwrap();
                 let raw = tcp.receive().unwrap();

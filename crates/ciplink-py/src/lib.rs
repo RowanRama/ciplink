@@ -19,6 +19,7 @@ use ciplink::browse::{Node, PortInfo};
 use ciplink::cip::{CipDriver, CipOptions, GenericMessage, RoutePath, TagResult};
 use ciplink::epath::LogicalValue;
 use ciplink::logix::auth::LogixMetadataCredentials;
+use ciplink::logix::descriptions::DEFAULT_LANGUAGE;
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
 use ciplink::logix::trend::{Trend, TrendOptions};
@@ -1719,7 +1720,7 @@ impl PyLogixDriver {
         written_results(py, &results, &objects)
     }
 
-    #[pyo3(signature = (tag_names, language=0x007F, encoding="utf-8"))]
+    #[pyo3(signature = (tag_names, language=DEFAULT_LANGUAGE, encoding="utf-8"))]
     fn get_tag_descriptions<'py>(
         &self,
         py: Python<'py>,

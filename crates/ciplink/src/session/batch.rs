@@ -104,12 +104,17 @@ pub(crate) fn merge_reads(lists: &[&[String]]) -> (Vec<String>, Vec<Vec<usize>>)
     (merged, positions)
 }
 
-/// Each caller's results (cloned from `results` by position), or each caller the same error.
+/// Each caller's results (cloned from `results` by position, moved to a single caller), or each caller the
+/// same error.
 pub(crate) fn split_reads(
     results: Result<Vec<TagResult>>,
     positions: &[Vec<usize>],
 ) -> Vec<Result<Vec<TagResult>>> {
     match results {
+        // a single caller's list went in unchanged, so its positions are 0..n
+        Ok(results) if positions.len() == 1 && positions[0].len() == results.len() => {
+            vec![Ok(results)]
+        }
         Ok(results) => positions
             .iter()
             .map(|at| {
@@ -218,6 +223,20 @@ mod tests {
         assert_eq!(split[0], Ok(vec![result("a"), result("bb")]));
         assert_eq!(split[1], Ok(vec![result("bb"), result("ccc")]));
         assert_eq!(split[2], Ok(vec![]));
+    }
+
+    #[test]
+    fn split_gives_a_single_caller_all_results_or_too_few() {
+        let results = vec![result("a"), result("a")];
+        assert_eq!(
+            split_reads(Ok(results.clone()), &[vec![0, 1]]),
+            [Ok(results)]
+        );
+        let short = split_reads(Ok(vec![result("a")]), &[vec![0, 1]]);
+        assert_eq!(
+            short,
+            [Err(Error::data("a merged read returned too few results"))]
+        );
     }
 
     #[test]

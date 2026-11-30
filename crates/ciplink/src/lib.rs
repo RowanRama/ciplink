@@ -6,6 +6,7 @@
 pub mod adapter;
 pub mod browse;
 pub mod cip;
+pub mod codes;
 pub mod epath;
 mod error;
 pub mod identity;

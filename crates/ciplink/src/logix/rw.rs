@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use crate::cip::TagResult;
+use crate::codes::STRUCTURE_TYPE;
 use crate::epath::tag_request_path;
 use crate::logix::driver::{AOI_LOCAL, Logix, LogixDriver, Packet, Request};
 use crate::logix::types::{
@@ -599,13 +600,19 @@ impl Logix {
         let mut offset = 0;
         while offset < count {
             let chunk_count = MAX_SERVICE_ELEMENTS.min(count - offset);
+            // every field but the value, which would copy the whole array into each chunk
             let mut chunk = Parsed {
                 key: Key::Chunk(i, chunks.len()),
+                user_tag: p.user_tag.clone(),
                 plc_tag: format!("{array_tag}[{}]", start + offset),
+                bit: p.bit,
                 elements: chunk_count,
+                info: p.info.clone(),
+                instance_id: p.instance_id,
+                bool_elements: p.bool_elements,
                 path: None, // encoded for the chunk's index
                 value: None,
-                ..p.clone()
+                error: p.error.clone(),
             };
             if rw == Rw::Write {
                 let (begin, end) = (offset, offset + chunk_count);
@@ -772,7 +779,8 @@ impl Logix {
         bit_requests: usize,
     ) -> std::result::Result<(), TagError> {
         let bad = |message: String| TagError::new(message, ErrorKind::BadValue);
-        let value = p.value.clone().unwrap_or(Value::Array(Vec::new()));
+        let empty = Value::Array(Vec::new());
+        let value = p.value.as_ref().unwrap_or(&empty);
         let values = if partial {
             let wanted = p.bool_elements.unwrap_or(0);
             let Value::Array(values) = value else {
@@ -787,13 +795,13 @@ impl Logix {
                     values.len()
                 )));
             }
-            values
+            values.as_slice()
         } else {
-            vec![value]
+            std::slice::from_ref(value)
         };
         // masks only check truthiness, 'False' or 2.5 would set the bit
         let mut bools = Vec::with_capacity(values.len());
-        for v in &values {
+        for v in values {
             match v.as_bool() {
                 Some(b) => bools.push(b),
                 None => return Err(bad(format!("Invalid value for BOOL - {}", v.py_repr()))),
@@ -896,9 +904,9 @@ impl Logix {
                 )),
             )
         };
-        let value = p.value.clone().unwrap_or(Value::Array(Vec::new()));
+        let empty = Value::Array(Vec::new());
         let write_value = encode_value(
-            &value,
+            p.value.as_ref().unwrap_or(&empty),
             p.elements,
             p.bool_elements,
             p.info.view().type_class(),
@@ -966,24 +974,23 @@ impl Logix {
             match packet {
                 Packet::Single(req) if req.is_version_check() => {
                     let raw = self.conn.send_connected(req.sequence, &req.message)?;
-                    let mut reply = Reply::parse(ReplyKind::SendUnitData, &raw);
+                    let mut reply = Reply::parse(ReplyKind::SendUnitData, raw);
                     out.versions.push(parse_tag_table_version(&mut reply));
                 }
                 Packet::Single(req) => {
                     let Some(idx) = req.key else { continue };
-                    let outcome = match infos[idx].kind.clone() {
+                    let outcome = match &infos[idx].kind {
                         Kind::ReadFragmented => {
                             self.send_read_fragmented(&infos[idx], req.sequence)?
                         }
                         Kind::WriteFragmented { type_code, value } => {
-                            self.send_write_fragmented(&infos[idx], &type_code, &value)?
+                            self.send_write_fragmented(&infos[idx], type_code, value)?
                         }
                         kind => {
+                            let is_read = matches!(kind, Kind::Read);
                             let raw = self.conn.send_connected(req.sequence, &req.message)?;
-                            let reply = Reply::parse(ReplyKind::SendUnitData, &raw);
-                            if matches!(kind, Kind::Read)
-                                && reply.service_status == Some(INSUFFICIENT_PACKETS)
-                            {
+                            let reply = Reply::parse(ReplyKind::SendUnitData, raw);
+                            if is_read && reply.service_status == Some(INSUFFICIENT_PACKETS) {
                                 // a read sent alone is already followed by its check
                                 self.read_again_fragmented(idx, false, infos, out)?;
                                 continue;
@@ -1012,7 +1019,7 @@ impl Logix {
                         }
                     };
                     let raw = self.conn.send_connected(*sequence, &message)?;
-                    let multi = parse_multi_service_reply(&raw, requests.len());
+                    let multi = parse_multi_service_reply(raw, requests.len());
                     let checked = requests.first().is_some_and(|r| r.is_version_check());
                     for (req, mut reply) in requests.iter().zip(multi.replies) {
                         let Some(idx) = req.key else {
@@ -1092,9 +1099,9 @@ impl Logix {
             };
             let message = packets::read_tag_fragmented_message(&info.path, elements, at);
             let raw = self.conn.send_connected(sequence, &message)?;
-            let mut reply = Reply::parse(ReplyKind::SendUnitData, &raw);
+            let mut reply = Reply::parse(ReplyKind::SendUnitData, raw);
             let data = reply.data.clone().unwrap_or_default();
-            let split = if data.starts_with(&[0xA0, 0x02]) {
+            let split = if data.starts_with(&STRUCTURE_TYPE) {
                 4
             } else {
                 2
@@ -1158,7 +1165,7 @@ impl Logix {
                 &info.path, type_code, elements, offset, segment,
             );
             let raw = self.conn.send_connected(sequence, &message)?;
-            let reply = Reply::parse(ReplyKind::SendUnitData, &raw);
+            let reply = Reply::parse(ReplyKind::SendUnitData, raw);
             if !reply.is_valid() {
                 result = Err(response_error(&reply, None)); // stops at the first failed segment
                 break;

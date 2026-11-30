@@ -1,6 +1,7 @@
 //! The Logix data model: atomic types, structure layouts and their templates, tags, and the JSON value codec.
 
 use crate::config::{ConfigError, MemberConfig, TagConfig, TypeConfig};
+use ciplink::codes::STRUCTURE_TYPE;
 use serde_json::{Number, Value as Json};
 
 /// The atomic types a Logix tag or member can have. BYTE, WORD, DWORD and LWORD are bit strings; a DWORD
@@ -215,8 +216,6 @@ const LAST_UDT_ID: u16 = 0xEFF;
 /// The most bytes of one tag or structure, above any controller's memory, so a configured size cannot overflow
 /// or exhaust memory.
 pub(crate) const MAX_DATA_BYTES: usize = 1 << 26;
-/// The software control bit set on base tags (not aliases).
-pub(crate) const BASE_TAG_BIT: u32 = 1 << 26;
 
 impl Types {
     /// The predefined types, then the configured ones (in any order, each member type defined somewhere).
@@ -291,7 +290,7 @@ impl Types {
         match ty {
             Ty::Atomic(a) => vec![a.code(), 0],
             Ty::Struct(i) => {
-                let mut out = vec![0xA0, 0x02];
+                let mut out = STRUCTURE_TYPE.to_vec();
                 out.extend(self.defs[i].handle.to_le_bytes());
                 out
             }

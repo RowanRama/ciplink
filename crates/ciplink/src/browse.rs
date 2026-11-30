@@ -10,6 +10,8 @@
 
 use crate::adapter::{Assembly, AssemblyKind, CIPLINK_OBJECT, CIPLINK_SIGNATURE, ConnectionKind};
 use crate::cip::{CipConnection, CipOptions, GenericMessage, RoutePath};
+use crate::codes::class::{ETHERNET_LINK, IDENTITY, TCP_IP_INTERFACE};
+use crate::codes::service::{GET_ATTRIBUTE_SINGLE, GET_ATTRIBUTES_ALL};
 use crate::epath::{LogicalValue, encode_epath, parse_cip_route};
 use crate::identity::ModuleIdentity;
 use crate::reader::Reader;
@@ -22,11 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
 /// Class code of the Port Object.
-pub const PORT_OBJECT: u16 = 0xF4;
-const TCP_IP_INTERFACE: u16 = 0xF5;
-const ETHERNET_LINK: u16 = 0xF6;
-const GET_ATTRIBUTES_ALL: u8 = 0x01;
-const GET_ATTRIBUTE_SINGLE: u8 = 0x0E;
+pub use crate::codes::class::PORT as PORT_OBJECT;
 
 /// One port of a device (an instance of its Port Object).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -372,7 +370,7 @@ impl CipConnection {
     /// is a ResponseError.
     pub fn identity_at(&mut self, route: &str) -> Result<ModuleIdentity> {
         let data = self
-            .request_at(route, GET_ATTRIBUTES_ALL, 0x01, 1, None, "identity")?
+            .request_at(route, GET_ATTRIBUTES_ALL, IDENTITY, 1, None, "identity")?
             .map_err(Error::response)?;
         ModuleIdentity::decode(&mut Reader::new(&data))
     }

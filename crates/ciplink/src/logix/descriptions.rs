@@ -16,6 +16,7 @@ use std::sync::Arc;
 use indexmap::{IndexMap, IndexSet};
 
 use crate::cip::{GenericMessage, GenericReply, TagResult};
+use crate::codes::{class, general_status, service};
 use crate::epath::LogicalValue;
 use crate::logix::auth::LogixMetadataCredentials;
 use crate::logix::driver::{Logix, LogixDriver, Packet, Request};
@@ -28,7 +29,7 @@ use crate::logix::types::{
     DataType, MemberInfo, ProgramInfo, PyObj, TagDef, TagInfo, TypeRef, split_tag_name,
     template_read_request,
 };
-use crate::packets::{self, INSUFFICIENT_PACKETS, Reply, ReplyKind, response_error};
+use crate::packets::{Reply, ReplyKind, response_error};
 use crate::value::py_str_repr;
 use crate::{Error, ErrorKind, Result, TagError, Value};
 
@@ -36,15 +37,13 @@ use crate::{Error, ErrorKind, Result, TagError, Value};
 pub const DEFAULT_LANGUAGE: u16 = 0x007F;
 
 /// Statuses of an embedded reply the multi-service packet had no room for: the request is read on its own.
-const NO_ROOM: [u8; 2] = [INSUFFICIENT_PACKETS, 0x11];
+const NO_ROOM: [u8; 2] = [
+    general_status::INSUFFICIENT_PACKETS,
+    general_status::REPLY_DATA_TOO_LARGE,
+];
 /// Reply bytes budgeted for an embedded Description request.
 const DESCRIPTION_REPLY_SIZE: usize = 256;
 const MAX_PAGES: usize = 1024;
-const SYMBOL_CLASS: u16 = 0x6B;
-const PROGRAM_CLASS: u16 = 0x68;
-const TEMPLATE_CLASS: u16 = 0x6C;
-const READ_TAG: u8 = 0x4C;
-const GET_ATTRIBUTE_LIST: u8 = 0x03;
 /// Bits of the types a bit of can be addressed (`Tag.3`): integers and bit strings (not BOOL arrays).
 const BIT_TYPES: [(&str, u64); 12] = [
     ("SINT", 8),
@@ -362,7 +361,7 @@ impl Logix {
                     let sequence = self.conn.next_sequence();
                     let message = builder(offset)?;
                     let raw = self.conn.send_connected(sequence, &message)?;
-                    let reply = Reply::parse(ReplyKind::SendUnitData, &raw);
+                    let reply = Reply::parse(ReplyKind::SendUnitData, raw);
                     if !reply.is_valid() {
                         return Err(Error::response_tag(response_error(&reply, None)));
                     }
@@ -480,8 +479,8 @@ impl Logix {
                 )
             })?;
         let reply = self.conn.generic_message(&GenericMessage {
-            service: GET_ATTRIBUTE_LIST,
-            class_code: LogicalValue::Int(SYMBOL_CLASS.into()),
+            service: service::GET_ATTRIBUTE_LIST,
+            class_code: LogicalValue::Int(class::SYMBOL.into()),
             instance: LogicalValue::Int(instance.into()),
             request_data: vec![0x01, 0x00, 0x0D, 0x00],
             connected: true,
@@ -550,8 +549,8 @@ impl Logix {
                 // at most 21 (checked above)
                 request_data.extend_from_slice(&(missing as u16).to_le_bytes());
                 let reply = self.conn.generic_message(&GenericMessage {
-                    service: READ_TAG,
-                    class_code: LogicalValue::Int(TEMPLATE_CLASS.into()),
+                    service: service::READ_TAG,
+                    class_code: LogicalValue::Int(class::TEMPLATE.into()),
                     instance: LogicalValue::Int(instance.into()),
                     request_data,
                     connected: true,
@@ -594,8 +593,8 @@ impl Logix {
             loop {
                 let request_data = template_read_request(object_definition_size, offset)?;
                 let reply = self.conn.generic_message(&GenericMessage {
-                    service: READ_TAG,
-                    class_code: LogicalValue::Int(TEMPLATE_CLASS.into()),
+                    service: service::READ_TAG,
+                    class_code: LogicalValue::Int(class::TEMPLATE.into()),
                     instance: LogicalValue::Int(id.into()),
                     request_data,
                     name: format!(
@@ -607,13 +606,13 @@ impl Logix {
                 let status = reply.reply.service_status;
                 if !matches!(
                     status,
-                    Some(packets::SUCCESS | packets::INSUFFICIENT_PACKETS)
+                    Some(general_status::SUCCESS | general_status::INSUFFICIENT_PACKETS)
                 ) {
                     return Err(Error::response("Error reading template"));
                 }
                 let data = reply.reply.data.unwrap_or_default();
                 raw.extend_from_slice(&data);
-                if status == Some(packets::SUCCESS) {
+                if status == Some(general_status::SUCCESS) {
                     return Ok(raw);
                 }
                 if data.is_empty() {
@@ -658,7 +657,7 @@ impl Logix {
         let matches: Vec<&DescriptionRecord> = records
             .iter()
             .filter(|r| {
-                r.class_id == TEMPLATE_CLASS
+                r.class_id == class::TEMPLATE
                     && r.instance_id & 0xFFFF == u32::from(instance)
                     && r.owner_context == (u32::from(member_id), 0)
                     && r.path.is_empty()
@@ -768,12 +767,12 @@ impl Logix {
         }
         let target = match &program {
             Some(p) => (
-                PROGRAM_CLASS,
-                (u32::from(SYMBOL_CLASS) << 16) | self.program_id(p)?,
+                class::PROGRAM,
+                (u32::from(class::SYMBOL) << 16) | self.program_id(p)?,
                 definition.instance_id,
                 0,
             ),
-            None => (SYMBOL_CLASS, definition.instance_id, 0, 0),
+            None => (class::SYMBOL, definition.instance_id, 0, 0),
         };
         let mut path = String::new();
         let mut candidates = VecDeque::from([(path.clone(), None)]);
@@ -1027,7 +1026,7 @@ impl Logix {
     ) -> Result<GenericReply> {
         let reply = self.conn.generic_message(&GenericMessage {
             service,
-            class_code: LogicalValue::Int(0x64),
+            class_code: LogicalValue::Int(class::PROGRAM_NAME.into()),
             instance: LogicalValue::Int(1),
             request_data,
             name: name.into(),
