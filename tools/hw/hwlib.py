@@ -5,7 +5,8 @@ loops.  A run lands in ``target/hw/<YYYY-MM-DD>_<product-slug>/summary.json``:
     {"date", "family", "protocol",
      "device": {"vendor", "product_name", "product_code", "firmware"},   never a serial, controller or project name
      "ciplink_version", "git_commit", "result": "pass" | "fail",
-     "steps": [{"name", "ok", "ms", "error", ...}], "soak": {...}, "watch": {...}}
+     "steps": [{"name", "ok", "ms", "error", ...}], "soak": {...}, "watch": {...},
+     "scope": "..."}   optional: append_result.py's default scope instead of the step names
 
 ``tools/hw/append_result.py`` turns one into a line of docs/hardware/results.jsonl.
 """
@@ -31,6 +32,11 @@ def stamp():
 
 def slug(text):
     return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-") or "device"
+
+
+def firmware(revision):
+    """``major.minor`` from an identity revision ``{"major", "minor"}``, None without one"""
+    return f"{revision['major']}.{revision['minor']}" if revision else None
 
 
 def git_commit():
@@ -130,15 +136,18 @@ def soak(run, driver, read, seconds):
     def loop():
         nonlocal errors, cycles
         deadline = time.monotonic() + seconds
+        stop = False
         while True:
             start = time.perf_counter()
             try:
                 errors += failed(read())
+            except KeyboardInterrupt:  # Ctrl+C ends the soak early; what ran so far is still recorded
+                stop = True
             except Exception:
                 errors += 1
             latencies.append(1e3 * (time.perf_counter() - start))
             cycles += 1
-            if time.monotonic() >= deadline or STOP.is_set():
+            if stop or time.monotonic() >= deadline or STOP.is_set():
                 return
 
     try:

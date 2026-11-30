@@ -22,15 +22,14 @@ def main(argv=None):
 
     from ciplink import SLCDriver
 
-    run = hwlib.Run("SLC 500 / MicroLogix", "EtherNet/IP PCCC")
+    run = hwlib.Run("SLC 500 / MicroLogix", "EtherNet/IP (PCCC)")
     plc = SLCDriver(args.address)
     device = {}
     if run.step("connect", plc.open, check=lambda ok: None if ok else "the controller refused the connection"):
         info = run.step("identity", plc.get_identity) or {}
-        rev = info.get("revision") or {}
         device.update(vendor=info.get("vendor"), product_name=info.get("product_name"),
                       product_code=info.get("product_code"),
-                      firmware=f"{rev['major']}.{rev['minor']}" if rev else None)
+                      firmware=hwlib.firmware(info.get("revision")))
         run.step("processor_type", plc.get_processor_type, check=lambda t: None if t else "no processor type")
         read = lambda: plc.read(*args.read)  # noqa: E731
         run.step("read_addresses", read, check=hwlib.check_tags)

@@ -52,10 +52,12 @@ time of every step. It exits non-zero if any step failed.
     reconnects and latency) and `--watch [SECONDS]` (poll and log every connection event with a timestamp while
     you pull the cable or download the PLC; Ctrl+C ends it).
 
-2. Append the run to `docs/hardware/results.jsonl`; this also regenerates this page:
+2. Append the run to `docs/hardware/results.jsonl`; this also regenerates this page. `--model` is required and
+   must contain the model name listed under *No hardware results yet* (e.g. "ControlLogix 5580", "SLC 500 5/05"),
+   so that row leaves the list; devices report catalog numbers, which match no row:
 
     ```sh
-    python tools/hw/append_result.py target/hw/2026-12-01_s7-1500-cpu/summary.json --model "S7-1500 CPU" \
+    python tools/hw/append_result.py target/hw/2026-12-01_s7-1500-cpu/summary.json --model "S7-1500 CPU 1516" \
         --scope "info, browse, reads, 10 min soak" --notes "anything worth knowing"
     ```
 

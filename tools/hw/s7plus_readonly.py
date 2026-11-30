@@ -37,7 +37,7 @@ def main(argv=None):
 
     from ciplink import S7PlusDriver
 
-    run = hwlib.Run("Siemens S7-1500 / S7-1200", "S7comm-plus")
+    run = hwlib.Run("Siemens S7-1500 / S7-1200", "S7comm-plus (TLS 1.3)")
     plc = S7PlusDriver(args.address, init_tags=False, tls_fingerprint=args.fingerprint)
     device = {"vendor": "Siemens"}
     if run.step("connect", plc.open, check=lambda ok: None if ok else "the PLC refused the connection"):

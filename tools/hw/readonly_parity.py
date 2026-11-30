@@ -16,9 +16,10 @@ interpreter and its installed ``ciplink``.
 
 The run lands in target/hw/<YYYY-MM-DD>_<product>/: ref.json and rust.json (every step's frames and results),
 report.json (the comparison) and summary.json (see hwlib.py: device identity without serial or controller name,
-pass/fail and timings per step).  It exits 1 if any step's frames or results differ.  Values that differ are
-counted, not failed (a live controller changes between the two runs), and so are scalar bit strings, which the
-reference took for BOOL arrays (fixed in 0.3.4).
+pass/fail and timings per step).  It exits 1 if any step's frames or results differ, or if the package raised in
+any step (an unreachable controller fails both drivers the same way).  Values that differ are counted, not failed
+(a live controller changes between the two runs), and so are scalar bit strings, which the reference took for BOOL
+arrays (fixed in 0.3.4).
 """
 
 import argparse
@@ -315,24 +316,33 @@ def self_test_guard():
             sys.exit(1)
 
 
+def step_ok(s):
+    """a step passes if its frames and results match and the package did not raise"""
+    return s["frames_identical"] and not s["result_mismatches"] and not s["rust_error"]
+
+
+def info_of(rust):
+    return next(s["value"] for s in rust["steps"] if s["name"] == "info") or {}
+
+
 def summarize(report, rust, out):
-    """summary.json of the comparison: the device without its serial or name, each step passed if identical"""
-    info = next(s["value"] for s in rust["steps"] if s["name"] == "info") or {}
-    rev = info.get("revision") or {}
-    run = hwlib.Run("Logix", "EtherNet/IP (Logix read-only parity with the reference driver)")
-    run.steps = [{"name": s["step"], "ok": s["frames_identical"] and not s["result_mismatches"],
+    """summary.json of the comparison: the device without its serial or name, each step passed per step_ok"""
+    info = info_of(rust)
+    run = hwlib.Run("Logix", "EtherNet/IP (CIP)")
+    run.extra["scope"] = "read-only parity with the reference driver"
+    run.steps = [{"name": s["step"], "ok": step_ok(s),
                   "ms": s["rust_wall_ms"], "ref_ms": s["ref_wall_ms"], "frames": s["frames"],
                   "frames_identical": s["frames_identical"], "result_mismatches": s["result_mismatches"],
                   "value_differences": s["value_differences"], "known_differences": s["known_differences"],
                   "error": s["rust_error"]} for s in report["steps"]]
-    run.extra = {"tag_count": rust["tag_count"], "frames_total": rust["frames_total"],
-                 "result_mismatches": report["result_mismatches"],
-                 "value_only_differences": report["value_only_differences"],
-                 "known_differences": report["known_differences"],
-                 "frame_mismatch_steps": [m["step"] for m in report["frame_mismatch_steps"]]}
+    run.extra |= {"tag_count": rust["tag_count"], "frames_total": rust["frames_total"],
+                  "result_mismatches": report["result_mismatches"],
+                  "value_only_differences": report["value_only_differences"],
+                  "known_differences": report["known_differences"],
+                  "frame_mismatch_steps": [m["step"] for m in report["frame_mismatch_steps"]]}
     run.write(out, {"vendor": info.get("vendor"), "product_name": info.get("product_name"),
                     "product_code": info.get("product_code"),
-                    "firmware": f"{rev['major']}.{rev['minor']}" if rev else None}, rust.get("version"))
+                    "firmware": hwlib.firmware(info.get("revision"))}, rust.get("version"))
     return run.ok
 
 
@@ -368,13 +378,12 @@ def main(argv=None):
         runs[impl] = json.loads(proc.stdout.strip().splitlines()[-1])
         print(f"{impl}: {runs[impl]['module']}, {runs[impl]['tag_count']} tags, {runs[impl]['frames_total']} frames")
     report = compare(runs["ref"], runs["rust"])
-    info = next(s["value"] for s in runs["rust"]["steps"] if s["name"] == "info") or {}
-    out = hwlib.run_dir(args.out, info.get("product_name"))
+    out = hwlib.run_dir(args.out, info_of(runs["rust"]).get("product_name"))
     for name, data in (("ref", runs["ref"]), ("rust", runs["rust"]), ("report", report)):
         with open(os.path.join(out, f"{name}.json"), "w") as file:
             json.dump(data, file, indent=1 if name == "report" else None)
     for s in report["steps"]:
-        flag = "ok " if s["frames_identical"] and not s["result_mismatches"] else "DIFF"
+        flag = "ok  " if step_ok(s) else "FAIL"
         print(f"{flag} {s['step']:<20} frames {s['frames']:>4} identical={s['frames_identical']!s:<5} "
               f"mismatch={s['result_mismatches']} values={s['value_differences']}  "
               f"wall {s['ref_wall_ms']:>8} / {s['rust_wall_ms']:>8} ms  cpu {s['ref_cpu_ms']:>7} / {s['rust_cpu_ms']:>7} ms"

@@ -15,7 +15,9 @@ RESULTS = os.path.join(ROOT, "docs", "hardware", "results.jsonl")
 PAGE = os.path.join(ROOT, "docs", "hardware.md")
 FIELDS = ("date", "family", "model", "firmware", "protocol", "ciplink_version", "scope", "result", "notes")
 
-# what the drivers support: (family, model, protocol, status without a hardware result)
+# what the drivers support: (family, model, protocol, status without a hardware result); a row leaves "No hardware
+# results yet" once a result has its family and protocol and a model containing its model name (or the row is the
+# only one of that family and protocol)
 SUPPORTED = [
     ("Logix", "ControlLogix", "EtherNet/IP (CIP)", "simulator only"),
     ("Logix", "CompactLogix", "EtherNet/IP (CIP)", "simulator only"),
@@ -54,10 +56,12 @@ time of every step. It exits non-zero if any step failed.
     reconnects and latency) and `--watch [SECONDS]` (poll and log every connection event with a timestamp while
     you pull the cable or download the PLC; Ctrl+C ends it).
 
-2. Append the run to `docs/hardware/results.jsonl`; this also regenerates this page:
+2. Append the run to `docs/hardware/results.jsonl`; this also regenerates this page. `--model` is required and
+   must contain the model name listed under *No hardware results yet* (e.g. "ControlLogix 5580", "SLC 500 5/05"),
+   so that row leaves the list; devices report catalog numbers, which match no row:
 
     ```sh
-    python tools/hw/append_result.py target/hw/2026-12-01_s7-1500-cpu/summary.json --model "S7-1500 CPU" \\
+    python tools/hw/append_result.py target/hw/2026-12-01_s7-1500-cpu/summary.json --model "S7-1500 CPU 1516" \\
         --scope "info, browse, reads, 10 min soak" --notes "anything worth knowing"
     ```
 
@@ -74,6 +78,12 @@ def load(path=RESULTS):
 
 def cell(text):
     return str(text if text is not None else "").replace("|", "\\|").replace("\n", " ")
+
+
+def covered(family, model, protocol, results):
+    only = sum(1 for f, _, p, _ in SUPPORTED if (f, p) == (family, protocol)) == 1
+    return any(r["family"] == family and r["protocol"] == protocol and (only or model.lower() in r["model"].lower())
+               for r in results)
 
 
 def render(results):
@@ -98,7 +108,7 @@ def render(results):
             "test suites against `ciplink-sim`, which plays the device; *untested*: not even that.", "",
             "| Family | Model | Protocol | Status |", "|---|---|---|---|"]
     for family, model, protocol, status in SUPPORTED:
-        if not any(r["family"] == family and model.lower() in r["model"].lower() for r in results):
+        if not covered(family, model, protocol, results):
             out.append(f"| {family} | {model} | {protocol} | {status} |")
     return "\n".join(out) + "\n\n" + HOW_TO
 

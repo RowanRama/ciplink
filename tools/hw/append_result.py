@@ -1,7 +1,11 @@
 """
 Appends one run (a runner's summary.json) to docs/hardware/results.jsonl and regenerates docs/hardware.md.
 
-    python tools/hw/append_result.py target/hw/<date>_<product>/summary.json [--model M] [--scope S] [--notes N]
+    python tools/hw/append_result.py target/hw/<date>_<product>/summary.json --model M [--scope S] [--notes N]
+
+The model must contain the model name the page lists under "No hardware results yet" (gen_matrix.SUPPORTED), e.g.
+"ControlLogix 5580", "SLC 500 5/05" or "S7-1500 CPU 1516-3 PN/DP", so that row leaves the list; devices report
+catalog numbers, which match no row.
 
 The line holds the date, family, model, firmware, protocol, ciplink version, scope, result and notes; nothing else
 of the summary (no product code, address or names).  Read it before committing.
@@ -16,10 +20,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen_matrix  # noqa: E402
 
 
-def entry(summary, model=None, scope=None, notes=None):
+def entry(summary, model, scope=None, notes=None):
     steps = summary["steps"]
     if scope is None:
-        scope = "read-only: " + ", ".join(s["name"] for s in steps)
+        scope = summary.get("scope") or "read-only: " + ", ".join(s["name"] for s in steps)
     if notes is None:
         parts = []
         failed = [s["name"] for s in steps if not s["ok"]]
@@ -37,7 +41,7 @@ def entry(summary, model=None, scope=None, notes=None):
             parts.append(f"watch: {events.count('disconnected')} disconnects, {events.count('connected')} reconnects")
         notes = "; ".join(parts) + "." if parts else ""
     return {"date": summary["date"], "family": summary["family"],
-            "model": model or summary["device"]["product_name"], "firmware": summary["device"]["firmware"],
+            "model": model, "firmware": summary["device"]["firmware"],
             "protocol": summary["protocol"], "ciplink_version": summary["ciplink_version"], "scope": scope,
             "result": summary["result"], "notes": notes}
 
@@ -45,8 +49,10 @@ def entry(summary, model=None, scope=None, notes=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("summary", help="a runner's summary.json")
-    parser.add_argument("--model", help="the model to list (default: the device's product name)")
-    parser.add_argument("--scope", help="what was tested, in a few words (default: the step names)")
+    parser.add_argument("--model", required=True,
+                        help='the model to list, containing a supported model name (e.g. "ControlLogix 5580")')
+    parser.add_argument("--scope", help="what was tested, in a few words (default: the runner's scope or the step "
+                                        "names)")
     parser.add_argument("--notes", help="notes (default: failed steps, soak and watch figures)")
     parser.add_argument("--results", default=gen_matrix.RESULTS)
     args = parser.parse_args(argv)

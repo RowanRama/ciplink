@@ -4,6 +4,8 @@ import json
 import os
 import sys
 
+import pytest
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "tools", "hw"))
 import append_result  # noqa: E402
@@ -33,7 +35,7 @@ def test_append_a_summary(tmp_path):
     path = tmp_path / "summary.json"
     path.write_text(json.dumps(summary))
     results = tmp_path / "results.jsonl"
-    assert append_result.main([str(path), "--results", str(results)]) == 0
+    assert append_result.main([str(path), "--results", str(results), "--model", "Meter 1"]) == 0
     (line,) = gen_matrix.load(str(results))
     assert line == {"date": "2026-12-01", "family": "Modbus", "model": "Meter 1", "firmware": "2.0",
                     "protocol": "Modbus TCP", "ciplink_version": "0.4.0", "scope": "read-only: connect, soak",
@@ -41,3 +43,22 @@ def test_append_a_summary(tmp_path):
                                                "latency 2.0 ms average, 3.0 ms p95, 4.0 ms max."}
     page = gen_matrix.render([line])
     assert "| Modbus | Meter 1 | 2.0 | Modbus TCP |" in page
+    assert "Modbus TCP devices" not in page  # the only Modbus TCP row: any Modbus TCP result covers it
+
+
+def test_a_result_covers_its_supported_row():
+    def row(family, model, protocol):
+        return {"date": "2026-12-01", "family": family, "model": model, "firmware": "1", "protocol": protocol,
+                "ciplink_version": "0.4.0", "scope": "", "result": "pass", "notes": ""}
+
+    untested = gen_matrix.render([row("SLC 500 / MicroLogix", "SLC 500 5/05", "EtherNet/IP (PCCC)"),
+                                  row("Logix", "ControlLogix 5580", "EtherNet/IP (CIP)")]).split("## No hardware")[1]
+    assert "| SLC 500 |" not in untested and "| MicroLogix |" in untested
+    assert "| ControlLogix |" not in untested and "| CompactLogix |" in untested
+    assert "| CIP |" in untested  # a Logix result is not a generic CIP device
+
+
+def test_append_needs_a_model(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        append_result.main([str(tmp_path / "summary.json")])
+    assert "--model" in capsys.readouterr().err
