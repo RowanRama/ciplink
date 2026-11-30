@@ -36,6 +36,20 @@ from .util import request_path, wrap_unconnected_send
 from ..cip import DataType
 
 
+def decode_generic(data_type, data, valid, log):
+    """(value, error) of generic reply data: the raw data without a data_type or data, else data_type decoded
+    when the reply is valid; error is the parse failure, if any"""
+    if data_type is None or not data:
+        return data, None
+    if not valid:
+        return None, None
+    try:
+        return data_type.decode(data), None
+    except Exception as err:
+        log.exception("Failed to parse reply")
+        return None, f"Failed to parse reply - {err}"
+
+
 class _GenericResponse:
     """Shared body of the generic responses: decodes data with the request's data_type, subclasses set _log"""
 
@@ -47,15 +61,9 @@ class _GenericResponse:
     def _parse_reply(self):
         super()._parse_reply()
 
-        if self.data_type is None or not self.data:
-            self.value = self.data
-        elif self.is_valid():
-            try:
-                self.value = self.data_type.decode(self.data)
-            except Exception as err:
-                self._log.exception("Failed to parse reply")
-                self._error = f"Failed to parse reply - {err}"
-                self.value = None
+        self.value, error = decode_generic(self.data_type, self.data, self.is_valid(), self._log)
+        if error:
+            self._error = error
 
 
 class GenericConnectedResponsePacket(_GenericResponse, SendUnitDataResponsePacket):

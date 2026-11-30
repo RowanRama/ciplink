@@ -50,6 +50,7 @@ from .packets import (
     GenericConnectedResponsePacket,
     GenericUnconnectedResponsePacket,
 )
+from .packets.cip import decode_generic
 from .tag import Tag
 from .util import cycle
 
@@ -365,16 +366,8 @@ class CIPDriver:
             response_class = GenericConnectedResponsePacket if connected else GenericUnconnectedResponsePacket
             response = response_class(_ReplyOf(data_type), raw)
             return Tag(name, response, data_type, error=response.error)
-        value = data
-        if data_type is not None and data:
-            value = None
-            if error is None:
-                try:
-                    value = data_type.decode(data)
-                except Exception as err:
-                    self.__log.exception("Failed to parse reply")
-                    error = f"Failed to parse reply - {err}"
-        return Tag(name, value, data_type, error=error)
+        value, parse_error = decode_generic(data_type, data, error is None, self.__log)
+        return Tag(name, value, data_type, error=error or parse_error)
 
     def send(self, request: RequestPacket) -> ResponsePacket:
         """

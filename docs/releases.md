@@ -7,7 +7,8 @@
   `get_extended_status`, `get_extended_status_code`, `status_kind`), `generic_message` reply parsing and
   `LogixMetadataCredentials.bundled()` now come from the Rust core instead of copies of the reference driver's
   Python code; the names, import paths and values are unchanged. `get_extended_status` of a truncated reply now
-  returns None instead of raising. See [Python API](api-python.md#lookup-tables-and-low-level-modules).
+  returns None instead of raising, so `generic_message` of an error reply with a truncated extended status now
+  returns a Tag whose error is the general status text (it used to raise). See [Python API](api-python.md#lookup-tables-and-low-level-modules).
 - :fire: Python: removed the internal modules `ciplink.socket_` (the Rust core does the transport; nothing used
   it), `ciplink._logix_bundle_codec` and `ciplink._logix_metadata_bundle` (the bundle is sealed into the core).
   They were importable but never documented. `examples/bundle_logix_metadata.py` runs against the reference

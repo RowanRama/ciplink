@@ -159,22 +159,28 @@ def _find_tag_index(tag):
 
 def get_service_status(status) -> str:
     """the text of a CIP general status"""
-    return _core.service_status_text(status)
+    return _core.service_status_text(status) if 0 <= status <= 0xFF else f"Unknown Error ({status:0>2x})"
 
 
 def get_extended_status(msg, start) -> Optional[str]:
     """the text of the extended status after the general status at msg[start], None if there is none"""
-    return _core.extended_status_text(msg, start)
+    return _core.extended_status_text(bytes(msg[start:]), 0)
 
 
 def get_extended_status_code(msg, start) -> Optional[int]:
     """the first word of the extended status of the general status at msg[start], None if there is none"""
-    return _core.extended_status_code(msg, start)
+    try:
+        return _core.extended_status_code(bytes(msg[start:]), 0)
+    except (TypeError, OverflowError, ValueError):
+        return None
 
 
 def status_kind(status: int, ext: Optional[int] = None) -> ErrorKind:
     """the ErrorKind of a CIP general status and its first extended status word"""
-    return ErrorKind(_core.status_kind(status, ext))
+    try:
+        return ErrorKind(_core.status_kind(status, ext))
+    except OverflowError:  # not a status byte or extended status word
+        return ErrorKind.DEVICE
 
 
 def response_error(response, message: Optional[str] = None) -> TagError:

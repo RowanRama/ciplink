@@ -14,7 +14,8 @@ PUBLIC = {
         "SHORT_STRING", "PADDED_EPATH", "PortSegment", "parse_connection_path", "with_forward_open",
         "configure_default_logger", "LOG_VERBOSE", "__version__", "__version_info__",
         "STATUS", "SERVICE_STATUS", "EXTEND_CODES", "VENDORS", "PRODUCT_TYPES", "STATES", "KEYSWITCH",
-        "EXTERNAL_ACCESS", "PCCC_ERROR_CODE",
+        "EXTERNAL_ACCESS", "PCCC_ERROR_CODE", "FileObjectServices", "FileObjectInstances",
+        "FileObjectInstanceAttributes", "UDINT", "n_bytes",
     ],
     "ciplink.adapter": ["Adapter"],
     "ciplink.server": ["TagServer"],
@@ -82,6 +83,13 @@ def test_status_helpers():
     assert get_extended_status(b"\x04\x00", 0) is None and get_extended_status_code(b"\x04\x00", 0) is None
     assert status_kind(0x05) is ErrorKind.NOT_FOUND and status_kind(0xFF, 0x2107) is ErrorKind.BAD_VALUE
     assert status_kind(0xFF) is ErrorKind.DEVICE
+    # any byte buffer and out-of-range codes, as the reference driver took them
+    text = "Connection in use  (01, 100)"
+    assert get_extended_status(bytearray(reply), 0) == get_extended_status(memoryview(reply), 0) == text
+    assert get_extended_status_code(bytearray(bytes(1) + reply), 1) == 0x0100
+    assert get_extended_status_code(reply, -1) is None and get_extended_status_code(None, 0) is None
+    assert get_service_status(0x100) == "Unknown Error (100)"
+    assert status_kind(0x100) is ErrorKind.DEVICE and status_kind(0xFF, 0x10000) is ErrorKind.DEVICE
 
 
 def test_bundled_metadata_credentials_load_from_the_core():
