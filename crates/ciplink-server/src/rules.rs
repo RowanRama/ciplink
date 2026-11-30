@@ -1,7 +1,7 @@
 //! Tag settings: decorators attached by UDT member or tag path, then the match-pattern rules and poll groups.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json};
@@ -722,14 +722,18 @@ fn join(index: &[u64]) -> String {
         .join(",")
 }
 
+/// PLC -> lowercase tag path -> its settings.
+type Memo = HashMap<String, IndexMap<String, Arc<Settings>>>;
+
 /// The resolvers of every PLC in a Config, memoized; `set_types` clears the memo.
 #[derive(Debug)]
 pub struct Rules {
     resolvers: HashMap<String, RwLock<Resolver>>,
     groups: HashMap<String, Vec<Map<String, Json>>>,
-    memo: Mutex<HashMap<(String, String), Settings>>,
+    memo: RwLock<Memo>,
 }
 
+/// Memoized paths per PLC; past it one is forgotten per new one.
 const MEMO_MAX: usize = 10_000;
 
 impl Rules {
@@ -752,7 +756,7 @@ impl Rules {
         Ok(Rules {
             resolvers,
             groups,
-            memo: Mutex::new(HashMap::new()),
+            memo: RwLock::default(),
         })
     }
 
@@ -771,28 +775,30 @@ impl Rules {
                 .set_types(tag_list, types);
         }
         self.memo
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
     }
 
-    /// See [`Resolver::effective`].
-    pub fn effective(&self, plc: &str, tag: &str) -> Settings {
-        let key = (plc.to_owned(), tag.to_lowercase());
+    /// See [`Resolver::effective`]; memoized and shared, so the per-value paths (deadband, info) copy nothing.
+    pub fn effective(&self, plc: &str, tag: &str) -> Arc<Settings> {
+        let key = tag.to_lowercase();
         if let Some(s) = self
             .memo
-            .lock()
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
+            .get(plc)
+            .and_then(|m| m.get(&key))
         {
-            return s.clone();
+            return Arc::clone(s);
         }
-        let settings = self.with(plc, |r| r.effective(tag));
-        let mut memo = self.memo.lock().unwrap_or_else(PoisonError::into_inner);
-        if memo.len() >= MEMO_MAX {
-            memo.clear();
+        let settings = Arc::new(self.with(plc, |r| r.effective(tag)));
+        let mut memo = self.memo.write().unwrap_or_else(PoisonError::into_inner);
+        let paths = memo.entry(plc.to_owned()).or_default();
+        if paths.len() >= MEMO_MAX {
+            paths.swap_remove_index(0); // forget one, not all
         }
-        memo.insert(key, settings.clone());
+        paths.insert(key, Arc::clone(&settings));
         settings
     }
 
@@ -1039,7 +1045,7 @@ mod tests {
                    {"match": ["Bench.*", "Other"], "units": "rpm", "max": 5, "writable": false, "nonsense": 1}]),
             json!([]),
         );
-        let eff = |tag: &str| Json::Object(r.effective("P", tag));
+        let eff = |tag: &str| Json::Object((*r.effective("P", tag)).clone());
         assert_eq!(
             eff("bench.speedsp"),
             json!({"writable": true, "max": 1800, "units": "rpm"})
@@ -1057,7 +1063,7 @@ mod tests {
                    {"match": "V.*", "max": 3, "description": "bit"}, {"match": "V", "writable": true}]),
             json!([]),
         );
-        let eff = |tag: &str| Json::Object(r.effective("P", tag));
+        let eff = |tag: &str| Json::Object((*r.effective("P", tag)).clone());
         assert_eq!(eff("W.3"), json!({"writable": true}));
         // max never applies to a bit
         assert_eq!(eff("V.0"), json!({"description": "bit", "writable": true}));
@@ -1069,11 +1075,16 @@ mod tests {
         let r = rules(json!([{"match": "*", "units": "u"}]), json!([]));
         for i in 0..MEMO_MAX + 10 {
             assert_eq!(
-                Json::Object(r.effective("P", &format!("T{i}"))),
+                Json::Object((*r.effective("P", &format!("T{i}"))).clone()),
                 json!({"units": "u"})
             );
         }
-        assert!(r.memo.lock().unwrap().len() <= MEMO_MAX);
+        let memo = r.memo.read().unwrap();
+        assert_eq!(memo["P"].len(), MEMO_MAX); // full, not cleared
+        assert!(memo["P"].contains_key("t10009")); // the newest stays
+        drop(memo);
+        // the same Settings, shared, until the types change
+        assert!(Arc::ptr_eq(&r.effective("P", "X"), &r.effective("P", "x")));
     }
 
     #[test]
@@ -1532,7 +1543,10 @@ mod tests {
         )
         .unwrap();
         let rules = Rules::new(&crate::config::load_config(&path).unwrap()).unwrap();
-        assert_eq!(Json::Object(rules.effective("P", "A")), json!({"min": 1}));
+        assert_eq!(
+            Json::Object((*rules.effective("P", "A")).clone()),
+            json!({"min": 1})
+        );
     }
 
     #[test]

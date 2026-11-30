@@ -17,6 +17,8 @@
   plain HTTP stays the default.  See [The tag server](server.md#tls).
 - :sparkles: `ciplink-server`: `GET /health` answers 503 while any PLC is not connected (the body is unchanged),
   and an optional `stats_token` in `[server]` makes `GET /stats` need it as a Bearer token.
+- :zap: `ciplink-server` serializes each changed value once for all the connections showing it, and tag settings
+  are shared from a cache that forgets one entry at a time instead of clearing itself at 10,000.
 
 ## ciplink 0.3.7
 

@@ -1028,3 +1028,22 @@ async fn writes_past_max_writes_per_session_are_busy_but_releases_go_out() {
     let r = h.write((id, &outbox), json!("SpeedSP"), json!(5)).await;
     assert_eq!(r[0], true); // done writes no longer count
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_changed_value_is_serialized_once_for_every_session() {
+    let mut h = hub();
+    let (a, ao) = h.session("op");
+    let (b, bo) = h.session("viewer");
+    h.subscribe(a, 1, json!(["Speed"]), 1);
+    h.subscribe(b, 1, json!(["Speed", "P/Speed"]), 1);
+    ao.lock().values.clear();
+    bo.lock().values.clear();
+    h.hub.worker_event(Event::Values(
+        "P".into(),
+        vec![("Speed".into(), entry(json!(1.5), 7))],
+    ));
+    let (qa, qb) = (ao.lock(), bo.lock());
+    assert!(Arc::ptr_eq(&qa.values["Speed"], &qb.values["Speed"]));
+    assert!(Arc::ptr_eq(&qb.values["Speed"], &qb.values["P/Speed"]));
+    assert_eq!(&*qa.values["Speed"], r#"[1.5,"good",7,null]"#);
+}
