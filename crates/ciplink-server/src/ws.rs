@@ -229,6 +229,9 @@ fn py_value_repr(value: &Json) -> String {
 
 /// One client message, run on the service; a bad one gets an error message.
 pub fn handle(service: &mut TagService, id: ClientId, outbox: &Outbox, text: &str) {
+    if service.token(id).is_none() {
+        return; // closed meanwhile
+    }
     let msg: Json = match serde_json::from_str(text) {
         Ok(msg) => msg,
         Err(err) => {
