@@ -32,7 +32,8 @@ class S7PlusDriver(_Session):
     fingerprint seen at the latest handshake, and ``tls_fingerprint`` pins it (the connection is refused when the
     PLC presents another certificate).
 
-    ``reconnect``, ``keep_alive``, :meth:`read_async`, :meth:`write_async`, :meth:`subscribe` and
+    ``reconnect``, ``keep_alive``, ``max_queue``, ``request_deadline``, :meth:`read_async`, :meth:`write_async`,
+    :meth:`subscribe` and
     :meth:`on_connection` are those of :class:`~ciplink.LogixDriver`.
 
     :param path: ``host`` or ``host:port`` (port 102 by default)
@@ -45,11 +46,12 @@ class S7PlusDriver(_Session):
 
     def __init__(self, path: str, *, socket_timeout: Optional[float] = 10.0, init_tags: bool = True,
                  tls_fingerprint: Optional[str] = None, reconnect: bool = True,
-                 keep_alive: Optional[float] = 15.0):
+                 keep_alive: Optional[float] = 15.0, max_queue: Optional[int] = None,
+                 request_deadline: Optional[float] = None):
         self._init_session()
         self._path = path
         self._core = _core.S7PlusDriver(path, socket_timeout, bool(init_tags), tls_fingerprint, bool(reconnect),
-                                        keep_alive)
+                                        keep_alive, max_queue, request_deadline)
 
     def open(self) -> bool:
         """connects, creates a session and browses (``init_tags``); False if the PLC refused the connection"""

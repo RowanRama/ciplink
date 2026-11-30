@@ -6,6 +6,17 @@
   `ResponseError` instead of opening with a truncated ID.
 - :bug: a TCP connect that fails keeps the OS error: `Failed to open socket to host:port: <reason>` (refused,
   timed out, no route, name not found) for Modbus and S7comm-plus, and in the Logix/SLC debug log.
+- :sparkles: `reconnecting` connection events carry the error that keeps the link down (the loss for attempt 1,
+  then the previous attempt's failure, `reconnect refused by the target` for a refusal) in every binding: the
+  `error` of Python's `ConnectionEvent`, the C JSON and C++ `ConnectionEvent`, `ConnectionEventArgs.Error` in C#.
+  A lost link and failed or refused reconnects are logged at warning level, naming the endpoint.
+- :sparkles: optional `max_queue` (a request beyond it fails at once) and `request_deadline` (a request that waited
+  longer in the queue fails without being sent) on every session driver, in every binding; both off by default.
+  See [Async, subscriptions and reconnect](sessions.md#queue-limit-and-request-deadline).
+- :zap: accessors that do no I/O (`tags`, `data_types`, `name`, `info`, `socket_timeout`, `connection_size`,
+  `tags_version`, the driver's text) read a snapshot the session updates after every request, so they no longer
+  wait behind a reconnect, a browse or a tag upload.
+- :loud_sound: each session thread is named `ciplink-session <host:port>`, and its log lines name the endpoint.
 
 ## ciplink 0.3.7
 

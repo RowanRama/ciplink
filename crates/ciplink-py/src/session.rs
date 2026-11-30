@@ -40,6 +40,29 @@ pub(crate) fn session_options(
     })
 }
 
+/// `options` with the drivers' `max_queue` (most requests waiting, None: no limit) and `request_deadline`
+/// (seconds a request may wait in the queue, None: no limit) arguments.
+pub(crate) fn with_limits(
+    options: SessionOptions,
+    max_queue: Option<usize>,
+    request_deadline: Option<f64>,
+) -> PyResult<SessionOptions> {
+    let request_deadline = match request_deadline {
+        None => None,
+        Some(s) if s.is_finite() && s > 0.0 => Some(Duration::from_secs_f64(s)),
+        Some(_) => {
+            return Err(PyValueError::new_err(
+                "request_deadline must be a positive finite number of seconds or None",
+            ));
+        }
+    };
+    Ok(SessionOptions {
+        max_queue,
+        request_deadline,
+        ..options
+    })
+}
+
 pub(crate) fn subscribe_options(
     interval: f64,
     deadband: Option<f64>,
@@ -119,7 +142,8 @@ fn changes_callback(f: Py<PyAny>) -> impl Fn(Changes) + Send + Sync + 'static {
 }
 
 /// The connection callback: `f(event, error, attempt, delay)` with `event` 'connected', 'disconnected'
-/// (`error` its message) or 'reconnecting' (`attempt` from 1, `delay` in seconds).
+/// (`error` its message) or 'reconnecting' (`attempt` from 1, `delay` in seconds, `error` why the link is down:
+/// the loss for attempt 1, else the previous attempt's failure).
 pub(crate) fn connection_callback(f: Py<PyAny>) -> ConnectionCallback {
     Box::new(move |event| {
         Python::try_attach(|py| {
@@ -128,9 +152,13 @@ pub(crate) fn connection_callback(f: Py<PyAny>) -> ConnectionCallback {
                 ConnectionEvent::Disconnected { error } => {
                     ("disconnected", Some(error.to_string()), None, None)
                 }
-                ConnectionEvent::Reconnecting { attempt, delay } => (
+                ConnectionEvent::Reconnecting {
+                    attempt,
+                    delay,
+                    cause,
+                } => (
                     "reconnecting",
-                    None,
+                    Some(cause.to_string()),
                     Some(*attempt),
                     Some(delay.as_secs_f64()),
                 ),

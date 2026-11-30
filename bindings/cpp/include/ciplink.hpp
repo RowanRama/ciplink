@@ -423,12 +423,26 @@ enum class ConnectionState { Closed, Connected, Reconnecting };
 struct ConnectionEvent {
     /// "connected", "disconnected" or "reconnecting".
     std::string event;
-    /// What failed ("disconnected").
+    /// What failed ("disconnected"), or why the link is still down ("reconnecting": the loss for attempt 1, the
+    /// previous attempt's failure after that).
     std::string error;
     /// The attempt number, from 1 ("reconnecting").
     uint32_t attempt = 0;
     /// The wait before the attempt in seconds ("reconnecting").
     double delay = 0;
+
+    /// The event from the C library's JSON (see CiplinkConnectionCallback).
+    static ConnectionEvent from_json(const char* json) {
+        ConnectionEvent e;
+        Value parsed = parse_json(json);
+        for (auto& kv : parsed.as_struct()) {
+            if (kv.first == "event") e.event = kv.second.as_string();
+            else if (kv.first == "error") e.error = kv.second.as_string();
+            else if (kv.first == "attempt") e.attempt = uint32_t(kv.second.as_int());
+            else if (kv.first == "delay") e.delay = kv.second.as_double();
+        }
+        return e;
+    }
 };
 
 /// A running subscription from Logix::subscribe or Slc::subscribe (movable, not copyable). Destroying it or close()
@@ -476,7 +490,8 @@ private:
 /// A Logix or Slc driver does its I/O on a session thread of its own: calls from several threads queue up, reads
 /// queued together go out as one read, and after a lost link the driver reconnects in the background (options
 /// "reconnect", "reconnect_min", "reconnect_max", "keep_alive"; see ciplink_logix_new). While it reconnects, reads
-/// and writes fail at once with a Comm error.
+/// and writes fail at once with a Comm error. Options "max_queue" (most requests waiting) and "request_deadline"
+/// (seconds a request may wait in the queue) bound the queue; both are off by default.
 class Driver {
 public:
     Driver(Driver&&) noexcept = default;
@@ -515,14 +530,7 @@ public:
         auto fn = std::make_unique<std::function<void(const ConnectionEvent&)>>(std::move(f));
         auto trampoline = [](void* user, const char* json) {
             try {
-                ConnectionEvent e;
-                Value parsed = parse_json(json);
-                for (auto& kv : parsed.as_struct()) {
-                    if (kv.first == "event") e.event = kv.second.as_string();
-                    else if (kv.first == "error") e.error = kv.second.as_string();
-                    else if (kv.first == "attempt") e.attempt = uint32_t(kv.second.as_int());
-                    else if (kv.first == "delay") e.delay = kv.second.as_double();
-                }
+                ConnectionEvent e = ConnectionEvent::from_json(json);
                 (*static_cast<std::function<void(const ConnectionEvent&)>*>(user))(e);
             } catch (...) {
             }

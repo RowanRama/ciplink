@@ -252,6 +252,8 @@ def test_connection_events_and_reconnect(sim):
     assert kinds[:3] == ["connected", "disconnected", "reconnecting"] and kinds[-1] == "connected"
     assert events[1].error  # why the link was lost
     attempts = [e for e in events if e.event == "reconnecting"]
+    assert attempts[0].error == events[1].error  # attempt 1: the loss
+    assert all(e.error for e in attempts)  # later: the previous attempt's failure
     assert [e.attempt for e in attempts[:3]] == [1, 2, 3][:len(attempts[:3])]
     assert attempts[0].delay == pytest.approx(0.1)
     assert all(b.delay >= a.delay for a, b in zip(attempts, attempts[1:]))  # backoff doubles
@@ -299,6 +301,39 @@ def test_bad_session_options_are_value_errors(sim):
     with LogixDriver(sim.address) as plc:
         with pytest.raises(ValueError):
             plc.subscribe("dint1", interval=0)
+
+
+def test_max_queue_fails_a_request_beyond_it_at_once(sim):
+    plc = LogixDriver(sim.address, max_queue=0)
+    with pytest.raises(CommError, match="request queue full: 0 requests waiting"):
+        plc.read("dint1")
+    from ciplink import ModbusDriver, S7PlusDriver
+
+    for driver, tag in ((SLCDriver(sim.address, max_queue=0), "N7:0"),
+                        (ModbusDriver("tcp://127.0.0.1:1", max_queue=0, request_deadline=1), "hr0"),
+                        (S7PlusDriver("127.0.0.1:1", max_queue=0, request_deadline=1), "x")):
+        with pytest.raises(CommError, match="request queue full"):
+            driver.read(tag)
+
+
+def test_request_deadline_fails_a_request_that_waited_too_long(sim):
+    with pytest.raises(ValueError):
+        LogixDriver(sim.address, request_deadline=0)
+    with LogixDriver(sim.address, request_deadline=0.05) as plc:
+        sim.cmd("fault", fault={"delay_ms": 300})
+        try:
+            async def main():
+                # the write runs alone for at least 300 ms; the read queued behind it waits that long
+                write = asyncio.ensure_future(plc.write_async("dint_ary[4]", 4))
+                read = asyncio.ensure_future(plc.read_async("dint1"))
+                return await asyncio.gather(write, read, return_exceptions=True)
+
+            write, read = asyncio.run(main())
+        finally:
+            sim.cmd("clear_faults")
+        assert write.error is None
+        assert isinstance(read, CommError) and "deadline" in str(read)
+        assert plc.read("dint1").error is None  # fresh requests run
 
 
 # ---- closing with work pending

@@ -315,11 +315,24 @@ fn session_options_are_checked() {
         r#"{"reconnect": false, "reconnect_min": 0.5, "reconnect_max": 2, "keep_alive": null}"#,
     );
     driver(ciplink_slc_new, &server, r#"{"keep_alive": 5}"#);
+    let parse = |text: &str| {
+        let json: Json = serde_json::from_str(text).unwrap();
+        session::session_options(json.as_object().unwrap())
+            .ok()
+            .unwrap()
+    };
+    let limits = parse(r#"{"max_queue": 10, "request_deadline": 2.5}"#);
+    assert_eq!(limits.max_queue, Some(10));
+    assert_eq!(limits.request_deadline, Some(Duration::from_millis(2500)));
+    let none = parse(r#"{"max_queue": null, "request_deadline": null}"#);
+    assert_eq!((none.max_queue, none.request_deadline), (None, None));
     for bad in [
         r#"{"reconnect": 1}"#,
         r#"{"reconnect_min": 0}"#,
         r#"{"reconnect_max": "x"}"#,
         r#"{"keep_alive": -1}"#,
+        r#"{"max_queue": -1}"#,
+        r#"{"request_deadline": 0}"#,
     ] {
         let path = cstr("127.0.0.1");
         let options = cstr(bad);
@@ -329,6 +342,19 @@ fn session_options_are_checked() {
         assert_eq!(st, CiplinkStatus::InvalidArgument, "{bad}");
         assert!(h.is_null());
     }
+}
+
+#[test]
+fn a_full_queue_fails_a_request_at_once() {
+    let (_sim, server) = serve("example_controller.json");
+    // no room at all: the read is refused before it is queued
+    let d = driver(ciplink_logix_new, &server, r#"{"max_queue": 0}"#);
+    let (st, r) = read_async(&d, &["dint1"], None);
+    assert_eq!(st, CiplinkStatus::Ok);
+    let (st, message) = wait(r, -1);
+    free(r);
+    assert_eq!(st, CiplinkStatus::Comm);
+    assert_eq!(message, "request queue full: 0 requests waiting");
 }
 
 // ------------------------------------------------------------------------------------------------ subscriptions
@@ -486,6 +512,10 @@ fn connection_events_follow_a_lost_link_and_its_reconnect() {
     assert_eq!(events[2]["event"], "reconnecting");
     assert_eq!(events[2]["attempt"], 1);
     assert_eq!(events[2]["delay"], 0.02);
+    assert_eq!(
+        events[2]["error"], events[1]["error"],
+        "the cause: the loss"
+    );
     assert_eq!(events.last().unwrap()["event"], "connected");
     // SAFETY: a live handle.
     assert_eq!(

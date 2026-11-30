@@ -796,19 +796,26 @@ fn pairs(names: &[String], values: Vec<Value>) -> Vec<(&str, Value)> {
 #[pymethods]
 impl PySlcDriver {
     #[new]
-    #[pyo3(signature = (path, socket_timeout=Some(5.0), connection_size=500, reconnect=true, keep_alive=Some(30.0)))]
+    #[pyo3(signature = (path, socket_timeout=Some(5.0), connection_size=500, reconnect=true, keep_alive=Some(30.0),
+                        max_queue=None, request_deadline=None))]
     fn new(
         path: &str,
         socket_timeout: Option<f64>,
         connection_size: i64,
         reconnect: bool,
         keep_alive: Option<f64>,
+        max_queue: Option<usize>,
+        request_deadline: Option<f64>,
     ) -> PyResult<Self> {
         Ok(PySlcDriver {
             inner: SlcDriver::with_session(
                 path,
                 cip_options(socket_timeout, connection_size)?,
-                session::session_options(reconnect, keep_alive)?,
+                session::with_limits(
+                    session::session_options(reconnect, keep_alive)?,
+                    max_queue,
+                    request_deadline,
+                )?,
                 tcp_connector(),
             )
             .py()?,
@@ -1210,7 +1217,7 @@ impl PyLogixDriver {
     #[new]
     #[pyo3(signature = (path, init_tags=true, init_program_tags=true, tag_namespace_filter=String::new(),
                         lazy_tags=false, tag_cache_file=None, socket_timeout=Some(5.0), connection_size=4000,
-                        reconnect=true, keep_alive=Some(30.0)))]
+                        reconnect=true, keep_alive=Some(30.0), max_queue=None, request_deadline=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         path: &str,
@@ -1223,6 +1230,8 @@ impl PyLogixDriver {
         connection_size: i64,
         reconnect: bool,
         keep_alive: Option<f64>,
+        max_queue: Option<usize>,
+        request_deadline: Option<f64>,
     ) -> PyResult<Self> {
         let options = LogixOptions {
             init_tags,
@@ -1237,7 +1246,11 @@ impl PyLogixDriver {
             inner: LogixDriver::with_session(
                 path,
                 options,
-                session::session_options(reconnect, keep_alive)?,
+                session::with_limits(
+                    session::session_options(reconnect, keep_alive)?,
+                    max_queue,
+                    request_deadline,
+                )?,
                 hook_connector(Arc::clone(&hook)),
             )
             .py()?,

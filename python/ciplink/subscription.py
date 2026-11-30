@@ -31,7 +31,8 @@ ConnectionEvent.__doc__ = """\
 A change of a driver's connection, passed to the callback of :meth:`~ciplink.LogixDriver.on_connection`.
 
 ``event`` is ``'connected'`` (opened, or reconnected), ``'disconnected'`` (``error``: why, as text) or
-``'reconnecting'`` (``attempt`` from 1, due after ``delay`` seconds).
+``'reconnecting'`` (``attempt`` from 1, due after ``delay`` seconds; ``error``: why the link is down, the loss for
+attempt 1 and the previous attempt's failure after that).
 """
 
 

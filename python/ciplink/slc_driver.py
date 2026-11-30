@@ -116,7 +116,8 @@ class SLCDriver(CIPDriver, _Session):
     """
     An Ethernet/IP Client driver for reading and writing of data files in SLC or MicroLogix PLCs.
 
-    ``reconnect`` and ``keep_alive`` are those of :class:`~ciplink.LogixDriver`, and so are :meth:`read_async`,
+    ``reconnect``, ``keep_alive``, ``max_queue`` and ``request_deadline`` are those of :class:`~ciplink.LogixDriver`,
+    and so are :meth:`read_async`,
     :meth:`write_async`, :meth:`subscribe` and :meth:`on_connection`.  Reads of several callers are not merged
     (one bad address fails a whole SLC read), but they share the driver's one session.
     """
@@ -125,9 +126,10 @@ class SLCDriver(CIPDriver, _Session):
     _auto_slot_cip_path = True
 
     def __init__(self, path, *args, connection_size=500, reconnect: bool = True,
-                 keep_alive: Optional[float] = 30.0, **kwargs):
+                 keep_alive: Optional[float] = 30.0, max_queue: Optional[int] = None,
+                 request_deadline: Optional[float] = None, **kwargs):
         self._init_session()
-        self._session_options = (bool(reconnect), keep_alive)
+        self._session_options = (bool(reconnect), keep_alive, max_queue, request_deadline)
         super().__init__(path, *args, connection_size=connection_size, **kwargs)  # SLC/MicroLogix: standard Forward Open
 
     def _make_core(self, path, socket_timeout, connection_size):

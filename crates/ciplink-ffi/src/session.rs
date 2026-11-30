@@ -44,7 +44,8 @@ pub type CiplinkChanges =
 
 /// Called with each change of the link, on the driver's callback thread, as JSON (valid only during the call):
 /// `{"event":"connected"}`, `{"event":"disconnected","error":"..."}` or
-/// `{"event":"reconnecting","attempt":3,"delay":0.4}` (the attempt number from 1, the wait before it in seconds).
+/// `{"event":"reconnecting","attempt":3,"delay":0.4,"error":"..."}` (the attempt number from 1, the wait before it in
+/// seconds, and why the link is down: the loss for attempt 1, the previous attempt's failure after that).
 pub type CiplinkConnectionCallback =
     Option<unsafe extern "C" fn(user: *mut c_void, event_json: *const c_char)>;
 
@@ -77,8 +78,9 @@ fn seconds(j: &Json, key: &str) -> FfiResult<Duration> {
         .ok_or_else(|| FfiError::Invalid(format!("option {key} must be positive seconds")))
 }
 
-/// The session keys of a Logix, SLC or Modbus options object: `reconnect`, `reconnect_min`, `reconnect_max`,
-/// `keep_alive`.
+/// The session keys of a Logix, SLC, Modbus or S7comm-plus options object: `reconnect`, `reconnect_min`,
+/// `reconnect_max`, `keep_alive`, `max_queue` (most requests waiting, null for no limit), `request_deadline`
+/// (seconds a request may wait in the queue, null for no limit).
 pub(crate) fn session_options(o: &Map<String, Json>) -> FfiResult<SessionOptions> {
     session_options_with(o, SessionOptions::default())
 }
@@ -102,6 +104,22 @@ pub(crate) fn session_options_with(
         None => {}
         Some(Json::Null) => s.keep_alive = None,
         Some(j) => s.keep_alive = Some(seconds(j, "keep_alive")?),
+    }
+    match o.get("max_queue") {
+        None | Some(Json::Null) => {}
+        Some(j) => {
+            s.max_queue = Some(
+                j.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        FfiError::Invalid("option max_queue must be a count or null".into())
+                    })?,
+            );
+        }
+    }
+    match o.get("request_deadline") {
+        None | Some(Json::Null) => {}
+        Some(j) => s.request_deadline = Some(seconds(j, "request_deadline")?),
     }
     Ok(s)
 }
@@ -414,10 +432,15 @@ fn event_json(event: &ConnectionEvent) -> String {
         ConnectionEvent::Disconnected { error } => {
             serde_json::json!({"event": "disconnected", "error": status_of(&FfiError::Core(error.clone())).1})
         }
-        ConnectionEvent::Reconnecting { attempt, delay } => serde_json::json!({
+        ConnectionEvent::Reconnecting {
+            attempt,
+            delay,
+            cause,
+        } => serde_json::json!({
             "event": "reconnecting",
             "attempt": attempt,
             "delay": delay.as_secs_f64(),
+            "error": status_of(&FfiError::Core(cause.clone())).1,
         }),
     }
     .to_string()

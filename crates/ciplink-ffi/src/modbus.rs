@@ -133,7 +133,8 @@ fn tags_json(map: &TagMap) -> String {
 /// (of tags without one: `"ABCD"` (default), `"CDAB"`, `"BADC"`, `"DCBA"`), `write_multiple` (always FC15/16,
 /// default false), `keep_alive_address` (a plain address the keep-alive reads instead of sending FC08, default
 /// null), `reconnect` (true), `reconnect_min` (0.1), `reconnect_max` (10), `keep_alive` (seconds, or null for
-/// never; absent: 30 over TCP, never for `rtu://`).
+/// never; absent: 30 over TCP, never for `rtu://`), `max_queue` and `request_deadline` (null) as
+/// [`ciplink_logix_new`].
 ///
 /// # Safety
 /// As [`ciplink_logix_new`].

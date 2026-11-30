@@ -626,6 +626,23 @@ int main(int argc, char** argv) {
         }
         ciplink::Cip cip(logix_path);
         expect_error(CIPLINK_STATUS_UNSUPPORTED, [&] { cip.on_connection([](const ciplink::ConnectionEvent&) {}); });
+        // a reconnecting event carries why the link is down
+        auto e = ciplink::ConnectionEvent::from_json(
+            "{\"event\":\"reconnecting\",\"attempt\":2,\"delay\":0.2,\"error\":\"reconnect refused by the target\"}");
+        CHECK(e.event == "reconnecting" && e.attempt == 2 && e.delay == 0.2);
+        CHECK(e.error == "reconnect refused by the target");
+    });
+
+    run("queue_limit_option", [] {
+        ciplink::Logix plc(logix_path, "{\"max_queue\": 0, \"request_deadline\": 5}");
+        try {
+            plc.read_async({"dint1"}).get();
+            CHECK(false);
+        } catch (const ciplink::Error& err) {
+            CHECK(err.status() == CIPLINK_STATUS_COMM);
+            CHECK(std::string(err.what()) == "request queue full: 0 requests waiting");
+        }
+        expect_error(CIPLINK_STATUS_INVALID_ARGUMENT, [] { ciplink::Logix bad(logix_path, "{\"request_deadline\": 0}"); });
     });
 
     run("close_and_destroy_settle_pending_futures", [] {

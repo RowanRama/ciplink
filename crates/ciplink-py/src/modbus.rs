@@ -76,7 +76,7 @@ impl PyModbusDriver {
     #[new]
     #[pyo3(signature = (path, map_file=None, socket_timeout=1.0, max_registers=125, max_bits=2000, max_gap=8,
                         word_order="ABCD", write_multiple=false, keep_alive_address=None, reconnect=true,
-                        keep_alive=None))]
+                        keep_alive=None, max_queue=None, request_deadline=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         path: &str,
@@ -90,6 +90,8 @@ impl PyModbusDriver {
         keep_alive_address: Option<String>,
         reconnect: bool,
         keep_alive: Option<&Bound<'_, PyAny>>,
+        max_queue: Option<usize>,
+        request_deadline: Option<f64>,
     ) -> PyResult<Self> {
         let map = map_file.map(TagMap::load).transpose().py()?;
         let word_order = WordOrder::parse(word_order).ok_or_else(|| {
@@ -116,6 +118,7 @@ impl PyModbusDriver {
             Some(k) if !k.is_none() => session::session_options(reconnect, Some(k.extract()?))?,
             _ => session::session_options(reconnect, None)?,
         };
+        let session = session::with_limits(session, max_queue, request_deadline)?;
         Ok(PyModbusDriver {
             inner: ModbusDriver::with_session(path, options, session, modbus_connector()).py()?,
         })

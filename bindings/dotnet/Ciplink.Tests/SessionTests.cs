@@ -223,8 +223,10 @@ public sealed class SessionTests
         Assert.True(events.TryTake(out e, Long));
         Assert.Equal("disconnected", e!.Event);
         Assert.False(string.IsNullOrEmpty(e.Error));
+        string? lostBecause = e.Error;
         Assert.True(events.TryTake(out e, Long));
         Assert.Equal(("reconnecting", (int?)1, (TimeSpan?)TimeSpan.FromMilliseconds(20)), (e!.Event, e.Attempt, e.Delay));
+        Assert.Equal(lostBecause, e.Error); // the cause of attempt 1: the loss
         Assert.True(events.TryTake(out e, Long));
         Assert.Equal("connected", e!.Event);
 
@@ -234,6 +236,31 @@ public sealed class SessionTests
         plc.Close();
         Assert.Equal(ConnectionState.Closed, plc.ConnectionState);
         Assert.False(events.TryTake(out _, TimeSpan.FromMilliseconds(200)), "Close raised an event");
+    }
+
+    [Fact]
+    public void MaxQueue_fails_a_request_beyond_it_at_once()
+    {
+        using var plc = new LogixDriver(_sim.LogixPath, new LogixOptions { MaxQueue = 0 });
+        var e = Assert.Throws<CiplinkException>(() => plc.Read("uint1"));
+        Assert.Equal(CiplinkStatus.Comm, e.Status);
+        Assert.Equal("request queue full: 0 requests waiting", e.Message);
+    }
+
+    [Fact]
+    public async Task RequestDeadline_fails_a_request_that_waited_too_long_unsent()
+    {
+        using var plc = OpenPlc(new LogixOptions { RequestDeadline = TimeSpan.FromMilliseconds(50) });
+        await WithDelay(300, async () =>
+        {
+            // the write runs alone for at least 300 ms; the read queued behind it waits that long
+            Task<IReadOnlyList<Tag>> write = plc.WriteAsync(("uint1", 5));
+            Task<IReadOnlyList<Tag>> read = plc.ReadAsync("uint1");
+            Assert.True((await write)[0].IsOk);
+            var e = await Assert.ThrowsAsync<CiplinkException>(() => read);
+            Assert.Equal(CiplinkStatus.Comm, e.Status);
+            Assert.StartsWith("request waited longer than its deadline", e.Message);
+        });
     }
 
     [Fact]
