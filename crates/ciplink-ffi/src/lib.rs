@@ -582,7 +582,9 @@ fn create(
 /// `tag_namespace_filter` (""), `lazy_tags` (false), `tag_cache_file` (null), `reconnect` (reconnect in the
 /// background after an open link is lost, true), `reconnect_min` (seconds before the first attempt, doubled after
 /// each failed one, 0.1), `reconnect_max` (longest wait between attempts, 10), `keep_alive` (seconds without
-/// traffic before a keep-alive request, null for never, 30).
+/// traffic before a keep-alive request, null for never, 30), `max_queue` (most requests waiting in the queue: one
+/// more fails at once with a Comm error, null for no limit, the default), `request_deadline` (seconds a request may
+/// wait in the queue: one taken later fails with a Comm error without being sent, null for no limit, the default).
 ///
 /// # Safety
 /// `path` and `options_json` are NULL or NUL-terminated strings; `out` is NULL or writable.
@@ -603,7 +605,8 @@ pub unsafe extern "C" fn ciplink_logix_new(
 }
 
 /// Creates an SLC 500 / MicroLogix driver. Options: `socket_timeout` (default 5), `connection_size` (500), and
-/// `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive` as [`ciplink_logix_new`].
+/// `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline` as
+/// [`ciplink_logix_new`].
 ///
 /// # Safety
 /// As [`ciplink_logix_new`].

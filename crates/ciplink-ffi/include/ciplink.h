@@ -109,7 +109,8 @@ typedef void (*CiplinkChanges)(void *user, const char *results_json);
 
 // Called with each change of the link, on the driver's callback thread, as JSON (valid only during the call):
 // `{"event":"connected"}`, `{"event":"disconnected","error":"..."}` or
-// `{"event":"reconnecting","attempt":3,"delay":0.4}` (the attempt number from 1, the wait before it in seconds).
+// `{"event":"reconnecting","attempt":3,"delay":0.4,"error":"..."}` (the attempt number from 1, the wait before it in
+// seconds, and why the link is down: the loss for attempt 1, the previous attempt's failure after that).
 typedef void (*CiplinkConnectionCallback)(void *user, const char *event_json);
 
 #ifdef __cplusplus
@@ -124,7 +125,9 @@ extern "C" {
 // `tag_namespace_filter` (""), `lazy_tags` (false), `tag_cache_file` (null), `reconnect` (reconnect in the
 // background after an open link is lost, true), `reconnect_min` (seconds before the first attempt, doubled after
 // each failed one, 0.1), `reconnect_max` (longest wait between attempts, 10), `keep_alive` (seconds without
-// traffic before a keep-alive request, null for never, 30).
+// traffic before a keep-alive request, null for never, 30), `max_queue` (most requests waiting in the queue: one
+// more fails at once with a Comm error, null for no limit, the default), `request_deadline` (seconds a request may
+// wait in the queue: one taken later fails with a Comm error without being sent, null for no limit, the default).
 //
 // # Safety
 // `path` and `options_json` are NULL or NUL-terminated strings; `out` is NULL or writable.
@@ -133,7 +136,8 @@ enum CiplinkStatus ciplink_logix_new(const char *path,
                                      struct CiplinkDriver **out);
 
 // Creates an SLC 500 / MicroLogix driver. Options: `socket_timeout` (default 5), `connection_size` (500), and
-// `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive` as [`ciplink_logix_new`].
+// `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline` as
+// [`ciplink_logix_new`].
 //
 // # Safety
 // As [`ciplink_logix_new`].
@@ -594,7 +598,8 @@ const char *ciplink_version(void);
 // "product_name"}`), `app_name`, `app_version`, `eds` (`{"$bytes": hex}`) or `eds_file` (a path), `eds_name`, `bind`
 // (the local IPv4 address, default `"0.0.0.0"`), `port` (44818) and `io_port` (2222; 0 picks a free port),
 // `rpi_min` and `rpi_max` (seconds, default 0.002 and 3.2), `input_only_heartbeat` (238), `listen_only_heartbeat`
-// (237) and `mac` (6 numbers).
+// (237), `mac` (6 numbers), `max_sessions` (most TCP sessions at once, 64) and `idle_timeout` (seconds a TCP
+// session may stay silent before it is closed, 120; null or 0 for never).
 //
 // # Safety
 // `config_json` is NULL or NUL-terminated; `out` is writable.
@@ -710,7 +715,8 @@ void ciplink_adapter_free(struct CiplinkAdapter *adapter);
 // (of tags without one: `"ABCD"` (default), `"CDAB"`, `"BADC"`, `"DCBA"`), `write_multiple` (always FC15/16,
 // default false), `keep_alive_address` (a plain address the keep-alive reads instead of sending FC08, default
 // null), `reconnect` (true), `reconnect_min` (0.1), `reconnect_max` (10), `keep_alive` (seconds, or null for
-// never; absent: 30 over TCP, never for `rtu://`).
+// never; absent: 30 over TCP, never for `rtu://`), `max_queue` and `request_deadline` (null) as
+// [`ciplink_logix_new`].
 //
 // # Safety
 // As [`ciplink_logix_new`].
@@ -760,8 +766,8 @@ enum CiplinkStatus ciplink_modbus_send_pdu(const struct CiplinkDriver *handle,
 // `options_json` may be NULL or `{}`; keys (all optional): `socket_timeout` (seconds, null to block forever,
 // default 10), `init_tags` (browse on open, true), `tls_fingerprint` (SHA-256 of the PLC certificate to require,
 // hex with or without `:`; null accepts any, the default), and `reconnect`, `reconnect_min`, `reconnect_max`,
-// `keep_alive` as [`ciplink_logix_new`] (`keep_alive` default 15). A malformed fingerprint is a
-// [`CiplinkStatus::Request`] error.
+// `keep_alive`, `max_queue`, `request_deadline` as [`ciplink_logix_new`] (`keep_alive` default 15). A malformed
+// fingerprint is a [`CiplinkStatus::Request`] error.
 //
 // Tag names are TIA style (`Line1.Conveyor.Speed`, `Line1.Items[3]`, PLC tags by their bare name). Besides
 // the session calls (read, write, async, subscribe, connection events, socket timeout) the generic calls

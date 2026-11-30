@@ -15,7 +15,7 @@ work.
 | Topic | Decision |
 |---|---|
 | Threads per driver | One **session thread** (the tickler) that does all I/O, started lazily on the first request, and one **callback thread** that runs every user callback, started lazily on the first callback. |
-| Protocol state | Stays in a `Mutex<P>` inside the session. Only the session thread does I/O with it. Other threads lock it for accessors that do no I/O (`tags()`, `connection_size()`, ...); these wait for the request in flight, a background reconnect included. `connected()` and `target_connected()` read the connection's atomic flags instead and never wait. |
+| Protocol state | Stays in a `Mutex<P>` inside the session. Only the session thread does I/O with it. Accessors that do no I/O (`tags()`, `connection_size()`, `name()`, ...) read `Protocol::Facts`, a snapshot the session publishes (under the state lock) after every unit of work and after `Session::update`, so they never wait for the request in flight, a background reconnect included. Setters lock the state (they wait for the request in flight) and publish at once. `connected()` and `target_connected()` read the connection's atomic flags and never wait. |
 | Packing across callers | When the session thread takes work, it takes **every read at the head of the queue up to the first non-read** and issues them as one `read` of the merged tag list. The first caller's list goes in unchanged, so a caller alone sends exactly today's bytes. A tag asked for by two callers is read once. |
 | Writes | Never merged and never reordered. A write, a closure or an open is a barrier: reads queued behind it wait for it. |
 | Everything else | Runs as a closure `FnOnce(&mut P) -> Result<R>` on the session thread, so today's code is unchanged. |
@@ -151,8 +151,9 @@ pub enum ConnectionEvent {
     Connected,
     /// An open link was lost; `error` is what failed (the request's CommError, or the keep-alive's).
     Disconnected { error: Error },
-    /// Reconnect attempt `attempt` (1, 2, ...) is due after `delay`.
-    Reconnecting { attempt: u32, delay: Duration },
+    /// Reconnect attempt `attempt` (1, 2, ...) is due after `delay`; `cause` is the loss (attempt 1) or the previous
+    /// attempt's failure (`CommError("reconnect refused by the target")` for Ok(false)).
+    Reconnecting { attempt: u32, delay: Duration, cause: Error },
 }
 
 /// The connection-state callback.
@@ -430,7 +431,7 @@ in the closure; the result shaping stays as it is. `authenticate_metadata` wraps
 
 ## Where callbacks run, and why nothing deadlocks
 
-The **callback thread** (`Dispatcher`, thread name `ciplink-callbacks`) is a `std::sync::mpsc` channel of
+The **callback thread** (`Dispatcher`, thread name `ciplink-callbacks <host:port>`) is a `std::sync::mpsc` channel of
 `Box<dyn FnOnce() + Send>` tasks. Its sender sits in `Mutex<Option<Sender>>`, and the thread starts on the first
 post. It runs `on_complete` callbacks, subscription deliveries and connection events, in the order they were
 posted, each inside `catch_unwind` (a panic is logged at error level and the thread carries on).

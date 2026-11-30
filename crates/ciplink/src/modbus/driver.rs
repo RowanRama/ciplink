@@ -168,6 +168,11 @@ pub(crate) struct Modbus {
 }
 
 impl Modbus {
+    /// The reply timeout (`ModbusDriver::set_socket_timeout` changes it between requests).
+    fn socket_timeout(&self) -> Duration {
+        self.options.socket_timeout
+    }
+
     fn set_link(&mut self, link: Option<Box<dyn Link>>) {
         self.opened.store(link.is_some(), Ordering::SeqCst);
         self.link = link;
@@ -227,7 +232,7 @@ impl Modbus {
         result.map_err(|error| match error {
             LinkError::Timeout => Error::comm(format!(
                 "no reply from unit {unit} within {}",
-                seconds(self.options.socket_timeout)
+                seconds(self.socket_timeout())
             )),
             LinkError::BadFrame(message) => Error::comm(message),
             LinkError::Broken(message) => {
@@ -240,7 +245,7 @@ impl Modbus {
     fn tcp_transact(&mut self, unit: u8, request: &[u8]) -> Result<Vec<u8>, LinkError> {
         self.transaction = self.transaction.wrapping_add(1);
         let id = self.transaction;
-        let timeout = self.options.socket_timeout;
+        let timeout = self.socket_timeout();
         let result = (|| {
             let link = self
                 .link
@@ -275,7 +280,7 @@ impl Modbus {
     /// After a failed request: reads and discards input until the line has been silent for
     /// max(t3.5, socket_timeout / 4), so a slightly late reply is gone before the next request.
     fn drain_input(&mut self) -> Result<(), LinkError> {
-        let quiet = self.t35().max(self.options.socket_timeout / 4);
+        let quiet = self.t35().max(self.socket_timeout() / 4);
         let Some(link) = self.link.as_deref_mut() else {
             return Ok(());
         };
@@ -306,7 +311,7 @@ impl Modbus {
             std::thread::sleep(wait);
         }
         let frame = rtu_frame(unit, request);
-        let timeout = self.options.socket_timeout + self.wire_time(frame.len() + RTU_MAX);
+        let timeout = self.socket_timeout() + self.wire_time(frame.len() + RTU_MAX);
         let link = self
             .link
             .as_deref_mut()
@@ -684,9 +689,20 @@ fn gather(data: &[(Block, Data)], k: usize, target: &Target) -> Option<Value> {
 }
 
 impl Protocol for Modbus {
+    /// The reply timeout.
+    type Facts = Duration;
+
+    fn facts(&self, _: Option<&Duration>) -> Duration {
+        self.options.socket_timeout
+    }
+
+    fn endpoint(&self) -> String {
+        self.endpoint.to_string()
+    }
+
     fn open(&mut self) -> Result<bool> {
         self.set_link(None);
-        let link = (self.connector)(&self.endpoint, self.options.socket_timeout)?;
+        let link = (self.connector)(&self.endpoint, self.socket_timeout())?;
         self.set_link(Some(link));
         self.last_io = Instant::now();
         Ok(true)
@@ -918,17 +934,18 @@ impl ModbusDriver {
         self.session.subscribe(tags, options)
     }
 
-    /// The reply timeout.
+    /// The reply timeout. Never waits for I/O.
     pub fn socket_timeout(&self) -> Duration {
-        self.session.lock().options.socket_timeout
+        *self.session.facts()
     }
 
-    /// Sets the reply timeout (more than zero).
+    /// Sets the reply timeout (more than zero) of the next requests, after the request in flight.
     pub fn set_socket_timeout(&self, timeout: Duration) -> Result<()> {
         if timeout.is_zero() {
             return Err(Error::request("socket_timeout must be more than zero"));
         }
-        self.session.lock().options.socket_timeout = timeout;
+        self.session
+            .update(|state| state.options.socket_timeout = timeout);
         Ok(())
     }
 

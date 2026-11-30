@@ -98,7 +98,7 @@ impl PyAdapter {
         product_name = "ciplink adapter".to_string(), app_name = String::new(), app_version = String::new(),
         eds = None, eds_name = "ciplink.eds".to_string(), bind = "0.0.0.0".to_string(), port = 44818,
         io_port = 2222, rpi_min = 0.002, rpi_max = 3.2, input_only_heartbeat = 238,
-        listen_only_heartbeat = 237, mac = [0; 6],
+        listen_only_heartbeat = 237, mac = [0; 6], max_sessions = 64, idle_timeout = Some(120.0),
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -124,6 +124,8 @@ impl PyAdapter {
         input_only_heartbeat: u32,
         listen_only_heartbeat: u32,
         mac: [u8; 6],
+        max_sessions: usize,
+        idle_timeout: Option<f64>,
     ) -> PyResult<Self> {
         crate::sync_log_level(py);
         let bind: Ipv4Addr = bind
@@ -159,6 +161,11 @@ impl PyAdapter {
             rpi_min: secs(rpi_min, "rpi_min")?,
             rpi_max: secs(rpi_max, "rpi_max")?,
             mac,
+            max_sessions,
+            idle_timeout: idle_timeout
+                .map(|s| secs(s, "idle_timeout"))
+                .transpose()?
+                .filter(|d| !d.is_zero()),
         };
         let adapter = py.detach(|| Adapter::start(config)).py()?;
         Ok(PyAdapter {

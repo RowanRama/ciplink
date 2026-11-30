@@ -13,6 +13,8 @@ struct Script {
     log: Vec<String>,
     open_ok: bool,
     reopen_ok: bool,
+    /// A failing reopen is a refusal (Ok(false)) instead of an error.
+    reopen_refused: bool,
     /// The next read or write loses the link.
     break_next: bool,
     keep_alive_breaks: bool,
@@ -59,6 +61,17 @@ impl Fake {
 }
 
 impl Protocol for Fake {
+    /// The log length when published.
+    type Facts = usize;
+
+    fn facts(&self, _: Option<&usize>) -> usize {
+        self.script().log.len()
+    }
+
+    fn endpoint(&self) -> String {
+        "fake:1".into()
+    }
+
     fn open(&mut self) -> Result<bool> {
         let mut s = self.script();
         s.log.push("open".into());
@@ -75,6 +88,9 @@ impl Protocol for Fake {
         if s.reopen_ok {
             self.link.store(true, Ordering::SeqCst);
             return Ok(true);
+        }
+        if s.reopen_refused {
+            return Ok(false);
         }
         Err(Error::comm("failed to open a connection"))
     }
@@ -155,6 +171,7 @@ fn fast(min_ms: u64, max_ms: u64) -> SessionOptions {
         reconnect_min: Duration::from_millis(min_ms),
         reconnect_max: Duration::from_millis(max_ms),
         keep_alive: None,
+        ..SessionOptions::default()
     }
 }
 
@@ -286,8 +303,19 @@ fn lost_link_reconnects_with_doubling_backoff() {
     let mut delays = Vec::new();
     for _ in 0..5 {
         match rx.recv_timeout(WAIT).unwrap() {
-            ConnectionEvent::Reconnecting { attempt, delay } => {
+            ConnectionEvent::Reconnecting {
+                attempt,
+                delay,
+                cause,
+            } => {
                 assert_eq!(attempt as usize, delays.len() + 1);
+                // the first is the loss, then the failed attempt before each
+                let want = if attempt == 1 {
+                    "failed to receive reply"
+                } else {
+                    "failed to open a connection"
+                };
+                assert_eq!(cause, Error::comm(want));
                 delays.push(delay.as_millis());
             }
             other => panic!("{other:?}"),
@@ -908,4 +936,120 @@ fn connecting_polls_at_once_and_keeps_each_phase() {
     assert!(until(|| polls() > before), "polled on reconnect");
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(due_times(&s), due);
+}
+
+// ------------------------------------------------------------------------------------------------ core fixes
+
+#[test]
+fn a_refused_reconnect_is_the_cause_of_the_next_attempt() {
+    let fake = Fake::new();
+    let s = session(&fake, fast(1, 1));
+    let rx = events(&s);
+    s.open().wait().unwrap();
+    assert_eq!(rx.recv_timeout(WAIT).unwrap(), ConnectionEvent::Connected);
+    {
+        let mut script = fake.script();
+        script.reopen_ok = false;
+        script.reopen_refused = true;
+        script.break_next = true;
+    }
+    assert!(s.read(&["a"]).wait().is_err());
+    let causes: Vec<_> = rx
+        .iter()
+        .filter_map(|e| match e {
+            ConnectionEvent::Reconnecting { attempt, cause, .. } => Some((attempt, cause)),
+            _ => None,
+        })
+        .take(2)
+        .collect();
+    assert_eq!(
+        causes,
+        [
+            (1, Error::comm("failed to receive reply")),
+            (2, Error::comm("reconnect refused by the target")),
+        ]
+    );
+}
+
+#[test]
+fn the_session_thread_is_named_after_the_endpoint() {
+    let fake = Fake::new();
+    let s = session(&fake, SessionOptions::off());
+    let name = s
+        .call(|_| Ok(std::thread::current().name().map(str::to_owned)))
+        .wait()
+        .unwrap();
+    assert_eq!(name.as_deref(), Some("ciplink-session fake:1"));
+}
+
+#[test]
+fn facts_never_wait_for_the_request_in_flight() {
+    let fake = Fake::new();
+    let s = session(&fake, SessionOptions::off());
+    assert_eq!(*s.facts(), 0);
+    s.read(&["a"]).wait().unwrap();
+    assert_eq!(*s.facts(), 1, "published after the read");
+    let (release, held) = hold(&s);
+    // the state is locked by the held job: facts still answer
+    assert_eq!(*s.facts(), 1);
+    assert!(s.shared.state.try_lock().is_err());
+    release.send(()).unwrap();
+    held.wait().unwrap();
+    s.update(|p| p.script().log.push("set".into()));
+    assert_eq!(*s.facts(), 2, "an update publishes at once");
+}
+
+#[test]
+fn a_full_queue_fails_new_requests_at_once() {
+    let fake = Fake::new();
+    let s = session(
+        &fake,
+        SessionOptions {
+            max_queue: Some(2),
+            ..SessionOptions::off()
+        },
+    );
+    let (release, held) = hold(&s);
+    // its first poll is queued too, but polls take no request's place
+    let sub = s.subscribe(&["p"], every(60_000)).unwrap();
+    let a = s.read(&["a"]);
+    let w = s.write(&[("w", Value::DInt(1))]);
+    assert_eq!(
+        s.read(&["b"]).wait(),
+        Err(Error::comm("request queue full: 2 requests waiting"))
+    );
+    release.send(()).unwrap();
+    held.wait().unwrap();
+    a.wait().unwrap();
+    w.wait().unwrap();
+    assert!(sub.recv_timeout(WAIT).is_some());
+    assert_eq!(fake.log(), ["read p,a", "write w"]);
+    assert!(s.read(&["c"]).wait().is_ok(), "room again");
+}
+
+#[test]
+fn a_request_past_its_deadline_fails_without_being_sent() {
+    let fake = Fake::new();
+    let deadline = Duration::from_secs(10);
+    let s = session(
+        &fake,
+        SessionOptions {
+            request_deadline: Some(deadline),
+            ..SessionOptions::off()
+        },
+    );
+    let (release, held) = hold(&s);
+    let late_read = s.read(&["a"]);
+    let late_write = s.write(&[("w", Value::DInt(1))]);
+    // both have waited past the deadline as far as the session thread can tell
+    for queued in &mut s.shared.lock_queue().jobs {
+        queued.at = queued.at.checked_sub(deadline * 2).unwrap();
+    }
+    release.send(()).unwrap();
+    held.wait().unwrap();
+    let want = Error::comm("request waited longer than its deadline of 10 s in the queue");
+    assert_eq!(late_read.wait(), Err(want.clone()));
+    assert_eq!(late_write.wait(), Err(want));
+    assert!(s.read(&["fresh"]).wait().is_ok(), "a fresh request runs");
+    assert_eq!(fake.log(), ["read fresh"]);
 }

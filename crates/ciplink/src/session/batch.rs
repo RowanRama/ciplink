@@ -60,11 +60,11 @@ impl<P> Job<P> {
     }
 }
 
-/// The jobs the session thread runs next: every Read or Poll at the head of the queue up to the first other
-/// job, or that one other job alone.
-pub(crate) fn take_batch<P>(jobs: &mut VecDeque<Job<P>>) -> Vec<Job<P>> {
+/// The jobs the session thread runs next: every Read or Poll (`is_read`) at the head of the queue up to the
+/// first other job, or that one other job alone.
+pub(crate) fn take_batch<T>(jobs: &mut VecDeque<T>, is_read: impl Fn(&T) -> bool) -> Vec<T> {
     let mut batch = Vec::new();
-    while jobs.front().is_some_and(Job::is_read) {
+    while jobs.front().is_some_and(&is_read) {
         batch.extend(jobs.pop_front());
     }
     if batch.is_empty() {
@@ -177,18 +177,18 @@ mod tests {
     #[test]
     fn take_batch_takes_reads_up_to_a_write() {
         let mut q: VecDeque<_> = [read(&["a"]), read(&["b"]), write(), read(&["c"])].into();
-        assert_eq!(kinds(&take_batch(&mut q)), "rr");
-        assert_eq!(kinds(&take_batch(&mut q)), "w");
-        assert_eq!(kinds(&take_batch(&mut q)), "r");
-        assert!(take_batch(&mut q).is_empty());
+        assert_eq!(kinds(&take_batch(&mut q, Job::is_read)), "rr");
+        assert_eq!(kinds(&take_batch(&mut q, Job::is_read)), "w");
+        assert_eq!(kinds(&take_batch(&mut q, Job::is_read)), "r");
+        assert!(take_batch(&mut q, Job::is_read).is_empty());
     }
 
     #[test]
     fn take_batch_takes_one_non_read() {
         let mut q: VecDeque<_> = [write(), write(), read(&["a"])].into();
-        assert_eq!(kinds(&take_batch(&mut q)), "w");
-        assert_eq!(kinds(&take_batch(&mut q)), "w");
-        assert_eq!(kinds(&take_batch(&mut q)), "r");
+        assert_eq!(kinds(&take_batch(&mut q, Job::is_read)), "w");
+        assert_eq!(kinds(&take_batch(&mut q, Job::is_read)), "w");
+        assert_eq!(kinds(&take_batch(&mut q, Job::is_read)), "r");
     }
 
     #[test]

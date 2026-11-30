@@ -89,6 +89,18 @@ public class DriverOptions
     /// <summary>Send a small keep-alive request after this long without traffic; null never sends one. Default 30 s.</summary>
     public TimeSpan? KeepAlive { get; init; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// Most requests that may wait in the driver's queue: one more fails at once with a <see cref="CiplinkStatus.Comm"/>
+    /// error "request queue full: N requests waiting". Null (the default) has no limit.
+    /// </summary>
+    public int? MaxQueue { get; init; }
+
+    /// <summary>
+    /// Longest a request may wait in the driver's queue: one taken later fails with a <see cref="CiplinkStatus.Comm"/>
+    /// error without being sent. Null (the default) has no limit.
+    /// </summary>
+    public TimeSpan? RequestDeadline { get; init; }
+
     internal virtual void AddTo(IDictionary<string, object?> json)
     {
         json["socket_timeout"] = SocketTimeout == System.Threading.Timeout.InfiniteTimeSpan ? null : SocketTimeout.TotalSeconds;
@@ -100,6 +112,8 @@ public class DriverOptions
         json["reconnect_min"] = ReconnectMin.TotalSeconds;
         json["reconnect_max"] = ReconnectMax.TotalSeconds;
         json["keep_alive"] = KeepAlive?.TotalSeconds;
+        json["max_queue"] = MaxQueue;
+        json["request_deadline"] = RequestDeadline?.TotalSeconds;
     }
 
     internal string ToJson()

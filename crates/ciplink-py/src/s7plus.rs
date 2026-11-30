@@ -92,7 +92,8 @@ impl Drop for PyS7PlusDriver {
 impl PyS7PlusDriver {
     #[new]
     #[pyo3(signature = (path, socket_timeout=Some(10.0), init_tags=true, tls_fingerprint=None,
-                        reconnect=true, keep_alive=Some(15.0)))]
+                        reconnect=true, keep_alive=Some(15.0), max_queue=None, request_deadline=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         path: &str,
         socket_timeout: Option<f64>,
@@ -100,13 +101,19 @@ impl PyS7PlusDriver {
         tls_fingerprint: Option<String>,
         reconnect: bool,
         keep_alive: Option<f64>,
+        max_queue: Option<usize>,
+        request_deadline: Option<f64>,
     ) -> PyResult<Self> {
         let options = S7PlusOptions {
             socket_timeout: timeout(socket_timeout)?,
             init_tags,
             tls_fingerprint,
         };
-        let session = session::session_options(reconnect, keep_alive)?;
+        let session = session::with_limits(
+            session::session_options(reconnect, keep_alive)?,
+            max_queue,
+            request_deadline,
+        )?;
         Ok(PyS7PlusDriver {
             inner: S7PlusDriver::with_session(path, options, session).py()?,
         })

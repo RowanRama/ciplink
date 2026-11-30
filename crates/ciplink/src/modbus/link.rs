@@ -256,7 +256,7 @@ pub fn modbus_connector() -> ModbusConnector {
         Endpoint::Tcp { host, port } | Endpoint::RtuOverTcp { host, port } => {
             let mut stream = tcp_stream(host, *port, Some(timeout))?;
             Link::set_timeout(&mut stream, timeout)
-                .map_err(|_| Error::comm(format!("Failed to open socket to {host}:{port}")))?;
+                .map_err(|e| Error::comm(format!("Failed to open socket to {host}:{port}: {e}")))?;
             Ok(Box::new(stream) as Box<dyn Link>)
         }
         Endpoint::Rtu {

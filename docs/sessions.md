@@ -28,11 +28,43 @@ change, the tag list uploaded before is kept, so a reconnect uploads nothing.
 - `close()` stops reconnecting. Requests still queued fail with `driver closed`; the request in flight finishes
   first.
 - Connection events tell you what happens: `connected` (opened, or reconnected), `disconnected` with the error,
-  and `reconnecting` with the attempt number and the wait before it. A failed `open()` and `close()` send none.
+  and `reconnecting` with the attempt number, the wait before it and the error that keeps the link down (the loss
+  for attempt 1, then the previous attempt's failure, e.g. `reconnect refused by the target`). A failed `open()`
+  and `close()` send none.
 - `connection_state` is closed, connected or reconnecting, and never waits.
+- The log says which driver: the session thread is named `ciplink-session <host:port>` and its log lines start
+  with `ciplink session <host:port>:`; the callback thread is `ciplink-callbacks <host:port>`. A lost link and each
+  failed or refused reconnect attempt are logged at warning level.
 
 Turn it off with `reconnect=False` (Python), `"reconnect": false` (C, C++), `Reconnect = false` (C#) or
 `SessionOptions { reconnect: false, .. }` (Rust); a lost link then leaves the driver closed, as before.
+
+## Queue limit and request deadline
+
+Both are off by default, so requests wait as long as the queue takes. Turn them on for a driver that can be
+flooded or whose callers would rather fail than wait:
+
+- **`max_queue`**: the most requests that may wait in the queue (subscription polls do not count). One more
+  fails at once with the connection error `request queue full: N requests waiting`; nothing is queued.
+- **`request_deadline`** (seconds): the longest a request may wait in the queue. One the session thread takes off
+  the queue later fails with `request waited longer than its deadline of S s in the queue` and is **not sent**
+  (a write that times out this way never reaches the controller). Once sent, a request is bounded by the socket
+  timeout instead. Subscription polls have no deadline.
+
+| Python | C, C++ (options JSON) | C# | Rust (`SessionOptions`) |
+|---|---|---|---|
+| `max_queue=100` | `"max_queue": 100` | `MaxQueue = 100` | `max_queue: Some(100)` |
+| `request_deadline=2.0` | `"request_deadline": 2.0` | `RequestDeadline = TimeSpan.FromSeconds(2)` | `request_deadline: Some(Duration::from_secs(2))` |
+
+Every driver with a session takes them: Logix, SLC, Modbus and S7comm-plus.
+
+## Accessors never wait
+
+Properties that do no I/O (`tags`, `data_types`, `name`, `info`, `socket_timeout`, `connection_size`, an S7
+driver's `tags_version`, the driver's text) read a copy the session thread updates after every request, so they
+answer at once even while a reconnect or a tag upload is in flight. They show the state as of the last finished
+request. This holds for every driver with a session (Logix, SLC, Modbus, S7comm-plus) in every binding. Setters
+such as `socket_timeout = ...` wait for the request in flight, then show at once.
 
 ## Keep-alive
 

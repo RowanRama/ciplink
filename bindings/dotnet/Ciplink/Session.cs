@@ -34,7 +34,10 @@ public sealed class ConnectionEventArgs : EventArgs
     /// <summary>"connected", "disconnected" or "reconnecting".</summary>
     public string Event { get; }
 
-    /// <summary>For "disconnected": the error that lost the link.</summary>
+    /// <summary>
+    /// For "disconnected": the error that lost the link. For "reconnecting": why the link is still down (the loss for
+    /// attempt 1, the previous attempt's failure after that).
+    /// </summary>
     public string? Error { get; }
 
     /// <summary>For "reconnecting": the attempt number, from 1.</summary>
@@ -47,7 +50,7 @@ public sealed class ConnectionEventArgs : EventArgs
     public override string ToString() => Event switch
     {
         "disconnected" => $"disconnected: {Error}",
-        "reconnecting" => $"reconnecting (attempt {Attempt}, after {Delay?.TotalMilliseconds} ms)",
+        "reconnecting" => $"reconnecting (attempt {Attempt}, after {Delay?.TotalMilliseconds} ms): {Error}",
         _ => Event,
     };
 

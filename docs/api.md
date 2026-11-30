@@ -75,13 +75,15 @@ this up:
 | `reconnect_min` | `0.1` | seconds before the first attempt, doubled after each failed one |
 | `reconnect_max` | `10` | longest wait between attempts, in seconds |
 | `keep_alive` | `30` | seconds without traffic before a keep-alive request; `null` for never |
+| `max_queue` | `null` | most requests waiting in the queue; one more fails at once (`request queue full`); `null` for no limit |
+| `request_deadline` | `null` | seconds a request may wait in the queue; one taken later fails unsent; `null` for no limit |
 
 | C | C++ | What it does |
 |---|---|---|
 | `ciplink_read_async`, `ciplink_write_async` | `read_async({tags})`, `write_async({{tag, value}})` | queue a read or write and return at once; C calls `done(user, status, json)` once, C++ returns a `std::future<std::vector<Tag>>` |
 | `ciplink_request_done`, `ciplink_request_wait`, `ciplink_request_free` | `std::future` | poll, wait (with a timeout in ms, negative for none; `CIPLINK_STATUS_TIMEOUT` leaves it pending) and free a request |
 | `ciplink_subscribe`, `ciplink_subscription_free` | `subscribe({tags}, on_changes, interval_s, deadband)` returning a `ciplink::Subscription` | read tags every interval and pass the ones that changed |
-| `ciplink_set_connection_callback` | `on_connection(f)` | be told `connected`, `disconnected` (with the error) and `reconnecting` (attempt, delay) |
+| `ciplink_set_connection_callback` | `on_connection(f)` | be told `connected`, `disconnected` (with the error) and `reconnecting` (attempt, delay, and the error keeping the link down) |
 | `ciplink_connection_state` | `connection_state()` | closed, connected or reconnecting; never blocks |
 
 **Where callbacks run.** Every callback of a driver (`done`, `on_changes`, the connection callback, and the C++
@@ -144,6 +146,8 @@ The C# driver works the same way as the C one. Reconnecting and the keep-alive a
 | `ReconnectMin` | 100 ms | `reconnect_min` |
 | `ReconnectMax` | 10 s | `reconnect_max` |
 | `KeepAlive` | 30 s, `null` for never | `keep_alive` |
+| `MaxQueue` | `null` (no limit) | `max_queue` |
+| `RequestDeadline` | `null` (no limit) | `request_deadline` |
 
 | C# | What it does |
 |---|---|
@@ -173,7 +177,7 @@ They may call the driver, blocking calls included. An exception a handler throws
 
 ```csharp
 using var plc = new LogixDriver("192.168.1.10/0", new LogixOptions { KeepAlive = TimeSpan.FromSeconds(15) });
-plc.ConnectionChanged += (_, e) => Console.WriteLine(e);   // connected, disconnected: ..., reconnecting (attempt 1, ...)
+plc.ConnectionChanged += (_, e) => Console.WriteLine(e);   // connected, disconnected: ..., reconnecting (attempt 1, ...): ...
 plc.Open();
 
 IReadOnlyList<Tag>[] results = await Task.WhenAll(plc.ReadAsync("Counter"), plc.ReadAsync("Level", "Setpoint"));
@@ -248,6 +252,7 @@ bit of a holding register. A Modbus exception is the tag's error; the reply time
 | `keep_alive_address` | `KeepAliveAddress` | none (FC08) |
 | `keep_alive` | `KeepAlive` (null: the scheme's default, `TimeSpan.Zero`: off) | 30 s over TCP, off for `rtu://` |
 | `reconnect`, `reconnect_min`, `reconnect_max` | `Reconnect`, `ReconnectMin`, `ReconnectMax` | as above |
+| `max_queue`, `request_deadline` | `MaxQueue`, `RequestDeadline` | no limit |
 
 | C | C++ `ciplink::Modbus` | C# `ModbusDriver` | What it does |
 |---|---|---|---|
@@ -312,7 +317,7 @@ Options (C keys; C# properties of `S7PlusOptions` in brackets):
 | `init_tags` (`InitTags`) | `true` | browse the symbol table on open; else on the first request that needs it |
 | `tls_fingerprint` (`TlsFingerprint`) | `null` | SHA-256 of the PLC certificate to require, hex with or without `:`; a mismatch fails open with `CIPLINK_STATUS_COMM` |
 | `keep_alive` (`KeepAlive`) | `15` | seconds without traffic before a keep-alive request; `null` for never |
-| `reconnect`, `reconnect_min`, `reconnect_max` | as Logix | see the table above |
+| `reconnect`, `reconnect_min`, `reconnect_max`, `max_queue`, `request_deadline` | as Logix | see the table above |
 
 The certificate is not checked by default. To pin it, connect once, read the fingerprint, and pass it as
 `tls_fingerprint` from then on.

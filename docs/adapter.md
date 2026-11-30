@@ -230,3 +230,14 @@ adapter on its own PC or VM avoids the question.
 - The firewall must allow TCP 44818 and UDP 44818 and 2222 inbound, plus multicast to 239.192.x.x if the
   connection uses multicast T→O.
 - The adapter accepts RPIs from 2 ms to 3200 ms by default (`rpi_min` and `rpi_max`).
+- At most 64 TCP sessions are served at once (`max_sessions`); a client beyond that is disconnected at once and
+  a warning is logged. A TCP session without class 3 connections that sends nothing for 120 s (`idle_timeout`,
+  the CIP encapsulation inactivity timeout's default; `None`/`null`/0 for never) is closed, and so is one that
+  reads none of its replies for that long. A session with a class 3 connection open may stay quiet until that
+  connection times out (its RPI times its timeout multiplier). Class 1 I/O runs over UDP and is not affected: a
+  scanner whose TCP session closes keeps its I/O connection.
+
+| Python | C, C++ | C# | Rust (`AdapterConfig`) |
+|---|---|---|---|
+| `max_sessions=64` | `"max_sessions": 64` / `max_sessions` | `MaxSessions = 64` | `max_sessions: 64` |
+| `idle_timeout=120.0` | `"idle_timeout": 120` / `idle_timeout` | `IdleTimeout = TimeSpan.FromSeconds(120)` | `idle_timeout: Some(Duration::from_secs(120))` |

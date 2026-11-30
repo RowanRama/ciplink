@@ -1073,10 +1073,10 @@ fn tcp_connector_on_localhost() {
         .expect("driver");
     match refused.open() {
         Err(Error::Comm(message)) => {
-            assert_eq!(
-                message,
-                format!("Failed to open socket to 127.0.0.1:{port}")
-            );
+            // the OS error (refused) follows the address
+            let prefix = format!("Failed to open socket to 127.0.0.1:{port}: ");
+            assert!(message.starts_with(&prefix), "{message}");
+            assert!(message.len() > prefix.len(), "{message}");
         }
         other => panic!("{other:?}"),
     }

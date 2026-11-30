@@ -101,6 +101,9 @@ class LogixDriver(CIPDriver, _Session):
     ``reconnect`` (default True): after an open connection is lost, reconnect in the background (keeping the tag
     definitions when the controller's tag table did not change).  ``keep_alive`` (seconds, default 30, None for
     never): after this long without a request, send a small one so the connection is not dropped as idle.
+    ``max_queue`` (default None, no limit): most requests waiting in the driver's queue; one more fails at once
+    with a :class:`~ciplink.exceptions.CommError`.  ``request_deadline`` (seconds, default None, no limit): a request
+    that waited longer in the queue fails with a CommError without being sent.
     The driver can be shared by threads and asyncio tasks: see :meth:`read_async`, :meth:`write_async`,
     :meth:`subscribe` and :meth:`on_connection`.
 
@@ -123,10 +126,12 @@ class LogixDriver(CIPDriver, _Session):
         tag_cache_file: Optional[str] = None,
         reconnect: bool = True,
         keep_alive: Optional[float] = 30.0,
+        max_queue: Optional[int] = None,
+        request_deadline: Optional[float] = None,
         **kwargs,
     ):
         self._init_session()
-        self._session_options = (bool(reconnect), keep_alive)
+        self._session_options = (bool(reconnect), keep_alive, max_queue, request_deadline)
         self._init_args = {
             "init_tags": init_tags and not lazy_tags,
             "init_program_tags": init_program_tags,

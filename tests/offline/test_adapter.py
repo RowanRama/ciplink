@@ -74,6 +74,17 @@ def test_browsers_read_the_app_line(adapter):
     assert nodes[0]["app"] == app
 
 
+def test_session_cap_and_idle_timeout():
+    from ciplink.exceptions import CommError
+
+    with Adapter(inputs={100: 8}, bind="127.0.0.1", port=0, io_port=0, max_sessions=0, idle_timeout=None) as a:
+        host, port = a.address
+        with pytest.raises(CommError):
+            CIPDriver(f"{host}:{port}").open()  # no session allowed: closed at once
+    with pytest.raises(ValueError):
+        Adapter(port=0, io_port=0, idle_timeout=-1)
+
+
 def test_the_package_exports_the_adapter():
     import ciplink
     assert ciplink.Adapter is Adapter

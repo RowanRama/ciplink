@@ -2,7 +2,7 @@
 //! sequence number and the two integrity counters. Every error is fatal for the link: the caller drops it.
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream};
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
@@ -15,12 +15,8 @@ use super::pdu::{
     function,
 };
 use super::tls::{self, Fingerprint, PIN_MISMATCH, SeenFingerprint};
+use crate::transport::tcp_stream;
 use crate::{Error, Result};
-
-/// Idle time before the first TCP keep-alive probe (as `TcpTransport`).
-const KEEP_ALIVE_TIME: Duration = Duration::from_secs(10);
-/// Time between TCP keep-alive probes.
-const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
 type Tls = StreamOwned<ClientConnection, CotpStream<TcpStream>>;
 
@@ -52,30 +48,13 @@ fn comm(context: &str, e: impl std::fmt::Display) -> Error {
     Error::comm(format!("S7comm-plus {context}: {e}"))
 }
 
-/// TCP connect within `timeout`, nodelay, keep-alive (the same as `TcpTransport::connect`).
+/// TCP connect within `timeout`, nodelay, keep-alive ([`tcp_stream`]), then the read and write timeouts.
 fn tcp_connect(host: &str, port: u16, timeout: Option<Duration>) -> Result<TcpStream> {
-    let fail = || Error::comm(format!("Failed to open socket to {host}:{port}"));
-    let addr = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| fail())?
-        .find(|a| a.is_ipv4())
-        .ok_or_else(fail)?;
-    let stream = match timeout {
-        Some(t) => TcpStream::connect_timeout(&addr, t),
-        None => TcpStream::connect(addr),
-    }
-    .map_err(|_| fail())?;
-    stream.set_nodelay(true).map_err(|_| fail())?;
-    let keepalive = socket2::TcpKeepalive::new()
-        .with_time(KEEP_ALIVE_TIME)
-        .with_interval(KEEP_ALIVE_INTERVAL);
-    if let Err(err) = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive) {
-        log::debug!("TCP keep-alive not set: {err}");
-    }
+    let stream = tcp_stream(host, port, timeout)?;
     stream
         .set_read_timeout(timeout)
         .and_then(|()| stream.set_write_timeout(timeout))
-        .map_err(|_| fail())?;
+        .map_err(|e| Error::comm(format!("Failed to open socket to {host}:{port}: {e}")))?;
     Ok(stream)
 }
 

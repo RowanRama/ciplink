@@ -9,7 +9,7 @@ use super::wire::{
 };
 use super::{AdapterConfig, Event};
 use crate::{Error, Result};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket,
 };
@@ -53,6 +53,10 @@ pub(crate) struct Shared {
     next_session: AtomicU32,
     io: UdpSocket,
     bind: Ipv4Addr,
+    /// Most TCP sessions at once (`AdapterConfig::max_sessions`).
+    max_sessions: usize,
+    /// Closes a TCP session idle this long (`AdapterConfig::idle_timeout`).
+    idle_timeout: Option<Duration>,
     pub addr: SocketAddr,
     pub io_addr: SocketAddr,
 }
@@ -186,6 +190,11 @@ pub(crate) fn start(config: AdapterConfig) -> Result<(Arc<Shared>, Threads)> {
     let mut seed = [0u8; 4];
     getrandom::fill(&mut seed).map_err(|e| Error::comm(format!("no random numbers: {e}")))?;
     let seed = u32::from_le_bytes(seed);
+    // zero means never, as in the bindings (a zero read timeout is refused by the OS API)
+    let (max_sessions, idle_timeout) = (
+        config.max_sessions,
+        config.idle_timeout.filter(|d| !d.is_zero()),
+    );
     let shared = Arc::new(Shared {
         state: Mutex::new(State::new(config, seed)),
         events: Condvar::new(),
@@ -196,6 +205,8 @@ pub(crate) fn start(config: AdapterConfig) -> Result<(Arc<Shared>, Threads)> {
         next_session: AtomicU32::new(seed.rotate_left(16) | 1),
         io,
         bind,
+        max_sessions,
+        idle_timeout,
         addr,
         io_addr,
     });
@@ -282,6 +293,21 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
             break;
         }
         let Ok(stream) = stream else { continue };
+        let open = shared
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        if open >= shared.max_sessions {
+            log::warn!(
+                "adapter: {open} TCP sessions open, the most allowed: closing the connection from {}",
+                stream
+                    .peer_addr()
+                    .map_or_else(|_| "?".into(), |a| a.to_string())
+            );
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        }
         let id = shared.next_stream.fetch_add(1, Ordering::Relaxed);
         if let Ok(copy) = stream.try_clone() {
             shared
@@ -316,6 +342,9 @@ struct Class3 {
     reply_size: usize,
     /// The sequence count and reply of the last request: a repeat is answered again without executing it.
     last: Option<(u16, Vec<u8>)>,
+    /// The connection timeout (O->T RPI times the multiplier) and when its last request came.
+    timeout: Duration,
+    seen: Instant,
 }
 
 /// One TCP client.
@@ -334,6 +363,13 @@ enum Outcome {
 
 fn serve(shared: &Shared, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
+    // a client that sends nothing for this long is dropped, unless it has a class 3 connection that has not
+    // timed out; one that stops reading its replies for that long too
+    if stream.set_read_timeout(shared.idle_timeout).is_err()
+        || stream.set_write_timeout(shared.idle_timeout).is_err()
+    {
+        return;
+    }
     let (Ok(peer), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else {
         return;
     };
@@ -346,7 +382,22 @@ fn serve(shared: &Shared, mut stream: TcpStream) {
     };
     let mut header = [0u8; HEADER];
     loop {
-        if stream.read_exact(&mut header).is_err() {
+        // the first byte waits as long as the session may stay idle, the rest of the frame follows it
+        match stream.read(&mut header[..1]) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                // idle: kept while a class 3 connection has not timed out
+                session.class3.retain(|c| c.seen.elapsed() <= c.timeout);
+                if session.class3.is_empty() {
+                    return;
+                }
+                continue;
+            }
+            Err(_) => return,
+        }
+        if stream.read_exact(&mut header[1..]).is_err() {
             return;
         }
         let mut frame = header.to_vec();
@@ -473,6 +524,7 @@ fn connected(
     let Some(c) = session.class3.iter_mut().find(|c| c.o_t == o_t) else {
         return (0, reply(service, 0x01, &[0x0107], &[]));
     };
+    c.seen = Instant::now();
     if let Some((last, out)) = &c.last
         && *last == sequence
     {
@@ -584,6 +636,8 @@ fn open_class3(session: &mut Session, service: u8, fo: &ForwardOpen) -> Vec<u8> 
         request_size: fo.o_t.size,
         reply_size: fo.t_o.size,
         last: None,
+        timeout: Duration::from_micros(fo.timeout_us()),
+        seen: Instant::now(),
     });
     reply(
         service,
