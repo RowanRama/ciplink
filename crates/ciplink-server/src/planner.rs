@@ -1903,6 +1903,112 @@ mod tests {
         );
     }
 
+    /// Plans of many tag sets, budgets and options as text, one line per read: what the planner gave when this
+    /// test was written. `UPDATE_GOLDEN=1` writes the file again (only for an intended change of the plans).
+    #[test]
+    fn plans_match_the_golden_file() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/planner_golden.txt");
+        let c = catalog_with(
+            vec![
+                ("Words", atomic("WORD", &[10])),
+                ("Blob1", strct("Blob", 464, &[])),
+            ],
+            vec![("Blob", dints(464))],
+        );
+        let mut every: Vec<String> = Vec::new();
+        for base in ["Line1", "Line2", "Arr[0]", "Arr[3]", "Program:Station1"] {
+            every.push(format!("{base}.Motor.Speed"));
+            every.push(format!("{base}.Motor.Current"));
+            every.push(format!("{base}.Motor.Count"));
+            every.push(format!("{base}.Ready"));
+            every.push(format!("{base}.Data[1]"));
+            every.push(format!("{base}.Data[3]"));
+            every.push(format!("{base}.Motor"));
+        }
+        every.extend((0..16).step_by(3).map(|i| format!("Trend[{i}]")));
+        every.extend((0..1000).step_by(97).map(|i| format!("Long[{i}]")));
+        every.extend(owned(&[
+            "Speed",
+            "Count",
+            "Flags",
+            "Name1",
+            "Big1",
+            "Big1.A",
+            "Big1.B",
+            "Valve1.Open",
+            "Pump1.Run",
+            "Pump1.Speed",
+            "Cell1.Mode",
+            "Cell1.Step",
+            "Cell1.Valve.Open",
+            "Tank[1].Level",
+            "Tank[2].Temp",
+            "Grid[1,1]",
+            "Grid[1,2]",
+            "BoolArr[3]",
+            "Words[1]",
+            "Words[2]",
+            "Blob1.A",
+            "Blob1.B",
+            "Count.1",
+            "Line1.Data{2}",
+            "Nope.A",
+            "Nope.B",
+            "X..Y",
+            "Line1.Bits[3]",
+        ]));
+        let sets: Vec<Vec<String>> = vec![
+            every.clone(),
+            every.iter().step_by(2).cloned().collect(),
+            every.iter().skip(1).step_by(3).cloned().collect(),
+            every.iter().rev().cloned().collect(),
+            every
+                .iter()
+                .filter(|t| t.starts_with("Line1"))
+                .cloned()
+                .collect(),
+            every
+                .iter()
+                .filter(|t| t.starts_with("Arr"))
+                .cloned()
+                .collect(),
+            every.iter().filter(|t| t.contains('[')).cloned().collect(),
+        ];
+        let some = |p: &str| p.starts_with("Line") || p == "Arr[3]";
+        let all = |_: &str| true;
+        let options: [(u64, &[&str], usize, Together); 7] = [
+            (1500, &[], 4000, None),
+            (100, &[], 4000, None),
+            (5000, &[], 4000, None),
+            (1500, &["line1.motor", "trend"], 4000, None),
+            (1500, &[], 500, None),
+            (1500, &[], 4000, Some(&some)),
+            (300, &[], 2000, Some(&all)),
+        ];
+        let mut text = String::new();
+        for (s, tags) in sets.iter().enumerate() {
+            for (o, (whole_max, no_group, budget, together)) in options.iter().enumerate() {
+                text.push_str(&format!("# set {s} options {o}\n"));
+                let reads = plan(tags, &c, *whole_max, &set(no_group), *budget, *together);
+                for (n, part) in chunks(reads, &c, *budget).iter().enumerate() {
+                    for read in part {
+                        text.push_str(&format!("{n} {} {:?}\n", read.name, read.members));
+                    }
+                }
+            }
+        }
+        if std::env::var_os("UPDATE_GOLDEN").is_some() {
+            std::fs::write(&path, &text).expect("write the golden file");
+        }
+        let golden = std::fs::read_to_string(&path).expect("golden file");
+        assert!(
+            golden.replace("\r\n", "\n") == text,
+            "plans differ from {}",
+            path.display()
+        );
+    }
+
     #[test]
     fn dig_slices_members_ignoring_case_and_elements() {
         let value = station(1);
