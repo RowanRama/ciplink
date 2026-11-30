@@ -217,18 +217,39 @@ impl H {
 
 /// The control messages queued (taken).
 fn control(outbox: &Outbox) -> Vec<Json> {
-    lock_queue(outbox).0.drain(..).collect()
+    outbox
+        .lock()
+        .control
+        .drain(..)
+        .map(|m| serde_json::from_str(&m).unwrap())
+        .collect()
 }
 
 /// The pending values.
 fn pending(outbox: &Outbox) -> Json {
-    Json::Object(lock_queue(outbox).1.clone().into_iter().collect())
+    Json::Object(
+        outbox
+            .lock()
+            .values
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::from_str(v).unwrap()))
+            .collect(),
+    )
 }
 
-fn lock_queue(
-    outbox: &Outbox,
-) -> std::sync::MutexGuard<'_, (VecDeque<Json>, IndexMap<String, Json>)> {
-    outbox.queue.lock().unwrap_or_else(PoisonError::into_inner)
+/// What `next` gives, parsed.
+async fn next(outbox: &Outbox) -> Vec<Json> {
+    match outbox.next().await {
+        Next::Send(messages) => messages
+            .iter()
+            .map(|m| serde_json::from_str(m).unwrap())
+            .collect(),
+        Next::Close(code, reason) => panic!("closed {code} {reason}"),
+    }
+}
+
+fn push(outbox: &Outbox, name: &str, entry: Json) {
+    outbox.push_all(vec![(name.to_owned(), entry.to_string().into())]);
 }
 
 fn result(ack: &Json) -> Json {
@@ -511,7 +532,7 @@ async fn info_once_before_values_and_aliases_share_a_tag() {
     h.subscribe(s, 2, json!(["SpeedSP"]), 1); // already known to this session: no info again
     assert!(control(&so).is_empty());
 
-    lock_queue(&so).1.clear();
+    so.lock().values.clear();
     let other = entry(json!(1), 2);
     h.hub.worker_event(Event::Values(
         "P".into(),
@@ -586,13 +607,13 @@ async fn info_sent_again_on_meta_connect_and_descriptions() {
 #[tokio::test]
 async fn sender_sends_control_in_order_then_one_values_message() {
     let outbox = Outbox::default();
-    outbox.push("A", json!([1, "good", 1, null]));
+    push(&outbox, "A", json!([1, "good", 1, null]));
     outbox.send(json!({"op": "ack", "id": 1}));
-    outbox.push("A", json!([2, "good", 2, null]));
-    outbox.push("B", json!([3, "good", 2, null]));
+    push(&outbox, "A", json!([2, "good", 2, null]));
+    push(&outbox, "B", json!([3, "good", 2, null]));
     outbox.send(json!({"op": "info", "d": {}}));
     assert_eq!(
-        outbox.next().await,
+        next(&outbox).await,
         [
             json!({"op": "ack", "id": 1}),
             json!({"op": "info", "d": {}}),
@@ -730,7 +751,7 @@ async fn audit_off_and_the_audit_thread_survives_any_error() {
     let (id, outbox) = h.session("op");
     h.write((id, &outbox), json!("SpeedSP"), json!(1)).await;
     let path = h.dir.path().join("missing/audit.log");
-    std::thread::sleep(Duration::from_millis(100));
+    wait_for(|| h.hub.shared.audit_errors.load(Ordering::Relaxed) == 1);
     assert!(!path.exists());
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     h.write((id, &outbox), json!("SpeedSP"), json!(2)).await;
@@ -939,4 +960,104 @@ async fn an_array_written_by_name_is_refused() {
     assert_eq!(json!([a[0], a[1], a[2]]), refused);
     assert_eq!(json!([b[0], b[1], b[2]]), refused);
     assert!(h.fake.lock().attempts.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_null_inside_a_written_value_is_a_bad_value() {
+    let mut h = hub();
+    let (id, outbox) = h.session("op");
+    for value in [json!([null]), json!({"A": null}), json!({"A": [1, null]})] {
+        let r = h.write((id, &outbox), json!("Recipe"), value).await;
+        assert_eq!(r, json!([false, "null is not a value", "bad_value", null]));
+    }
+    assert!(h.fake.lock().attempts.is_empty()); // nothing reached the PLC, false least of all
+    assert_eq!(h.counters().1, 3);
+}
+
+#[tokio::test]
+async fn a_connection_with_too_many_control_messages_queued_is_closed() {
+    let outbox = Outbox::default();
+    for id in 0..CONTROL_MAX {
+        outbox.send(json!({"op": "ack", "id": id}));
+    }
+    assert!(!outbox.closing());
+    outbox.send(json!({"op": "ack", "id": "one too many"}));
+    assert_eq!(
+        outbox.next().await,
+        Next::Close(1008, "too many messages queued")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn writes_past_max_writes_per_session_are_busy_but_releases_go_out() {
+    let mut config = config();
+    config["server"]["max_writes_per_session"] = json!(2);
+    let mut h = hub_with(config, TempDir::new());
+    let (id, outbox) = h.session("op");
+    let (other, other_outbox) = h.session("op");
+    let mut press = json!({"op": "momentary", "id": 9, "tag": "StartPB", "action": "press"});
+    h.hub.handle(id, &press.to_string());
+    h.pump(); // pressed: one write done
+    control(&outbox);
+    // nothing runs the queued writes until pump
+    for n in 1..=3 {
+        h.hub
+            .write(id, Some(json!(n)), &json!("SpeedSP"), &json!(n), None);
+    }
+    press["action"] = json!("release");
+    h.hub.handle(id, &press.to_string());
+    h.hub
+        .write(other, Some(json!(4)), &json!("SpeedSP"), &json!(4), None); // another session's own count
+    while let Ok(msg) = h.rx.try_recv() {
+        h.hub.dispatch(msg);
+    }
+    let acks = control(&outbox);
+    assert_eq!(acks.len(), 1);
+    assert_eq!(
+        (&acks[0]["id"], &acks[0]["kind"]),
+        (&json!(3), &json!("busy"))
+    );
+    h.pump();
+    let ok: Vec<Json> = control(&outbox)
+        .iter()
+        .map(|a| json!([a["id"], a["ok"]]))
+        .collect();
+    assert_eq!(ok, [json!([1, true]), json!([2, true]), json!([9, true])]);
+    assert_eq!(control(&other_outbox)[0]["ok"], true);
+    assert_eq!(h.hub.sessions[&id].writes, 0);
+    let r = h.write((id, &outbox), json!("SpeedSP"), json!(5)).await;
+    assert_eq!(r[0], true); // done writes no longer count
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_changed_value_is_serialized_once_for_every_session() {
+    let mut h = hub();
+    let (a, ao) = h.session("op");
+    let (b, bo) = h.session("viewer");
+    h.subscribe(a, 1, json!(["Speed"]), 1);
+    h.subscribe(b, 1, json!(["Speed", "P/Speed"]), 1);
+    ao.lock().values.clear();
+    bo.lock().values.clear();
+    h.hub.worker_event(Event::Values(
+        "P".into(),
+        vec![("Speed".into(), entry(json!(1.5), 7))],
+    ));
+    let (qa, qb) = (ao.lock(), bo.lock());
+    assert!(Arc::ptr_eq(&qa.values["Speed"], &qb.values["Speed"]));
+    assert!(Arc::ptr_eq(&qb.values["Speed"], &qb.values["P/Speed"]));
+    assert_eq!(&*qa.values["Speed"], r#"[1.5,"good",7,null]"#);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_audit_log_stays_open() {
+    let mut h = hub();
+    let (id, outbox) = h.session("op");
+    h.write((id, &outbox), json!("SpeedSP"), json!(1)).await;
+    h.audit(1);
+    // moved away while open: the next line follows the open file, not a new one at the old path
+    let moved = h.dir.path().join("audit.1");
+    std::fs::rename(h.dir.path().join("audit.log"), &moved).unwrap();
+    h.write((id, &outbox), json!("SpeedSP"), json!(2)).await;
+    assert_eq!(audit_lines(&moved, 2)[1]["value"], 2);
+    assert!(!h.dir.path().join("audit.log").exists());
 }

@@ -774,6 +774,32 @@ fn bool_arrays_are_bool_with_dims_in_bools() {
 }
 
 #[test]
+fn a_flood_of_writes_never_holds_back_the_next_tick() {
+    let fake = Fake::default();
+    fake.lock().set("T", Value::DInt(1));
+    let w = make_worker(&fake, json!([]));
+    w.add_tags(&["T"], 1);
+    *lock(&w.shared().state) = "connected"; // writes are queued, not refused
+    let results: Vec<_> = (0..40).map(|i| w.write("SP", json!(i))).collect();
+    w.poll(3, vec![]);
+    let events = fake.lock().events.clone();
+    let ticks: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.0 == "read" && e.1.contains(&"T".to_owned()))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(ticks.len() >= 2, "{events:?}");
+    let between = events[ticks[0]..ticks[1]]
+        .iter()
+        .filter(|e| e.0 == "write")
+        .count();
+    assert!(between > 0 && between <= 2 * WRITE_BATCH, "{between}");
+    // stopping runs the rest
+    assert!(results.iter().all(|r| result(r).ok));
+}
+
+#[test]
 fn a_write_queued_while_the_worker_sleeps_runs_at_once() {
     let fake = Fake::default();
     {

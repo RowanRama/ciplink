@@ -26,6 +26,25 @@
   120 s (`idle_timeout`) once it has no live class 3 connection, or one that reads no reply that long, in every
   binding; before, every client got a thread and a silent one held it forever.
   See [Adapter](adapter.md#network-notes).
+- :bug: `ciplink-server`: a write whose value holds a null inside a list or struct (`[null]`, `{"x": null}`) is
+  refused with `bad_value`; it used to write `false`.
+- :bug: `ciplink-server` refuses a config with an unknown key in `[server]`, `[plc.X]` or `[token.X]` or an
+  unknown top-level table (a typo like `[plcs.X]`), an empty or repeated token secret (an empty one let an empty
+  `hello` in), `momentary_timeout_ms = 0` or a negative `grace_s`, naming the key.
+- :lock: `ciplink-server` limits what one client can do: a `hello` timeout, pings with an idle timeout (a
+  half-open connection is dropped and its subscriptions released), a send timeout for clients that stop reading,
+  1 MiB messages, caps on connections (503), subscriptions, tags per subscription and queued writes per
+  connection (`busy`), and a connection flooding the server (over 256 messages or 4 MiB waiting) is closed with
+  1008.  A page learns only tags the PLC has, and the PLC thread runs at most four queued writes between
+  packets, so writes never stop the polling.  See [The tag server](server.md#limits).
+- :sparkles: `ciplink-server` serves HTTPS and `wss://` when `[server]` names a `tls_cert` and `tls_key` (PEM);
+  plain HTTP stays the default.  See [The tag server](server.md#tls).
+- :sparkles: `ciplink-server`: `GET /health` answers 503 while any PLC is not connected (the body is unchanged),
+  and an optional `stats_token` in `[server]` makes `GET /stats` need it as a Bearer token.
+- :zap: `ciplink-server` serializes each changed value once for all the connections showing it, and tag settings
+  are shared from a cache that forgets one entry at a time instead of clearing itself at 10,000.
+- :zap: `ciplink-server` keeps the audit log open instead of opening it for every line (rotate it by copy and
+  truncate, or move it and restart the server); lines it cannot write are counted in `/stats` `audit_errors`.
 
 ## ciplink 0.3.7
 
