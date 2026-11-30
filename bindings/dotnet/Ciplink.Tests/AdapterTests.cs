@@ -35,6 +35,23 @@ public sealed class AdapterTests
     }
 
     [Fact]
+    public void A_client_beyond_MaxSessions_is_disconnected()
+    {
+        using var adapter = new Adapter(new AdapterConfig
+        {
+            Inputs = new Dictionary<uint, int> { [100] = 8 },
+            Bind = "127.0.0.1",
+            Port = 0,
+            IoPort = 0,
+            MaxSessions = 0,
+            IdleTimeout = null,
+        });
+        using var browser = new CipDriver(adapter.Address);
+        var e = Assert.Throws<CiplinkException>(() => browser.Open());
+        Assert.Equal(CiplinkStatus.Comm, e.Status);
+    }
+
+    [Fact]
     public void Browsers_read_its_identity_and_app_line()
     {
         using var adapter = Station();

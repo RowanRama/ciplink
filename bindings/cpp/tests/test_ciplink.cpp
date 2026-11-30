@@ -503,6 +503,18 @@ int main(int argc, char** argv) {
         twice.port = 0;
         twice.io_port = 0;
         expect_error(CIPLINK_STATUS_REQUEST, [&] { ciplink::Adapter bad(twice); });
+
+        // no TCP session allowed: a browser is disconnected at once
+        ciplink::AdapterConfig closed;
+        closed.inputs = {{100, 8}};
+        closed.bind = "127.0.0.1";
+        closed.port = 0;
+        closed.io_port = 0;
+        closed.max_sessions = 0;
+        closed.idle_timeout = 0;
+        ciplink::Adapter full(closed);
+        ciplink::Cip refused(full.address());
+        expect_error(CIPLINK_STATUS_COMM, [&] { refused.open(); });
     });
 
     run("tag_server_starts_and_stops", [&] {

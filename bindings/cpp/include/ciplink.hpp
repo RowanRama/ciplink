@@ -1214,6 +1214,9 @@ struct AdapterConfig {
     /// Accepted RPIs, in seconds.
     double rpi_min = 0.002, rpi_max = 3.2;
     uint32_t input_only_heartbeat = 238, listen_only_heartbeat = 237;
+    /// Most TCP sessions served at once; a TCP session silent for idle_timeout seconds is closed (0: never).
+    uint32_t max_sessions = 64;
+    double idle_timeout = 120;
 
     std::string to_json() const {
         auto sizes = [](const std::vector<std::pair<uint32_t, size_t>>& list) {
@@ -1242,6 +1245,8 @@ struct AdapterConfig {
             {"rpi_max", Value(rpi_max)},
             {"input_only_heartbeat", Value(int64_t(input_only_heartbeat))},
             {"listen_only_heartbeat", Value(int64_t(listen_only_heartbeat))},
+            {"max_sessions", Value(int64_t(max_sessions))},
+            {"idle_timeout", Value(idle_timeout)},
         };
         if (!eds.empty()) config.emplace_back("eds", Value(Bytes{eds}));
         return ciplink::to_json(Value(config));

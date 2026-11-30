@@ -598,7 +598,8 @@ const char *ciplink_version(void);
 // "product_name"}`), `app_name`, `app_version`, `eds` (`{"$bytes": hex}`) or `eds_file` (a path), `eds_name`, `bind`
 // (the local IPv4 address, default `"0.0.0.0"`), `port` (44818) and `io_port` (2222; 0 picks a free port),
 // `rpi_min` and `rpi_max` (seconds, default 0.002 and 3.2), `input_only_heartbeat` (238), `listen_only_heartbeat`
-// (237) and `mac` (6 numbers).
+// (237), `mac` (6 numbers), `max_sessions` (most TCP sessions at once, 64) and `idle_timeout` (seconds a TCP
+// session may stay silent before it is closed, 120; null or 0 for never).
 //
 // # Safety
 // `config_json` is NULL or NUL-terminated; `out` is writable.

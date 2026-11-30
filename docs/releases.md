@@ -17,6 +17,9 @@
   `tags_version`, the driver's text) read a snapshot the session updates after every request, so they no longer
   wait behind a reconnect, a browse or a tag upload.
 - :loud_sound: each session thread is named `ciplink-session <host:port>`, and its log lines name the endpoint.
+- :lock: the adapter serves at most 64 TCP sessions at once (`max_sessions`) and closes a TCP session silent for
+  120 s (`idle_timeout`), in every binding; before, every client got a thread and a silent one held it forever.
+  See [Adapter](adapter.md#network-notes).
 
 ## ciplink 0.3.7
 

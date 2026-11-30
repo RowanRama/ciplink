@@ -53,6 +53,10 @@ pub(crate) struct Shared {
     next_session: AtomicU32,
     io: UdpSocket,
     bind: Ipv4Addr,
+    /// Most TCP sessions at once (`AdapterConfig::max_sessions`).
+    max_sessions: usize,
+    /// Closes a TCP session idle this long (`AdapterConfig::idle_timeout`).
+    idle_timeout: Option<Duration>,
     pub addr: SocketAddr,
     pub io_addr: SocketAddr,
 }
@@ -186,6 +190,7 @@ pub(crate) fn start(config: AdapterConfig) -> Result<(Arc<Shared>, Threads)> {
     let mut seed = [0u8; 4];
     getrandom::fill(&mut seed).map_err(|e| Error::comm(format!("no random numbers: {e}")))?;
     let seed = u32::from_le_bytes(seed);
+    let (max_sessions, idle_timeout) = (config.max_sessions, config.idle_timeout);
     let shared = Arc::new(Shared {
         state: Mutex::new(State::new(config, seed)),
         events: Condvar::new(),
@@ -196,6 +201,8 @@ pub(crate) fn start(config: AdapterConfig) -> Result<(Arc<Shared>, Threads)> {
         next_session: AtomicU32::new(seed.rotate_left(16) | 1),
         io,
         bind,
+        max_sessions,
+        idle_timeout,
         addr,
         io_addr,
     });
@@ -282,6 +289,21 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
             break;
         }
         let Ok(stream) = stream else { continue };
+        let open = shared
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        if open >= shared.max_sessions {
+            log::warn!(
+                "adapter: {open} TCP sessions open, the most allowed: closing the connection from {}",
+                stream
+                    .peer_addr()
+                    .map_or_else(|_| "?".into(), |a| a.to_string())
+            );
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        }
         let id = shared.next_stream.fetch_add(1, Ordering::Relaxed);
         if let Ok(copy) = stream.try_clone() {
             shared
@@ -334,6 +356,10 @@ enum Outcome {
 
 fn serve(shared: &Shared, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
+    // a client that sends nothing for this long is dropped (a read past it fails)
+    if stream.set_read_timeout(shared.idle_timeout).is_err() {
+        return;
+    }
     let (Ok(peer), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else {
         return;
     };

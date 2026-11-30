@@ -193,6 +193,11 @@ pub struct AdapterConfig {
     pub rpi_max: Duration,
     /// MAC address the Ethernet Link object reports.
     pub mac: [u8; 6],
+    /// Most TCP sessions served at once; a client beyond it is disconnected at once. Default 64.
+    pub max_sessions: usize,
+    /// A TCP session that sends nothing for this long is closed (the encapsulation inactivity timeout, 120 s by
+    /// default as in the TCP/IP object); None never closes one. Class 1 I/O runs over UDP and is not affected.
+    pub idle_timeout: Option<Duration>,
 }
 
 impl Default for AdapterConfig {
@@ -213,6 +218,8 @@ impl Default for AdapterConfig {
             rpi_min: Duration::from_millis(2),
             rpi_max: Duration::from_millis(3200),
             mac: [0; 6],
+            max_sessions: 64,
+            idle_timeout: Some(Duration::from_secs(120)),
         }
     }
 }

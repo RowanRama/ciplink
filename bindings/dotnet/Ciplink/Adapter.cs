@@ -71,6 +71,12 @@ public sealed class AdapterConfig
     /// <summary>The O->T connection point of listen-only connections.</summary>
     public uint ListenOnlyHeartbeat { get; init; } = 237;
 
+    /// <summary>Most TCP sessions served at once; a client beyond it is disconnected at once. Default 64.</summary>
+    public int MaxSessions { get; init; } = 64;
+
+    /// <summary>A TCP session that sends nothing for this long is closed; null never closes one. Default 120 s.</summary>
+    public TimeSpan? IdleTimeout { get; init; } = TimeSpan.FromSeconds(120);
+
     internal string ToJson()
     {
         static Dictionary<string, object?> Sizes(IReadOnlyDictionary<uint, int> sizes) =>
@@ -100,6 +106,8 @@ public sealed class AdapterConfig
             ["rpi_max"] = RpiMax.TotalSeconds,
             ["input_only_heartbeat"] = InputOnlyHeartbeat,
             ["listen_only_heartbeat"] = ListenOnlyHeartbeat,
+            ["max_sessions"] = MaxSessions,
+            ["idle_timeout"] = IdleTimeout?.TotalSeconds,
         };
         if (Eds is not null)
         {
