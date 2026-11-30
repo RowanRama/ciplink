@@ -302,13 +302,13 @@ fn serve(
             .map_or(0, |i| u32::from(header.sequence).wrapping_add(i));
         let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
         s.functions.push(header.function);
-        if header.function == function::EXPLORE {
-            if let Some((arrived, release)) = s.hold_explore.take() {
-                drop(s);
-                let _ = arrived.send(());
-                let _ = release.recv();
-                s = state.lock().unwrap_or_else(PoisonError::into_inner);
-            }
+        if header.function == function::EXPLORE
+            && let Some((arrived, release)) = s.hold_explore.take()
+        {
+            drop(s);
+            let _ = arrived.send(());
+            let _ = release.recv();
+            s = state.lock().unwrap_or_else(PoisonError::into_inner);
         }
         if let Some(n) = s.drop_after.as_mut() {
             if *n == 0 {

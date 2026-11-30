@@ -1137,10 +1137,8 @@ impl Hub {
             checked = Err(self.reject("too many writes queued", "busy"));
         }
         let queued = checked.is_ok();
-        if queued {
-            if let Some(s) = self.sessions.get_mut(&session) {
-                s.writes += 1;
-            }
+        if queued && let Some(s) = self.sessions.get_mut(&session) {
+            s.writes += 1;
         }
         let audit = self.audit.clone().map(|tx| {
             let line = json!({
@@ -1298,10 +1296,8 @@ impl Hub {
             queued,
             result,
         } = done;
-        if queued {
-            if let Some(s) = self.sessions.get_mut(&session) {
-                s.writes = s.writes.saturating_sub(1);
-            }
+        if queued && let Some(s) = self.sessions.get_mut(&session) {
+            s.writes = s.writes.saturating_sub(1);
         }
         if let Some(m) = momentary.filter(|m| RELEASES.contains(m)) {
             // a release the PLC never got is sent again
