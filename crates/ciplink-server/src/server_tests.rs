@@ -888,6 +888,38 @@ async fn health() {
         ]
     );
     assert_eq!(plcs["A"]["reloads"], 0);
+    // 503 while a PLC is not connected, 200 once all are; the same body
+    let addr = server.handle.addr();
+    let (status, _, body) = crate::testing::http(addr, "GET", "/health", &[]).await;
+    assert_eq!(status, 503);
+    assert!(body["plcs"]["B"]["reconnects"].is_u64());
+    server.fakes["B"].lock().fail = false;
+    server
+        .wait_get("/health", |h| h["plcs"]["B"]["state"] == "connected")
+        .await;
+    assert_eq!(
+        crate::testing::http(addr, "GET", "/health", &[]).await.0,
+        200
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_token() {
+    let server = Make {
+        server: "grace_s = 0
+stats_token = \"st\"",
+        ..make()
+    }
+    .start(|_| {});
+    let addr = server.handle.addr();
+    let get = |headers: &'static [(&'static str, &'static str)]| async move {
+        crate::testing::http(addr, "GET", "/stats", headers).await
+    };
+    assert_eq!(get(&[]).await.0, 401);
+    assert_eq!(get(&[("Authorization", "Bearer s3cret")]).await.0, 401); // a client token is not it
+    let (status, _, body) = get(&[("Authorization", "Bearer st")]).await;
+    assert_eq!((status, &body["sessions"]), (200, &json!(0)));
+    server.connected("PLC1").await; // /health needs no token
 }
 
 #[tokio::test(flavor = "multi_thread")]

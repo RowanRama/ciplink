@@ -15,6 +15,8 @@
   polling.  See [The tag server](server.md#limits).
 - :sparkles: `ciplink-server` serves HTTPS and `wss://` when `[server]` names a `tls_cert` and `tls_key` (PEM);
   plain HTTP stays the default.  See [The tag server](server.md#tls).
+- :sparkles: `ciplink-server`: `GET /health` answers 503 while any PLC is not connected (the body is unchanged),
+  and an optional `stats_token` in `[server]` makes `GET /stats` need it as a Bearer token.
 
 ## ciplink 0.3.7
 

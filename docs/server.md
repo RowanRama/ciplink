@@ -119,6 +119,7 @@ max_tags_per_sub = 10000      # tags per subscription
 max_writes_per_session = 32   # writes of one WebSocket waiting for the PLC
 # tls_cert = "server.pem"     # optional: serve HTTPS and wss:// (see TLS)
 # tls_key = "server-key.pem"
+# stats_token = "change-me-3"  # optional: GET /stats needs it as a Bearer token
 
 [plc.PLC1]
 path = "192.168.1.10"                # a ciplink/pycomm3 path, e.g. "10.0.0.5/1/3"
@@ -450,7 +451,7 @@ in the same cycle, and the struct is tried whole again after 60 s or a reload (`
 ## TLS
 
 Plain HTTP and `ws://` are the default. With a certificate the server serves HTTPS and `wss://` on the same
-port instead (TLS 1.3, plain connections are refused):
+port instead (plain connections are refused):
 
 ```toml
 [server]
@@ -481,8 +482,11 @@ The server is meant to face a plant network, so one client cannot take it over:
 
 ## HTTP
 
-- `GET /health`: per PLC `state`, `last_cycle_ms`, `last_ok_ts`, `reconnects`, `reloads`.
-- `GET /stats`: `sessions`, `writes`, `write_rejects`, `momentary_timeouts`, and per PLC `reads_per_cycle`,
+- `GET /health`: per PLC `state`, `last_cycle_ms`, `last_ok_ts`, `reconnects`, `reloads`. The status is 200
+  while every PLC is connected and **503** otherwise (same body), so a load balancer or monitor can use it. It
+  needs no token.
+- `GET /stats`: with `stats_token` set in `[server]`, only with `Authorization: Bearer <stats_token>` (else 401);
+  open without it. `sessions`, `writes`, `write_rejects`, `momentary_timeouts`, and per PLC `reads_per_cycle`,
   `tags_per_cycle`, `last_cycle_ms`, `cycle_ms`, `overruns`, `subscriptions`, `tier1`, `tier2`, `tier3`,
   `group_fallbacks` and `groups`.
 - `GET /tags?plc=NAME` with `Authorization: Bearer <secret>`: `{plc, state, version, tags: [{name, type,

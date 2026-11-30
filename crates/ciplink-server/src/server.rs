@@ -360,7 +360,8 @@ fn detail(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(json!({"detail": message}))).into_response()
 }
 
-async fn health(State(state): State<AppState>) -> axum::Json<Json> {
+/// 200 while every PLC is connected, else 503 (for load balancers); the body is the same either way.
+async fn health(State(state): State<AppState>) -> Response {
     let plcs: Map<String, Json> = state
         .shared
         .workers
@@ -379,11 +380,36 @@ async fn health(State(state): State<AppState>) -> axum::Json<Json> {
             )
         })
         .collect();
-    axum::Json(json!({"plcs": plcs}))
+    let up = state
+        .shared
+        .workers
+        .values()
+        .all(|w| w.state() == "connected");
+    let status = if up {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, axum::Json(json!({"plcs": plcs}))).into_response()
 }
 
-async fn stats(State(state): State<AppState>) -> axum::Json<Json> {
+/// The Bearer secret of a request, if any.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+}
+
+/// With `stats_token` set, only a request carrying it as a Bearer token gets the stats.
+async fn stats(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let shared = &state.shared;
+    if let Some(token) = &shared.config.stats_token {
+        let given = bearer(&headers).unwrap_or_default();
+        if !crate::hub::constant_time_eq(token.as_bytes(), given.as_bytes()) {
+            return detail(StatusCode::UNAUTHORIZED, "invalid token");
+        }
+    }
     let plcs: Map<String, Json> = shared
         .workers
         .iter()
@@ -409,6 +435,7 @@ async fn stats(State(state): State<AppState>) -> axum::Json<Json> {
         "momentary_timeouts": shared.momentary_timeouts.load(Ordering::Relaxed),
         "plcs": plcs,
     }))
+    .into_response()
 }
 
 async fn tags(
@@ -417,10 +444,7 @@ async fn tags(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let shared = &state.shared;
-    let secret = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
+    let secret = bearer(&headers);
     if shared
         .authenticate(secret.map(|s| Json::String(s.to_owned())).as_ref())
         .is_none()
@@ -633,11 +657,18 @@ async fn session(socket: WebSocket, state: AppState) {
         }
     }
     let _ = state.tx.send(Msg::Close(id));
-    if !sender_done {
-        if *state.closing.borrow() || outbox.closing() {
-            let _ = sender.await; // it sends the close frame
-        } else {
-            sender.abort();
-        }
+    if !sender_done && (*state.closing.borrow() || outbox.closing()) {
+        // the sender sends the close frame; reading on until the client answers it (dropping what it still sends)
+        // lets the client see the code, where closing with unread data would reset the connection
+        let answered = async {
+            while let Some(Ok(message)) = stream.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+        };
+        let _ =
+            tokio::time::timeout(send_timeout, async { tokio::join!(&mut sender, answered) }).await;
     }
+    sender.abort();
 }
