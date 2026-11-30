@@ -46,60 +46,114 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 /// A session's id.
 pub type SessionId = u64;
 
+/// Control messages a connection may have queued; one more closes it (a client that does not read).
+pub const CONTROL_MAX: usize = 1000;
+
 /// What the hub queues for one connection: control messages (ack, info, status, meta, error) sent in order, then
-/// one values message with everything pending.
+/// one values message with everything pending. Messages are queued serialized: a value is serialized once, however
+/// many connections it goes to.
 #[derive(Default)]
 pub struct Outbox {
-    queue: Mutex<(VecDeque<Json>, IndexMap<String, Json>)>,
+    queue: Mutex<Queue>,
     notify: Notify,
+    /// Client messages handed to the hub and not handled yet.
+    pub inflight: AtomicUsize,
+}
+
+#[derive(Default)]
+struct Queue {
+    control: VecDeque<String>,
+    values: IndexMap<String, Arc<str>>,
+    close: Option<(u16, &'static str)>,
+}
+
+/// What the sender does next.
+#[derive(Debug, PartialEq)]
+pub enum Next {
+    /// Send these messages.
+    Send(Vec<String>),
+    /// Close the connection with this code and reason.
+    Close(u16, &'static str),
 }
 
 impl Outbox {
-    /// Queues a control message.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queues a control message; past [`CONTROL_MAX`] the connection is closed instead.
     pub fn send(&self, message: Json) {
-        self.queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .0
-            .push_back(message);
+        {
+            let mut queue = self.lock();
+            if queue.control.len() >= CONTROL_MAX {
+                queue
+                    .close
+                    .get_or_insert((1008, "too many messages queued"));
+            } else {
+                queue.control.push_back(message.to_string());
+            }
+        }
         self.notify.notify_one();
     }
 
-    /// Queues the latest entry of a name; one values message carries all of them.
-    pub fn push(&self, name: &str, entry: Json) {
-        self.push_all(vec![(name.to_owned(), entry)]);
-    }
-
-    /// Queues the latest entries of several names at once, so the sender never splits them across values messages.
-    pub fn push_all(&self, entries: Vec<(String, Json)>) {
+    /// Queues the latest entries (serialized `[value, quality, t, error]`) of several names at once, so the sender
+    /// never splits them across values messages.
+    pub fn push_all(&self, entries: Vec<(String, Arc<str>)>) {
         if entries.is_empty() {
             return;
         }
-        self.queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .1
-            .extend(entries);
+        self.lock().values.extend(entries);
         self.notify.notify_one();
     }
 
-    /// Waits for messages, then takes them: the control messages, then a values message if any are pending.
-    pub async fn next(&self) -> Vec<Json> {
+    /// Whether the connection is to be closed.
+    pub fn closing(&self) -> bool {
+        self.lock().close.is_some()
+    }
+
+    /// Closes the connection; what is still queued is dropped.
+    pub fn close(&self, code: u16, reason: &'static str) {
+        self.lock().close.get_or_insert((code, reason));
+        self.notify.notify_one();
+    }
+
+    /// Waits for messages, then takes them: the control messages, then a values message if any are pending; once
+    /// closed, only the close.
+    pub async fn next(&self) -> Next {
         loop {
             {
-                let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                let mut out: Vec<Json> = queue.0.drain(..).collect();
-                if !queue.1.is_empty() {
-                    let d: Map<String, Json> = std::mem::take(&mut queue.1).into_iter().collect();
-                    out.push(json!({"op": "values", "d": d}));
+                let mut queue = self.lock();
+                if let Some((code, reason)) = queue.close {
+                    return Next::Close(code, reason);
+                }
+                let mut out: Vec<String> = queue.control.drain(..).collect();
+                if !queue.values.is_empty() {
+                    let mut text = String::from(r#"{"op":"values","d":{"#);
+                    for (i, (name, entry)) in
+                        std::mem::take(&mut queue.values).into_iter().enumerate()
+                    {
+                        if i > 0 {
+                            text.push(',');
+                        }
+                        text.push_str(&Json::String(name).to_string());
+                        text.push(':');
+                        text.push_str(&entry);
+                    }
+                    text.push_str("}}");
+                    out.push(text);
                 }
                 if !out.is_empty() {
-                    return out;
+                    return Next::Send(out);
                 }
             }
             self.notify.notified().await;
         }
     }
+}
+
+/// A cache entry as a values message carries it.
+pub(crate) fn serialized(entry: &crate::values::Entry) -> Arc<str> {
+    entry.to_json().to_string().into()
 }
 
 /// Messages to the hub task.
@@ -132,6 +186,8 @@ pub struct WriteDone {
     qname: String,
     name: Json,
     momentary: Option<&'static str>,
+    /// queued to a worker (counted in the session's writes), not refused by the hub
+    queued: bool,
     result: WriteResult,
 }
 
@@ -195,6 +251,8 @@ struct Session {
     info_sent: HashSet<String>,
     /// qname -> (watchdog generation, name as sent), in press order (released in that order on disconnect)
     pressed: IndexMap<String, (u64, Json)>,
+    /// writes queued to a worker and not done yet
+    writes: usize,
 }
 
 /// Python's `str()` of a JSON value, for names that are not strings.
@@ -378,13 +436,19 @@ impl Hub {
                         subs: IndexMap::new(),
                         info_sent: HashSet::new(),
                         pressed: IndexMap::new(),
+                        writes: 0,
                     },
                 );
                 self.shared
                     .sessions
                     .store(self.sessions.len(), Ordering::Relaxed);
             }
-            Msg::Text(id, text) => self.handle(id, &text),
+            Msg::Text(id, text) => {
+                if let Some(session) = self.sessions.get(&id) {
+                    session.outbox.inflight.fetch_sub(1, Ordering::Relaxed);
+                }
+                self.handle(id, &text);
+            }
             Msg::Close(id) => self.drop_session(id),
             Msg::Worker(event) => self.worker_event(event),
             Msg::WriteDone(done) => self.write_done(*done),
@@ -434,15 +498,20 @@ impl Hub {
         match event {
             Event::Values(plc, changes) => {
                 // one push per session: the changes of a read go out in one values message
-                let mut per_session: HashMap<SessionId, Vec<(String, Json)>> = HashMap::new();
+                let mut per_session: HashMap<SessionId, Vec<(String, Arc<str>)>> = HashMap::new();
+                let mut qname = String::new();
                 for (tag, entry) in changes {
-                    let Some(subs) = self.subscribers.get(&format!("{plc}/{tag}")) else {
+                    qname.clear();
+                    qname.push_str(&plc);
+                    qname.push('/');
+                    qname.push_str(&tag);
+                    let Some(subs) = self.subscribers.get(&qname) else {
                         continue;
                     };
-                    let value = entry.to_json();
+                    let value = serialized(&entry); // once, for every session
                     for (id, names) in subs {
                         let pending = per_session.entry(*id).or_default();
-                        pending.extend(names.iter().map(|name| (name.clone(), value.clone())));
+                        pending.extend(names.iter().map(|name| (name.clone(), Arc::clone(&value))));
                     }
                 }
                 for (id, entries) in per_session {
@@ -770,6 +839,10 @@ impl Hub {
                 }
             }
             Some(Json::Array(names)) => {
+                let max = self.shared.config.max_tags_per_sub;
+                if names.len() > max {
+                    return Err(format!("at most {max} tags per subscription"));
+                }
                 for name in names {
                     let (plc, _, tag) = self.qualify(name)?;
                     tags.insert(py_str(name), format!("{plc}/{tag}"));
@@ -781,6 +854,10 @@ impl Hub {
         let Some(session) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
+        let max = self.shared.config.max_subs_per_session;
+        if !session.subs.contains_key(&key) && session.subs.len() >= max {
+            return Err(format!("at most {max} subscriptions per connection"));
+        }
         // replaced: released after the new one counts, so no tag drops out
         let old = session.subs.shift_remove(&key);
         session.subs.insert(
@@ -823,7 +900,7 @@ impl Hub {
                 info.insert(name.clone(), self.info(&session.token, plc, tag, name));
             }
             if let Some(entry) = self.worker(plc).and_then(|w| w.snapshot(tag)) {
-                snapshot.push((name.clone(), entry.to_json()));
+                snapshot.push((name.clone(), serialized(&entry)));
             }
         }
         if let Some(session) = self.sessions.get_mut(&id) {
@@ -946,6 +1023,11 @@ impl Hub {
     }
 
     fn learn(&mut self, page: &str, qnames: &HashSet<String>) {
+        // only tags the PLC has: a client cannot make the server poll and save made-up names
+        let qnames: HashSet<String> = qnames.iter().filter(|q| self.exists(q)).cloned().collect();
+        if qnames.is_empty() {
+            return;
+        }
         let known = self.pages.entry(page.to_owned()).or_default();
         if qnames.iter().all(|q| known.contains(q)) {
             return;
@@ -968,6 +1050,16 @@ impl Hub {
             let sub_id: Json = serde_json::from_str(&sub_id).unwrap_or(Json::String(sub_id));
             let _ = self.subscribe(id, &sub_id, None, tier, Some(page));
         }
+    }
+
+    /// The tag (a bit: its word) is in the PLC's tag table, as last loaded.
+    fn exists(&self, qname: &str) -> bool {
+        let Some((plc, tag)) = qname.split_once('/') else {
+            return false;
+        };
+        let tag = split_bit(tag).map_or(tag, |(word, _)| word);
+        self.worker(plc)
+            .is_some_and(|w| w.structure().catalog.info(tag).is_some())
     }
 
     fn save_pages(&mut self) {
@@ -1027,7 +1119,22 @@ impl Hub {
         value: &Json,
         momentary: Option<&'static str>,
     ) -> (String, bool) {
-        let (qname, old, rejection) = self.check_write(token, name, value, momentary.is_some());
+        let (qname, old, mut rejection) = self.check_write(token, name, value, momentary.is_some());
+        // a release always goes out; other writes wait their turn behind the session's queued ones
+        let release = momentary.is_some_and(|m| RELEASES.contains(&m));
+        let max = self.shared.config.max_writes_per_session;
+        if rejection.is_none()
+            && !release
+            && self.sessions.get(&session).is_some_and(|s| s.writes >= max)
+        {
+            rejection = Some(self.reject("too many writes queued", "busy"));
+        }
+        let queued = rejection.is_none();
+        if queued {
+            if let Some(s) = self.sessions.get_mut(&session) {
+                s.writes += 1;
+            }
+        }
         let audit = self.audit.clone().map(|tx| {
             let line = json!({
                 "time": "", "token": token.name, "tag": qname, "old": old, "value": value,
@@ -1042,6 +1149,7 @@ impl Hub {
             qname: qname.clone(),
             name: name.clone(),
             momentary,
+            queued,
             result: WriteResult::failed("", ""),
         };
         let done = move |result: WriteResult| {
@@ -1189,8 +1297,14 @@ impl Hub {
             qname,
             name,
             momentary,
+            queued,
             result,
         } = done;
+        if queued {
+            if let Some(s) = self.sessions.get_mut(&session) {
+                s.writes = s.writes.saturating_sub(1);
+            }
+        }
         if let Some(m) = momentary.filter(|m| RELEASES.contains(m)) {
             // a release the PLC never got is sent again
             if result.ok || result.kind.as_deref().is_some_and(|k| FINAL.contains(&k)) {

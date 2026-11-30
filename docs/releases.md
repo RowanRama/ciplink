@@ -7,6 +7,12 @@
 - :bug: `ciplink-server` refuses a config with an unknown key in `[server]`, `[plc.X]` or `[token.X]`, an empty
   or repeated token secret (an empty one let an empty `hello` in), `momentary_timeout_ms = 0` or a negative
   `grace_s`, naming the key.
+- :lock: `ciplink-server` limits what one client can do: a `hello` timeout, pings with an idle timeout (a
+  half-open connection is dropped and its subscriptions released), a send timeout for clients that stop reading,
+  1 MiB messages, caps on connections (503), subscriptions, tags per subscription and queued writes per
+  connection (`busy`), and a connection flooding the server is closed with 1008.  A page learns only tags the
+  PLC has, and the PLC thread runs at most four queued writes between packets, so writes never stop the
+  polling.  See [The tag server](server.md#limits).
 
 ## ciplink 0.3.7
 

@@ -804,6 +804,40 @@ impl Ws {
         Ws(stream)
     }
 
+    /// Connects to `/ws`, or the HTTP status the server refused it with.
+    pub async fn try_connect(addr: SocketAddr) -> Result<Ws, u16> {
+        use tokio_tungstenite::tungstenite::Error;
+        match tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await {
+            Ok((stream, _)) => Ok(Ws(stream)),
+            Err(Error::Http(response)) => Err(response.status().as_u16()),
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    /// Sends a text message; false if the connection is gone.
+    pub async fn try_send_text(&mut self, text: &str) -> bool {
+        self.0
+            .send(tokio_tungstenite::tungstenite::Message::text(text))
+            .await
+            .is_ok()
+    }
+
+    /// Reads (answering pings) until `n` pings came in; the other messages are dropped.
+    pub async fn pings(&mut self, n: usize) {
+        use tokio_tungstenite::tungstenite::Message;
+        let mut seen = 0;
+        while seen < n {
+            let next = tokio::time::timeout(Duration::from_secs(5), self.0.next())
+                .await
+                .expect("no message in 5 s");
+            match next {
+                Some(Ok(Message::Ping(_))) => seen += 1,
+                Some(Ok(_)) => {}
+                other => panic!("closed: {other:?}"),
+            }
+        }
+    }
+
     /// Sends a JSON message.
     pub async fn send(&mut self, msg: Json) {
         self.send_text(&msg.to_string()).await;

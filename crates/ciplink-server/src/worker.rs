@@ -24,6 +24,8 @@ const BACKOFF: [f64; 4] = [1.0, 2.0, 5.0, 10.0];
 const MISSING_RETRY: f64 = 10.0;
 /// Seconds before a struct whose whole read failed is read whole again, unless it reloads.
 const GROUP_RETRY: f64 = 60.0;
+/// Most queued writes run between two packets of a cycle, so a flood of writes never stops the polling.
+const WRITE_BATCH: usize = 4;
 
 /// Test hooks: what the Python tests monkeypatch on `PlcWorker` (`backoff`, `missing_retry`, `group_retry`) and the
 /// clock and wait they swap for fake ones.
@@ -474,6 +476,11 @@ impl PlcWorker {
     pub(crate) fn run_writes(&self, plc: &mut dyn Plc) -> Result<(), String> {
         self.shared.run_writes(plc)
     }
+
+    /// Holds the worker's lock until dropped: the hub stalls at its next subscription.
+    pub(crate) fn hold_lock(&self) -> impl Sized + '_ {
+        lock(&self.shared.inner)
+    }
 }
 
 impl Shared {
@@ -783,7 +790,7 @@ impl Shared {
                 break;
             }
         }
-        self.run_writes(plc) // stopping: the last queued writes (a momentary release) still go out
+        self.run_writes_upto(plc, usize::MAX) // stopping: the last queued writes (a momentary release) still go out
     }
 
     /// Caches read results and publishes the changes: quality or error changed, or the value moved past the
@@ -938,8 +945,13 @@ impl Shared {
         Ok((results, services))
     }
 
+    /// Runs the first [`WRITE_BATCH`] queued writes; the rest wait for the next packet (or the idle time).
     fn run_writes(&self, plc: &mut dyn Plc) -> Result<(), String> {
-        loop {
+        self.run_writes_upto(plc, WRITE_BATCH)
+    }
+
+    fn run_writes_upto(&self, plc: &mut dyn Plc, most: usize) -> Result<(), String> {
+        for _ in 0..most {
             let Some(request) = lock(&self.writes).pop_front() else {
                 return Ok(());
             };
@@ -985,6 +997,7 @@ impl Shared {
             });
             self.apply(results, self.clock(), false);
         }
+        Ok(())
     }
 
     /// Reads the controller descriptions of tags that entered tiers, in one call, and tells the hub.

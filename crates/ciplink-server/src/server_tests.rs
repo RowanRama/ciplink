@@ -121,13 +121,14 @@ async fn hub_tiers_and_grace() {
 #[tokio::test(flavor = "multi_thread")]
 async fn page_learning_and_page_subscriptions() {
     let dir = Arc::new(TempDir::new());
-    let server = make().start_in(Arc::clone(&dir), |_| {});
-    {
-        let mut f = server.fake();
+    let server = make().start_in(Arc::clone(&dir), |f| {
+        let mut f = f["PLC1"].lock();
         for (k, v) in [("A", 1), ("B", 2), ("C", 3)] {
             f.set(k, Value::DInt(v));
+            f.tags.insert(k.into(), atomic("DINT", &[]));
         }
-    }
+    });
+    server.connected("PLC1").await; // pages learn only tags in the PLC's tag table
     let worker = server.worker("PLC1");
     let mut nav = server.ws().await;
     let mut page = server.ws().await;
@@ -139,7 +140,7 @@ async fn page_learning_and_page_subscriptions() {
     assert_eq!(nav.until(is_ack).await["ok"], true);
     assert!(worker.tiers().is_empty());
 
-    page.send(json!({"op": "sub", "id": 1, "tags": ["A", "PLC1/B"], "page": "/line1"}))
+    page.send(json!({"op": "sub", "id": 1, "tags": ["A", "PLC1/B", "Nope"], "page": "/line1"}))
         .await;
     page.until(is_values).await;
     // tier 2 doesn't teach
@@ -1486,4 +1487,146 @@ async fn conformance_meta_on_reload() {
     );
     ws.close().await;
     handle.stop().unwrap();
+}
+
+// ------------------------------------------------------------------------------------------------ limits
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_hello_in_time_closes_1008() {
+    let server = Make {
+        server: "grace_s = 0\nhello_timeout_ms = 100",
+        ..make()
+    }
+    .start(|_| {});
+    let mut ws = server.ws().await;
+    assert_eq!(ws.recv().await, Err(Closed::Code(1008)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_client_is_dropped_and_its_subscriptions_released() {
+    let server = Make {
+        server: "grace_s = 0\nidle_timeout_ms = 300",
+        ..make()
+    }
+    .start(|f| f["PLC1"].lock().set("A", Value::DInt(1)));
+    let worker = server.worker("PLC1");
+    // a client that reads answers the pings
+    let mut live = server.ws().await;
+    live.hello("s3cret").await;
+    let reader = tokio::spawn(async move {
+        loop {
+            live.pings(1).await; // panics once closed
+        }
+    });
+    // one that stops reading (a half-open connection) is dropped, and its subscriptions go
+    let mut silent = server.ws().await;
+    silent.hello("view").await;
+    silent
+        .send(json!({"op": "sub", "id": 1, "tags": ["A"]}))
+        .await;
+    silent.until(is_values).await;
+    wait_for(|| worker.tiers().is_empty()).await;
+    server.wait_get("/stats", |s| s["sessions"] == 1).await;
+    assert!(!reader.is_finished()); // the reading one outlived idle_timeout_ms
+    reader.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_past_max_sessions_get_503() {
+    let server = Make {
+        server: "grace_s = 0\nmax_sessions = 1",
+        ..make()
+    }
+    .start(|_| {});
+    let addr = server.handle.addr();
+    let mut first = server.ws().await;
+    first.hello("view").await;
+    assert_eq!(Ws::try_connect(addr).await.err(), Some(503));
+    first.close().await;
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut ws = loop {
+        match Ws::try_connect(addr).await {
+            Ok(ws) => break ws,
+            Err(503) if Instant::now() < end => tokio::time::sleep(Duration::from_millis(5)).await,
+            Err(status) => panic!("{status}"),
+        }
+    };
+    ws.hello("view").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_and_tag_caps() {
+    let server = Make {
+        server: "grace_s = 0\nmax_subs_per_session = 2\nmax_tags_per_sub = 3",
+        ..make()
+    }
+    .start(|_| {});
+    let mut ws = server.ws().await;
+    ws.hello("view").await;
+    ws.send(json!({"op": "sub", "id": 1, "tags": ["A", "B", "C", "D"]}))
+        .await;
+    assert_eq!(
+        ws.until_op("error").await["error"],
+        "at most 3 tags per subscription"
+    );
+    for id in [1, 2, 1] {
+        ws.send(json!({"op": "sub", "id": id, "tags": ["A", "B", "C"]}))
+            .await;
+        assert_eq!(ws.until(|m| is_ack(m) && m["id"] == id).await["ok"], true);
+    }
+    ws.send(json!({"op": "sub", "id": 3, "tags": ["A"]})).await;
+    let error = ws.until_op("error").await;
+    assert_eq!(
+        (&error["id"], &error["error"]),
+        (&json!(3), &json!("at most 2 subscriptions per connection"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_past_the_size_limit_closes_the_connection() {
+    let server = make().start(|_| {});
+    let mut ws = server.ws().await;
+    ws.hello("view").await;
+    server.wait_get("/stats", |s| s["sessions"] == 1).await;
+    let big = format!("\"{}\"", "x".repeat(crate::server::MAX_MESSAGE_BYTES));
+    let _ = ws.try_send_text(&big).await;
+    server.wait_get("/stats", |s| s["sessions"] == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_flooding_a_busy_hub_is_closed_1008() {
+    let server = make().start(|_| {});
+    let worker = server.worker("PLC1");
+    let mut ws = server.ws().await;
+    ws.hello("view").await;
+    let held = worker.hold_lock(); // the hub stalls at the sub: nothing it is sent is handled
+    ws.send(json!({"op": "sub", "id": 1, "tags": ["A"]})).await;
+    for _ in 0..crate::server::MAX_INFLIGHT + 10 {
+        if !ws.try_send_text(r#"{"op": "unsub", "id": 9}"#).await {
+            break;
+        }
+    }
+    assert_eq!(ws.recv().await, Err(Closed::Code(1008)));
+    drop(held);
+    server.wait_get("/stats", |s| s["sessions"] == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_does_not_read_is_dropped_after_send_timeout_ms() {
+    let server = Make {
+        server: "grace_s = 0\nsend_timeout_ms = 200",
+        ..make()
+    }
+    .start(|_| {});
+    let mut ws = server.ws().await;
+    ws.hello("view").await;
+    server.wait_get("/stats", |s| s["sessions"] == 1).await;
+    // each is answered by an error quoting it: far more than the socket buffers hold, never read
+    let big = format!("\"{}\"", "x".repeat(500_000));
+    for _ in 0..100 {
+        if !ws.try_send_text(&big).await {
+            break;
+        }
+    }
+    server.wait_get("/stats", |s| s["sessions"] == 0).await;
 }

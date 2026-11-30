@@ -109,6 +109,14 @@ pages_file = "pages.json" # what each page showed, learned from the clients ("" 
 planner = true          # read structs whole when that saves reads (false to troubleshoot)
 whole_max_bytes = 1500  # largest struct the planner reads whole
 momentary_timeout_ms = 1000 # a pressed momentary tag with no hold this long is released
+# limits (the defaults shown); see Limits
+hello_timeout_ms = 10000      # a WebSocket that sends no hello this long is closed
+idle_timeout_ms = 60000       # a WebSocket not heard from this long (pings unanswered) is closed
+send_timeout_ms = 10000       # a WebSocket that does not take a message this long is closed
+max_sessions = 100            # WebSockets open at once
+max_subs_per_session = 100    # subscriptions per WebSocket
+max_tags_per_sub = 10000      # tags per subscription
+max_writes_per_session = 32   # writes of one WebSocket waiting for the PLC
 
 [plc.PLC1]
 path = "192.168.1.10"                # a ciplink/pycomm3 path, e.g. "10.0.0.5/1/3"
@@ -309,8 +317,10 @@ Checked in this order, before anything is sent to the PLC; a rejected write's ac
 | numbers (also inside lists and dicts) are within the written path's own `min`/`max` | `out_of_range` |
 | no null anywhere in the value (`[null]`, `{"x": null}`); type and size, checked by ciplink per tag, nothing sent | `bad_value` |
 
-The PLC thread runs queued writes between the packets of a cycle (a write waits about one packet, not a
-whole cycle), then reads the written tag back (a bit: its word) and publishes it. The ack is
+A connection with `max_writes_per_session` writes still waiting for the PLC gets `busy` for the next one (a
+momentary release is never refused). The PLC thread runs queued writes between the packets of a cycle, at
+most four at a time, and in the idle time before the next tick (a write waits about one packet, not a whole
+cycle, and a flood of writes never stops the polling), then reads the written tag back (a bit: its word) and publishes it. The ack is
 `{"op":"ack","id":N,"ok":true,"error":null,"kind":null,"value":<read-back>}`. A write while the PLC is not
 connected fails at once with `refused`; a connection lost during the write gives `comm`. Writes are never
 retried. Every attempt, allowed or not, is one JSON line in `audit_log` (`time`, `token`, `tag`, `old`,
@@ -384,6 +394,7 @@ JSON messages over `ws://host:port/ws`. Every 0.3 addition is optional, so 0.2 c
 | `error` | s→c | `id`, `error`: a bad request (`id` null when unknown) |
 
 - A bad token, a first message that is not `hello`, or another protocol version: closed with code **4401**.
+  See Limits for the other ways the server closes a connection.
 - `quality`: `good`; `missing` (no such tag, or not readable from outside: value null); `bad` (the read
   failed: the **last value is kept**); `stale` (PLC disconnected: last value kept). `error` is null when good,
   else `{"kind": "...", "message": "..."}` with ciplink's kinds (`not_found`, `access`, `comm`, ...).
@@ -416,6 +427,9 @@ rename, and loaded at startup). A `sub` with a `page` and no `tags` subscribes t
 page, at its `tier` (2 for a link to it); it is empty until the page has been visited, and follows what the
 page learns. Its values are keyed by the plain tag names with one PLC, else by qualified names.
 
+Only names in the PLC's tag table are learned (a bit by its word), so a client cannot make the server poll
+and save names the PLC does not have; a page sent while the PLC was never connected learns nothing.
+
 Known limits: a page's learned list only grows (a tag removed from a page, or deleted from the PLC, stays
 listed until you edit or delete `pages_file`), and a tier-1 subscription re-sent after the route changed
 (say, a component that stays mounted across pages) teaches the new page its tags too.
@@ -430,6 +444,21 @@ whatever the cost (if it fits a packet). Never grouped: bit access, element coun
 BOOL arrays, and AOIs that cannot be read whole. If a struct read fails, its members are read one by one
 in the same cycle, and the struct is tried whole again after 60 s or a reload (`group_fallbacks`).
 `planner = false` turns it off.
+
+## Limits
+
+The server is meant to face a plant network, so one client cannot take it over:
+
+| limit | setting | what happens |
+|---|---|---|
+| no `hello` in time | `hello_timeout_ms` | closed with **1008** |
+| client not heard from (the server pings every third of it; a pong counts) | `idle_timeout_ms` | closed with **1001**, its subscriptions released and buttons let go |
+| client does not take a message (it stopped reading) | `send_timeout_ms` | dropped, as above |
+| message or frame over 1 MiB | | closed |
+| more than 256 messages waiting for the server, or 1000 replies waiting for the client | | closed with **1008** |
+| WebSockets open at once | `max_sessions` | `/ws` answers **503** |
+| subscriptions per connection, tags per subscription | `max_subs_per_session`, `max_tags_per_sub` | an `error` reply |
+| writes waiting for the PLC per connection | `max_writes_per_session` | the ack has kind `busy` |
 
 ## HTTP
 
