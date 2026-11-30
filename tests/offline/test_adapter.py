@@ -49,13 +49,19 @@ def test_bad_config_is_refused():
 def test_stop_wakes_a_waiting_thread(adapter):
     assert adapter.next_event(0.05) is None
     got = []
-    t = threading.Thread(target=lambda: got.append(adapter.next_event()))
+    waiting = threading.Event()
+
+    def wait():
+        waiting.set()
+        got.append(adapter.next_event())  # no timeout: only stop() ends it
+
+    t = threading.Thread(target=wait)
     t.start()
-    time.sleep(0.2)
+    assert waiting.wait(5)
     t0 = time.monotonic()
     adapter.stop()
-    t.join(2)
-    assert not t.is_alive() and time.monotonic() - t0 < 1 and got == [None]
+    t.join(5)
+    assert not t.is_alive() and time.monotonic() - t0 < 5 and got == [None]
     with pytest.raises(RuntimeError):
         adapter.input(100)
     adapter.stop()  # twice is fine

@@ -280,6 +280,17 @@ impl Rig {
             .collect()
     }
 
+    /// The requests received from now on, once there are at least `n` (or WAIT has passed).
+    fn at_least(&self, n: usize) -> Vec<Request> {
+        let deadline = Instant::now() + WAIT;
+        let mut got = self.requests();
+        while got.len() < n && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+            got.extend(self.requests());
+        }
+        got
+    }
+
     fn spans(&self) -> Vec<(u8, u16, u16)> {
         self.requests().iter().map(Request::span).collect()
     }
@@ -888,8 +899,7 @@ fn keep_alive_sends_fc08_when_idle_and_any_reply_counts() {
                 },
             );
             rig.sim.record(true);
-            std::thread::sleep(Duration::from_millis(300));
-            let requests = rig.requests();
+            let requests = rig.at_least(3);
             assert!(requests.len() >= 3, "{mode:?} {requests:?}");
             assert!(
                 requests
@@ -917,9 +927,8 @@ fn keep_alive_address_reads_instead() {
             },
         );
         rig.sim.record(true);
-        std::thread::sleep(Duration::from_millis(200));
-        let requests = rig.requests();
-        assert!(!requests.is_empty());
+        let requests = rig.at_least(2);
+        assert!(requests.len() >= 2, "{mode:?} {requests:?}");
         assert!(
             requests
                 .iter()

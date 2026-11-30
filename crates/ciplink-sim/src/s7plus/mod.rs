@@ -106,10 +106,14 @@ struct Shared {
     next_connection: u64,
 }
 
+/// A hook run after each request is handled and before its reply is sent (see [`S7PlusSimulator::on_request`]).
+type Hook = Box<dyn FnMut(u64) + Send>;
+
 /// A simulated S7comm-plus CPU, shared by every connection to it; clones refer to the same device.
 #[derive(Clone)]
 pub struct S7PlusSimulator {
     shared: Arc<Mutex<Shared>>,
+    hook: Arc<Mutex<Option<Hook>>>,
     tls: Arc<ServerConfig>,
     certificate: Vec<u8>,
 }
@@ -140,6 +144,7 @@ impl S7PlusSimulator {
                 connections: HashMap::new(),
                 next_connection: 1,
             })),
+            hook: Arc::new(Mutex::new(None)),
             tls,
             certificate,
         })
@@ -233,6 +238,17 @@ impl S7PlusSimulator {
     /// Removes every fault.
     pub fn clear_faults(&self) {
         self.lock().device.faults = Faults::default();
+    }
+
+    /// Runs `hook` with the request count after each request is handled, before its reply is sent. It may block
+    /// to hold the reply (and the client's request in flight); the simulator stays usable meanwhile.
+    pub fn on_request(&self, hook: impl FnMut(u64) + Send + 'static) {
+        *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    /// Removes the [`on_request`](Self::on_request) hook.
+    pub fn clear_hook(&self) {
+        *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Simulates a download that changes the program: the first member of the first DB gets a new member CRC
@@ -341,7 +357,19 @@ impl S7PlusSimulator {
         let tls = ServerConnection::new(Arc::clone(&self.tls)).map_err(io::Error::other)?;
         let mut tls = StreamOwned::new(tls, cotp);
         while let Some(request) = wire::read_pdu(&mut tls)? {
-            let outcome = self.lock().device.handle(&mut conn, &request);
+            let (outcome, requests) = {
+                let mut shared = self.lock();
+                let outcome = shared.device.handle(&mut conn, &request);
+                (outcome, shared.device.requests)
+            };
+            if let Some(hook) = self
+                .hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+            {
+                hook(requests);
+            }
             if outcome.close {
                 break;
             }

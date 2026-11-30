@@ -143,6 +143,21 @@ fn until(what: impl Fn() -> bool) -> bool {
     false
 }
 
+/// The frames received from now on, once `n` of them are keep-alives (or WAIT has passed).
+fn until_keep_alives(sim: &Simulator, n: usize) -> Vec<Vec<u8>> {
+    let frames = std::cell::RefCell::new(Vec::new());
+    until(|| {
+        let mut frames = frames.borrow_mut();
+        frames.extend(sim.take_received());
+        frames
+            .iter()
+            .filter(|f| message(f) == Some(&KEEP_ALIVE[..]))
+            .count()
+            >= n
+    });
+    frames.into_inner()
+}
+
 // ------------------------------------------------------------------------------------------------ packing
 
 #[test]
@@ -353,15 +368,11 @@ fn gated(sim: &Simulator) -> (Connector, Sender<()>, Receiver<()>) {
     (connector, release, entered)
 }
 
-/// Runs `f`, asserting it returns well before a stalled connect would let it.
+/// Runs `f`, asserting it returns before a stalled connect (held for WAIT) would let it.
 fn quick<T>(f: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let got = f();
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        start.elapsed()
-    );
+    assert!(start.elapsed() < WAIT / 2, "{:?}", start.elapsed());
     got
 }
 
@@ -436,8 +447,7 @@ fn idle_logix_sends_keep_alive() {
         },
     );
     sim.record(true);
-    std::thread::sleep(Duration::from_millis(300));
-    let frames = sim.take_received();
+    let frames = until_keep_alives(&sim, 3);
     let sequences: Vec<u16> = frames
         .iter()
         .filter(|f| message(f) == Some(&KEEP_ALIVE[..]))
@@ -523,8 +533,10 @@ fn dropped_subscription_stops_polling() {
     sub.recv_timeout(WAIT).unwrap();
     assert!(until(|| sim.requests() > 0));
     drop(sub);
-    std::thread::sleep(Duration::from_millis(30));
+    // a read queued after the drop returns once any poll queued before it is done
+    plc.read(&["dint1"]).unwrap();
     let requests = sim.requests();
+    // ten intervals without a poll (a slow machine can only hide a failure here, not cause one)
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(sim.requests(), requests);
 }
@@ -635,8 +647,7 @@ fn slc_reconnects_and_keeps_alive() {
     );
     d.read(&["N7:0"]).unwrap();
     sim.record(true);
-    std::thread::sleep(Duration::from_millis(150));
-    let idle = sim.take_received();
+    let idle = until_keep_alives(&sim, 2);
     assert!(
         idle.iter()
             .filter(|f| message(f) == Some(&KEEP_ALIVE[..]))
