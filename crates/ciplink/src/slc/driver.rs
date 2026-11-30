@@ -11,8 +11,8 @@ use crate::cip::{CipConnection, CipDriver, CipOptions, GenericMessage, GenericRe
 use crate::identity::{ListIdentity, ModuleIdentity};
 use crate::packets::{Reply, ReplyKind};
 use crate::session::{
-    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions,
-    SubscribeOptions, Subscription,
+    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions, SessionStats,
+    SubscribeOptions, Subscription, Traffic,
 };
 use crate::slc::pccc::{
     self, Address, DataFile, FILE_DIRECTORY_CHUNK, Requestor, SLC_REPLY_START, Sys0Info,
@@ -128,6 +128,17 @@ impl SlcDriver {
     /// Where the link is: closed, connected, or reconnecting in the background. Never blocks on I/O.
     pub fn connection_state(&self) -> ConnectionState {
         self.session.state()
+    }
+
+    /// The connection diagnostics; see [`LogixDriver::stats`](crate::logix::driver::LogixDriver::stats). Never
+    /// waits for I/O.
+    pub fn stats(&self) -> SessionStats {
+        self.session.stats()
+    }
+
+    /// Zeroes the counters of [`stats`](Self::stats) and forgets the last error and reconnect cause.
+    pub fn reset_stats(&self) {
+        self.session.reset_stats();
     }
 
     /// Sets (or with None removes) the connection callback; see
@@ -355,6 +366,10 @@ impl Protocol for Slc {
 
     fn keep_alive(&mut self) -> Result<()> {
         self.cip.lock().keep_alive()
+    }
+
+    fn attach_traffic(&mut self, traffic: Arc<Traffic>) {
+        self.cip.lock().set_traffic(traffic);
     }
 }
 

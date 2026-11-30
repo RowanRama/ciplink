@@ -106,6 +106,14 @@ impl Transport for TcpTransport {
                     ));
                 }
                 Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Err(Error::comm("socket timed out"));
+                }
                 Err(_) => return Err(Error::comm("socket connection broken")),
             }
         }
@@ -151,6 +159,16 @@ mod tests {
         assert_eq!(t.receive().expect("3"), frame(5000, 7));
         server.join().expect("join");
         assert!(matches!(t.receive(), Err(Error::Comm(_))));
+    }
+
+    #[test]
+    fn a_receive_past_the_timeout_says_it_timed_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let mut t = TcpTransport::connect("127.0.0.1", port, Some(Duration::from_millis(50)))
+            .expect("connect");
+        let _peer = listener.accept().expect("accept");
+        assert_eq!(t.receive(), Err(Error::comm("socket timed out")));
     }
 
     #[test]

@@ -17,8 +17,8 @@ use super::types::{CpuInfo, S7Symbol, S7Tag, S7Type};
 use super::values;
 use crate::cip::TagResult;
 use crate::session::{
-    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions,
-    SubscribeOptions, Subscription,
+    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions, SessionStats,
+    SubscribeOptions, Subscription, Traffic,
 };
 use crate::{Error, ErrorKind, Result, TagError, Value};
 
@@ -323,6 +323,8 @@ pub(crate) struct S7Plus {
     max_write: usize,
     info: CpuInfo,
     fingerprint: SeenFingerprint,
+    /// The session's wire counters, given to each new link.
+    traffic: Arc<Traffic>,
 }
 
 impl S7Plus {
@@ -347,6 +349,7 @@ impl S7Plus {
             max_write: DEFAULT_LIMIT,
             info: CpuInfo::default(),
             fingerprint: Arc::new(Mutex::new(None)),
+            traffic: Arc::default(),
         }
     }
 
@@ -392,6 +395,7 @@ impl S7Plus {
             self.options.socket_timeout,
             self.pin,
             &self.fingerprint,
+            &self.traffic,
         )
         .map_err(fatal)?
         else {
@@ -892,6 +896,10 @@ impl Protocol for S7Plus {
         self.io(|l| l.get_var(session, ids::ATTR_PROTECTION_LEVEL))
             .map(|_| ())
     }
+
+    fn attach_traffic(&mut self, traffic: Arc<Traffic>) {
+        self.traffic = traffic;
+    }
 }
 
 /// Splits `host` or `host:port`.
@@ -994,6 +1002,17 @@ impl S7PlusDriver {
     /// Where the link is: closed, connected, or reconnecting in the background. Never waits.
     pub fn connection_state(&self) -> ConnectionState {
         self.session.state()
+    }
+
+    /// The connection diagnostics; see [`LogixDriver::stats`](crate::logix::driver::LogixDriver::stats). Never
+    /// waits for I/O.
+    pub fn stats(&self) -> SessionStats {
+        self.session.stats()
+    }
+
+    /// Zeroes the counters of [`stats`](Self::stats) and forgets the last error and reconnect cause.
+    pub fn reset_stats(&self) {
+        self.session.reset_stats();
     }
 
     /// Sets (or with None removes) the connection callback; see

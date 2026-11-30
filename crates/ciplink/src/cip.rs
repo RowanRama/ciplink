@@ -14,6 +14,7 @@ use crate::epath::{LogicalValue, Segment, encode_epath, parse_cip_route, parse_c
 use crate::identity::{ListIdentity, ModuleIdentity};
 use crate::packets::{self, Encap, ForwardOpen, Reply, ReplyKind};
 use crate::reader::Reader;
+use crate::session::Traffic;
 use crate::transport::{Connector, Transport, tcp_connector};
 use crate::{Error, ErrorKind, Result, TagError, Value};
 
@@ -199,6 +200,8 @@ pub struct CipConnection {
     socket_timeout: Option<Duration>,
     csn: [u8; 2],
     vsn: [u8; 4],
+    /// The wire counters of the session the connection runs on.
+    traffic: Arc<Traffic>,
 }
 
 fn check_connection_size(size: u16) -> Result<()> {
@@ -253,7 +256,13 @@ impl CipConnection {
             socket_timeout: options.socket_timeout,
             csn: [0x27, 0x04],
             vsn: [0x09, 0x10, 0x19, 0x71],
+            traffic: Arc::default(),
         })
+    }
+
+    /// Counts this connection's frames in `traffic` (a session's).
+    pub(crate) fn set_traffic(&mut self, traffic: Arc<Traffic>) {
+        self.traffic = traffic;
     }
 
     /// A connector opening transports like this connection's (for another connection to the same device).
@@ -600,6 +609,8 @@ impl CipConnection {
             return Err(Error::comm("failed to send message"));
         };
         log::trace!(">>> SEND >>> {frame:02x?}");
+        let start = Instant::now();
+        self.traffic.sent(frame);
         if let Err(err) = transport.send(frame) {
             log::debug!("send failed: {err}");
             self.drop_connection();
@@ -611,10 +622,12 @@ impl CipConnection {
         match transport.receive() {
             Ok(reply) => {
                 log::trace!("<<< RECEIVE <<< {reply:02x?}");
+                self.traffic.received(&reply, start.elapsed());
                 Ok(Some(reply))
             }
             Err(err) => {
                 log::debug!("receive failed: {err}");
+                self.traffic.receive_failed(&err);
                 self.drop_connection();
                 Err(Error::comm("failed to receive reply"))
             }

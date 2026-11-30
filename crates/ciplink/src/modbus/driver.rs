@@ -18,8 +18,8 @@ use super::plan::{Block, Limits, Span, plan};
 use super::value::{decode_bits, decode_registers, encode_bits, encode_bool, encode_registers};
 use crate::cip::TagResult;
 use crate::session::{
-    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions,
-    SubscribeOptions, Subscription,
+    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions, SessionStats,
+    SubscribeOptions, Subscription, Traffic,
 };
 use crate::{Error, ErrorKind, Result, TagError, Value};
 
@@ -165,6 +165,8 @@ pub(crate) struct Modbus {
     last_io: Instant,
     /// RTU: drain stale input before the next request.
     drain: bool,
+    /// The session's wire counters.
+    traffic: Arc<Traffic>,
 }
 
 impl Modbus {
@@ -230,10 +232,13 @@ impl Modbus {
             self.tcp_transact(unit, request)
         };
         result.map_err(|error| match error {
-            LinkError::Timeout => Error::comm(format!(
-                "no reply from unit {unit} within {}",
-                seconds(self.socket_timeout())
-            )),
+            LinkError::Timeout => {
+                self.traffic.timeout();
+                Error::comm(format!(
+                    "no reply from unit {unit} within {}",
+                    seconds(self.socket_timeout())
+                ))
+            }
             LinkError::BadFrame(message) => Error::comm(message),
             LinkError::Broken(message) => {
                 self.set_link(None);
@@ -246,20 +251,28 @@ impl Modbus {
         self.transaction = self.transaction.wrapping_add(1);
         let id = self.transaction;
         let timeout = self.socket_timeout();
+        let traffic = &self.traffic;
         let result = (|| {
             let link = self
                 .link
                 .as_deref_mut()
                 .ok_or_else(|| LinkError::Broken("not connected".into()))?;
-            send(link, &mbap_frame(id, unit, request), timeout)?;
+            let frame = mbap_frame(id, unit, request);
+            let start = Instant::now();
+            traffic.sent(&frame);
+            send(link, &frame, timeout)?;
             let deadline = Instant::now() + timeout;
             // a reply with another transaction id is a late one to an earlier request: skip it
             for _ in 0..64 {
                 let mut header = [0u8; MBAP_HEADER];
                 read_full(link, &mut header, deadline)?;
-                let mbap = parse_mbap(&header).map_err(|e| LinkError::Broken(e.to_string()))?;
+                let mbap = parse_mbap(&header).map_err(|e| {
+                    traffic.bad_frame();
+                    LinkError::Broken(e.to_string())
+                })?;
                 let mut reply = vec![0u8; mbap.pdu_len];
                 read_full(link, &mut reply, deadline)?;
+                traffic.received_parts(&[&header, &reply], start.elapsed());
                 if mbap.transaction == id {
                     return Ok(reply);
                 }
@@ -319,13 +332,15 @@ impl Modbus {
         // RTU replies carry no transaction id: a late reply still in the input would be taken as this
         // request's reply, and every reply after it would be one behind
         link.discard_input().map_err(|e| broken(&e))?;
+        let start = Instant::now();
+        self.traffic.sent(&frame);
         send(link, &frame, timeout)?;
         self.last_io = Instant::now();
         if unit == 0 {
             return Ok(Vec::new()); // broadcast: no reply
         }
         let deadline = Instant::now() + timeout;
-        let result = read_rtu_reply(link, unit, request[0], deadline);
+        let result = read_rtu_reply(link, unit, request[0], deadline, &self.traffic, start);
         self.last_io = Instant::now();
         if matches!(result, Err(LinkError::Timeout | LinkError::BadFrame(_))) {
             self.drain = true;
@@ -334,14 +349,20 @@ impl Modbus {
     }
 }
 
-/// Reads one RTU reply to `function` from `unit` (by its length) and returns its PDU.
+/// Reads one RTU reply to `function` from `unit` (by its length) and returns its PDU. A bad frame or CRC is
+/// counted in `traffic`, and a whole frame recorded as a reply to the request sent at `start`.
 fn read_rtu_reply(
     link: &mut dyn Link,
     unit: u8,
     function: u8,
     deadline: Instant,
+    traffic: &Traffic,
+    start: Instant,
 ) -> Result<Vec<u8>, LinkError> {
-    let bad = || LinkError::BadFrame(format!("bad reply from unit {unit}"));
+    let bad = || {
+        traffic.bad_frame();
+        LinkError::BadFrame(format!("bad reply from unit {unit}"))
+    };
     let mut buf = Vec::with_capacity(RTU_MAX);
     loop {
         if buf.len() >= 2 && (buf[0] != unit || buf[1] & 0x7F != function) {
@@ -355,7 +376,9 @@ fn read_rtu_reply(
         buf.resize(need, 0);
         read_full(link, &mut buf[have..], deadline)?;
     }
+    traffic.received(&buf, start.elapsed());
     if !rtu_crc_ok(&buf) {
+        traffic.crc_error();
         return Err(LinkError::BadFrame(format!("bad CRC from unit {unit}")));
     }
     Ok(buf[1..buf.len() - 2].to_vec())
@@ -417,6 +440,7 @@ impl Modbus {
     /// A reply that framed well but does not answer the request: over RTU it may be a late reply to an earlier
     /// request with the real one still coming, so the next request drains first.
     fn rejected(&mut self, unit: u8) -> TagError {
+        self.traffic.bad_frame();
         if self.endpoint.is_rtu() {
             self.drain = true;
         }
@@ -721,6 +745,10 @@ impl Protocol for Modbus {
         self.link.is_some()
     }
 
+    fn attach_traffic(&mut self, traffic: Arc<Traffic>) {
+        self.traffic = traffic;
+    }
+
     fn read(&mut self, tags: &[&str]) -> Result<Vec<TagResult>> {
         self.read_tags(tags)
     }
@@ -852,6 +880,7 @@ impl ModbusDriver {
             transaction: 0,
             last_io: Instant::now(),
             drain: false,
+            traffic: Arc::default(),
         };
         Ok(ModbusDriver {
             session: Session::new(state, session),
@@ -899,6 +928,18 @@ impl ModbusDriver {
     /// Where the link is: closed, connected, or reconnecting in the background. Never waits.
     pub fn connection_state(&self) -> ConnectionState {
         self.session.state()
+    }
+
+    /// The connection diagnostics; see [`LogixDriver::stats`](crate::logix::driver::LogixDriver::stats). Never
+    /// waits for I/O. `crc_errors` and `bad_frames` count RTU replies with a bad CRC and replies that were
+    /// malformed, short, from the wrong unit or not an answer to the request.
+    pub fn stats(&self) -> SessionStats {
+        self.session.stats()
+    }
+
+    /// Zeroes the counters of [`stats`](Self::stats) and forgets the last error and reconnect cause.
+    pub fn reset_stats(&self) {
+        self.session.reset_stats();
     }
 
     /// Sets (or with None removes) the connection callback; see

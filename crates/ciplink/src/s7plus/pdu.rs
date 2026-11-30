@@ -125,9 +125,16 @@ pub fn frame_split(pdu: &[u8], chunk: usize) -> Vec<u8> {
 
 fn read_exact(r: &mut impl Read, buf: &mut [u8]) -> Result<()> {
     r.read_exact(buf).map_err(|e| {
-        Error::comm(format!(
-            "S7comm-plus connection broken while receiving: {e}"
-        ))
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            Error::comm(format!("S7comm-plus receive timed out: {e}"))
+        } else {
+            Error::comm(format!(
+                "S7comm-plus connection broken while receiving: {e}"
+            ))
+        }
     })
 }
 

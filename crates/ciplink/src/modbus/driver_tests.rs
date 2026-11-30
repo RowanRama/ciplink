@@ -663,6 +663,9 @@ fn rtu_bad_crc_is_a_comm_result_and_the_next_read_is_good() {
     );
     assert!(d.connected());
     assert!(d.read(&["hr0"]).expect("read")[0].is_ok());
+    let s = d.stats();
+    assert_eq!((s.crc_errors, s.bad_frames, s.errors), (1, 0, 0), "{s:?}");
+    assert_eq!((s.requests, s.replies), (2, 2), "the bad frame is a reply");
 }
 
 #[test]
@@ -683,6 +686,8 @@ fn rtu_late_reply_is_drained() {
     let r = d.read(&["co0"]).expect("read");
     assert_eq!(kind(&r[0]), Some(ErrorKind::Comm));
     assert!(d.read(&["co0"]).expect("read")[0].is_ok());
+    let s = d.stats();
+    assert_eq!((s.timeouts, s.bad_frames, s.crc_errors), (1, 1, 0), "{s:?}");
 }
 
 #[test]
@@ -715,6 +720,11 @@ fn rtu_rejected_reply_drains_and_later_replies_are_good() {
     assert_eq!(
         r[0].error.as_ref().map(|e| e.message.as_str()),
         Some("bad reply from unit 1")
+    );
+    assert_eq!(
+        d.stats().bad_frames,
+        1,
+        "a reply that does not answer the request"
     );
     for _ in 0..3 {
         assert_eq!(value(&d.read(&["hr200"]).expect("read"), 0), Value::UInt(2));

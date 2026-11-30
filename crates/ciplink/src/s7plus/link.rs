@@ -3,7 +3,8 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
@@ -15,6 +16,7 @@ use super::pdu::{
     function,
 };
 use super::tls::{self, Fingerprint, PIN_MISMATCH, SeenFingerprint};
+use crate::session::Traffic;
 use crate::transport::tcp_stream;
 use crate::{Error, Result};
 
@@ -42,6 +44,8 @@ pub(crate) struct Link {
     pub(crate) session: u32,
     /// Attribute 306 (ServerSessionVersion) as received.
     pub(crate) session_version: Vec<u8>,
+    /// The session's wire counters.
+    traffic: Arc<Traffic>,
 }
 
 fn comm(context: &str, e: impl std::fmt::Display) -> Error {
@@ -58,13 +62,17 @@ fn tcp_connect(host: &str, port: u16, timeout: Option<Duration>) -> Result<TcpSt
     Ok(stream)
 }
 
-/// Sends `pdu` as one frame and reads the response PDU.
-fn exchange_on(stream: &mut (impl Read + Write), pdu: &[u8]) -> Result<Vec<u8>> {
+/// Sends `pdu` as one frame and reads the response PDU, counting both in `traffic`.
+fn exchange_on(stream: &mut (impl Read + Write), pdu: &[u8], traffic: &Traffic) -> Result<Vec<u8>> {
+    let frame = pdu::frame(pdu)?;
+    let start = Instant::now();
+    traffic.sent(&frame);
     stream
-        .write_all(&pdu::frame(pdu)?)
+        .write_all(&frame)
         .and_then(|()| stream.flush())
         .map_err(|e| comm("send failed", e))?;
-    let reply = pdu::read_pdu(stream, MAX_PDU)?;
+    let reply = pdu::read_pdu(stream, MAX_PDU).inspect_err(|e| traffic.receive_failed(e))?;
+    traffic.received(&reply, start.elapsed());
     let request = pdu::parse_request_header(pdu)?;
     let r = pdu::parse_response(&reply)?;
     if r.version != request.version {
@@ -132,6 +140,7 @@ impl Link {
         timeout: Option<Duration>,
         pin: Option<Fingerprint>,
         seen: &SeenFingerprint,
+        traffic: &Arc<Traffic>,
     ) -> Result<Option<Link>> {
         let mut tcp = tcp_connect(host, port, timeout)?;
         let peer = tcp.peer_addr().map_err(|e| comm("socket", e))?;
@@ -148,7 +157,7 @@ impl Link {
         let mut stream = CotpStream::with_tpdu(tcp, tpdu);
 
         // the one cleartext exchange
-        let reply = exchange_on(&mut stream, &pdu::init_ssl())?;
+        let reply = exchange_on(&mut stream, &pdu::init_ssl(), traffic)?;
         pdu::parse_init_ssl(&pdu::parse_response(&reply)?)?;
 
         let config = tls::client_config(pin, seen.clone())?;
@@ -177,6 +186,7 @@ impl Link {
             set: 0,
             session: pdu::NULL_SESSION,
             session_version: Vec::new(),
+            traffic: Arc::clone(traffic),
         };
 
         let seq = link.next_sequence();
@@ -220,7 +230,7 @@ impl Link {
     }
 
     fn exchange(&mut self, pdu: &[u8]) -> Result<Vec<u8>> {
-        exchange_on(&mut self.tls, pdu)
+        exchange_on(&mut self.tls, pdu, &self.traffic)
     }
 
     fn check_integrity(sequence: u16, sent: u32, got: u32) -> Result<()> {
