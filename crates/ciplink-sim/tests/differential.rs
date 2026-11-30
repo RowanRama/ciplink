@@ -19,7 +19,7 @@ use std::time::Duration;
 use ciplink::cip::{CipOptions, GenericMessage, RoutePath, TagResult};
 use ciplink::epath::LogicalValue;
 use ciplink::identity::ModuleIdentity;
-use ciplink::logix::driver::{LogixDriver, LogixOptions};
+use ciplink::logix::driver::{ControllerInfo, LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
 use ciplink::logix::tag_cache::TagCacheFile;
 use ciplink::logix::types::PyObj;
@@ -283,25 +283,34 @@ fn from_hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The info dict; its status word is bytes in Python, a list of the two bytes in PyObj.
-fn info_json(obj: &PyObj) -> Json {
-    let PyObj::Dict(items) = obj else {
-        return tagged(obj);
+/// serde JSON as tagged JSON: numbers are ints (the model has no floats); a data types dict's None key is "null"
+/// in JSON and "None" in Python.
+fn tagged_json(j: &Json) -> Json {
+    match j {
+        Json::Null => Json::Null,
+        Json::Bool(b) => json!({ "bool": b }),
+        Json::Number(n) => json!({ "int": n }),
+        Json::String(s) => json!({ "str": s }),
+        Json::Array(items) => json!({ "list": items.iter().map(tagged_json).collect::<Vec<_>>() }),
+        Json::Object(items) => json!({
+            "dict": items
+                .iter()
+                .map(|(k, v)| json!([if k == "null" { "None" } else { k }, tagged_json(v)]))
+                .collect::<Vec<_>>()
+        }),
+    }
+}
+
+/// The info dict; its status word is bytes.
+fn info_json(info: &ControllerInfo) -> Json {
+    let Json::Object(items) = serde_json::to_value(info).unwrap() else {
+        panic!("info is not an object")
     };
     let entries: Vec<Json> = items
         .iter()
-        .map(|(k, v)| match (k, v) {
-            (PyObj::Str(s), PyObj::List(bytes)) if s == "status" => {
-                let bytes: Vec<u8> = bytes
-                    .iter()
-                    .map(|b| match b {
-                        PyObj::Int(n) => *n as u8,
-                        other => panic!("status byte {other:?}"),
-                    })
-                    .collect();
-                json!(["status", { "bytes": hex(&bytes) }])
-            }
-            _ => json!([key(k), tagged(v)]),
+        .map(|(k, v)| match k.as_str() {
+            "status" => json!(["status", { "bytes": v["$bytes"] }]),
+            _ => json!([k, tagged_json(v)]),
         })
         .collect();
     json!({ "dict": entries })
@@ -449,7 +458,7 @@ impl Rust {
             "connected": d.connected(),
             "tags": tagged(&d.tags_py()),
             "data_types": tagged(&d.data_types_py()),
-            "info": info_json(&d.info_py()),
+            "info": info_json(&d.info()),
             "version": version,
             "use_ids": d.use_instance_ids(),
             "micro800": d.micro800(),

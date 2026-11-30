@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- :recycle: Rust: `LogixDriver::info()` returns a typed `ControllerInfo` (identity, keyswitch, program name,
+  programs, tasks, modules) in place of `info_py()`; Python's `plc.info` is the same dict as before. C:
+  `ciplink_info`'s `status` is now `{"$bytes": "<hex>"}` like `ciplink_get_plc_info`'s (it was a list of the two
+  bytes).
 - :sparkles: communication failures say what failed: a `CommKind` (`connect`, `refused`, `dns`, `timeout`, `lost`,
   `not_connected`, `reconnecting`, `closed`, `tls`, `protocol`, `queue_full`, `deadline`, `internal`, `other`) on
   Python `CommError.comm_kind`, Rust `Error::Comm { kind, .. }` and `TagError::comm`, the `comm` key of C tag

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ciplink::logix::driver::{
-    AoiProbe, LogixDriver, LogixOptions, TagDefinition, format_plc_time_utc,
+    AoiProbe, ControllerInfo, LogixDriver, LogixOptions, TagDefinition, format_plc_time_utc,
 };
 use ciplink::logix::tag_cache::{TagCacheError, TagCacheFile};
 use ciplink::logix::types::{PyObj, Symbol, TemplateMakeup};
@@ -50,25 +50,34 @@ fn key(k: &PyObj) -> String {
     }
 }
 
-/// the info dict, its status word as bytes (PyObj has no bytes, it is a list of the two bytes)
-fn info_json(obj: &PyObj) -> Json {
-    let PyObj::Dict(items) = obj else {
-        panic!("info is not a dict")
+/// serde JSON as the fixtures tag Python values: numbers are ints (the model has no floats); a data types dict's
+/// None key is "null" in JSON and "None" in Python
+fn tagged_json(j: &Json) -> Json {
+    match j {
+        Json::Null => Json::Null,
+        Json::Bool(b) => json!({ "bool": b }),
+        Json::Number(n) => json!({ "int": n }),
+        Json::String(s) => json!({ "str": s }),
+        Json::Array(items) => json!({ "list": items.iter().map(tagged_json).collect::<Vec<_>>() }),
+        Json::Object(items) => json!({
+            "dict": items
+                .iter()
+                .map(|(k, v)| json!([if k == "null" { "None" } else { k }, tagged_json(v)]))
+                .collect::<Vec<_>>()
+        }),
+    }
+}
+
+/// the info dict, its status word as bytes
+fn info_json(info: &ControllerInfo) -> Json {
+    let Json::Object(items) = serde_json::to_value(info).unwrap() else {
+        panic!("info is not an object")
     };
     let entries: Vec<Json> = items
         .iter()
-        .map(|(k, v)| match (k, v) {
-            (PyObj::Str(s), PyObj::List(bytes)) if s == "status" => {
-                let bytes: Vec<u8> = bytes
-                    .iter()
-                    .map(|b| match b {
-                        PyObj::Int(n) => *n as u8,
-                        other => panic!("status byte {other:?}"),
-                    })
-                    .collect();
-                json!(["status", { "bytes": to_hex(&bytes) }])
-            }
-            _ => json!([key(k), tagged(v)]),
+        .map(|(k, v)| match k.as_str() {
+            "status" => json!(["status", { "bytes": v["$bytes"] }]),
+            _ => json!([k, tagged_json(v)]),
         })
         .collect();
     json!({ "dict": entries })
@@ -96,7 +105,7 @@ fn state(d: &LogixDriver) -> Json {
         ["connected", { "bool": d.connected() }],
         ["tags", tagged(&d.tags_py())],
         ["data_types", tagged(&d.data_types_py())],
-        ["info", info_json(&d.info_py())],
+        ["info", info_json(&d.info())],
         ["version", version],
         ["use_ids", { "bool": d.use_instance_ids() }],
         ["micro800", { "bool": d.micro800() }],
@@ -761,7 +770,7 @@ fn new_driver_is_closed_with_no_tags() {
     assert_eq!(d.revision_major(), 0);
     assert_eq!(d.name(), None);
     assert_eq!(d.tags_py(), PyObj::Dict(vec![]));
-    assert_eq!(d.info_py(), PyObj::Dict(vec![]));
+    assert_eq!(d.info(), ControllerInfo::default());
 }
 
 #[test]
@@ -887,7 +896,7 @@ fn run_damaged(case: &Json, seed: u64) {
                 }
             }
             "state" => {
-                drop((d.tags_py(), d.data_types_py(), d.info_py(), d.to_string()));
+                drop((d.tags_py(), d.data_types_py(), d.info(), d.to_string()));
             }
             "tag_info" => drop(d.get_tag_info_py(step["name"].as_str().unwrap())),
             "plc_time" => drop(d.get_plc_time()),
@@ -985,7 +994,7 @@ fn concurrent_calls_from_several_threads_each_get_their_own_reply() {
                     assert_eq!(t.error, None);
                     assert!(matches!(t.value, Some(Value::Struct(_))));
                     assert_eq!(d.get_plc_name().unwrap(), "Main");
-                    let _ = (d.tags_py(), d.info_py(), d.to_string(), d.connected());
+                    let _ = (d.tags_py(), d.info(), d.to_string(), d.connected());
                 }
             });
         }

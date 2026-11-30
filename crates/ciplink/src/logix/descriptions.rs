@@ -26,7 +26,7 @@ use crate::logix::metadata::{
     decode_metadata_page,
 };
 use crate::logix::types::{
-    DataType, MemberInfo, ProgramInfo, PyObj, TagDef, TagInfo, TypeRef, split_tag_name,
+    DataType, MemberInfo, ProgramInfo, TagDef, TagInfo, TypeRef, split_tag_name,
     template_read_request,
 };
 use crate::packets::{Reply, ReplyKind, response_error};
@@ -427,17 +427,14 @@ impl Logix {
         if let Some(id) = with_cache(self, |c| c.programs.get(&key).copied()) {
             return Ok(id);
         }
-        let listed = self.info.items.contains_key("programs");
-        let mut program = if listed {
-            self.info
-                .scope
-                .programs
-                .keys()
-                .find(|k| k.to_lowercase() == key)
-                .cloned()
-        } else {
-            None
-        };
+        let listed = self.info.programs.is_some();
+        let mut program = self
+            .info
+            .programs
+            .iter()
+            .flat_map(IndexMap::keys)
+            .find(|k| k.to_lowercase() == key)
+            .cloned();
         if program.is_none() && self.args.lazy_tags {
             if !self.lazy_tag_lists.contains_key(&None) {
                 let symbols = self.get_instance_attribute_list_service(None, 0)?;
@@ -456,10 +453,9 @@ impl Logix {
             });
             if let Some(instance_id) = instance {
                 if !listed {
-                    self.info.scope.programs.clear();
-                    self.info.items.insert("programs".into(), PyObj::None);
+                    self.info.programs = Some(IndexMap::new());
                 }
-                self.info.scope.programs.insert(
+                self.info.programs.get_or_insert_default().insert(
                     name.to_owned(),
                     ProgramInfo {
                         instance_id,
@@ -470,7 +466,7 @@ impl Logix {
             }
         }
         let instance = program
-            .and_then(|p| self.info.scope.programs.get(&p))
+            .and_then(|p| self.info.programs.as_ref()?.get(&p))
             .map(|p| p.instance_id)
             .ok_or_else(|| {
                 Error::request_kind(

@@ -354,7 +354,7 @@ fn reconnect_keeps_tags_when_the_table_is_unchanged() {
     let plc = logix(&sim, reconnecting(5, 5));
     let tags = plc.tags();
     assert!(!tags.is_empty());
-    let info = plc.info_py();
+    let info = plc.info();
     let description = || {
         plc.get_tag_description("Program:MainProgram.p_dint", 0x7F, TextEncoding::Utf8)
             .unwrap()
@@ -374,7 +374,7 @@ fn reconnect_keeps_tags_when_the_table_is_unchanged() {
     assert_eq!(count(&frames, GET_INSTANCE_ATTRIBUTE_LIST), 0);
     assert_eq!(plc.tags(), tags);
     // the programs, tasks and modules are kept with the tags: program-scoped descriptions still resolve
-    assert_eq!(plc.info_py(), info);
+    assert_eq!(plc.info(), info);
     assert_eq!(description(), described);
 }
 

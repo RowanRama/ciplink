@@ -19,6 +19,8 @@ serde_json = "1"
 
 [dev-dependencies]
 log = "0.4"
+# the tests compare serde JSON of the driver's types in key order
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [[bin]]
 name = "ciplink-sim"

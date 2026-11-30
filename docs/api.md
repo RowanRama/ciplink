@@ -23,7 +23,7 @@ API is documented and how its calls map to the others.
 | `open()`, `close()` | `open()`, `close()` | `Open()`, `Close()` | `open()`, `close()` | `ciplink_open`, `ciplink_close` |
 | `read(*tags)` | `read(&[tags])` | `Read(params tags)` | `read({tags})`, `read_tag` | `ciplink_read` |
 | `write(*(tag, value))` | `write(&[(tag, Value)])` | `Write(params (tag, value))` | `write({{tag, value}})`, `write_tag` | `ciplink_write` |
-| `tags`, `data_types`, `info` | `tags()`, `data_types()`, `get_plc_info()` | `Tags()`, `DataTypes()`, `Info()` | `tags_json()`, `data_types_json()`, `info_json()` | `ciplink_tags`, `ciplink_data_types`, `ciplink_info` |
+| `tags`, `data_types`, `info` | `tags()`, `data_types()`, `info()` (a `ControllerInfo`) | `Tags()`, `DataTypes()`, `Info()` | `tags_json()`, `data_types_json()`, `info_json()` | `ciplink_tags`, `ciplink_data_types`, `ciplink_info` |
 | `get_tag_list(program)` | `get_tag_list(program, cache, filter)` | `TagList(program)` | `tag_list_json(program)` | `ciplink_tag_list` |
 | `get_tag_info(name)` | `get_tag_info(name)` | `TagInfo(name)` | `tag_info_json(name)` | `ciplink_tag_info` |
 | `get_tag_descriptions(*tags)` | `get_tag_descriptions(&[tags], language, encoding)` | `GetTagDescriptions(tags)` | `get_tag_descriptions({tags})` | `ciplink_get_tag_descriptions` |

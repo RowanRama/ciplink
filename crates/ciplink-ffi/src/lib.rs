@@ -930,7 +930,7 @@ pub unsafe extern "C" fn ciplink_info(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::plc_info(d, true)?);
         }
-        put_string(out_json, py_json(&logix(h, "info")?.info_py()).to_string())
+        put_string(out_json, to_json(&logix(h, "info")?.info()))
     })
 }
 
@@ -1169,13 +1169,10 @@ pub unsafe extern "C" fn ciplink_get_plc_info(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::plc_info(d, false)?);
         }
-        let info = logix(h, "get_plc_info")?.get_plc_info()?;
-        let mut obj = match serde_json::to_value(&info.identity) {
-            Ok(Json::Object(m)) => m,
-            _ => Map::new(),
-        };
-        obj.insert("keyswitch".into(), Json::String(info.keyswitch));
-        put_string(out_json, Json::Object(obj).to_string())
+        put_string(
+            out_json,
+            to_json(&logix(h, "get_plc_info")?.get_plc_info()?),
+        )
     })
 }
 

@@ -84,6 +84,73 @@ impl<T> IntoPy<T> for ciplink::Result<T> {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ controller info
+
+/// The reference driver's `info` dict: the identity keys, `keyswitch`, `name`, `programs`, `tasks` and `modules`, each
+/// only when known, in that order.
+fn controller_info<'py>(
+    py: Python<'py>,
+    info: &ciplink::logix::driver::ControllerInfo,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    if let Some(id) = &info.identity {
+        d.set_item("vendor", &id.vendor)?;
+        d.set_item("product_type", &id.product_type)?;
+        d.set_item("product_code", id.product_code)?;
+        let revision = PyDict::new(py);
+        revision.set_item("major", id.revision.major)?;
+        revision.set_item("minor", id.revision.minor)?;
+        d.set_item("revision", revision)?;
+        d.set_item("status", PyBytes::new(py, &id.status))?;
+        d.set_item("serial", &id.serial)?;
+        d.set_item("product_name", &id.product_name)?;
+    }
+    if let Some(keyswitch) = &info.keyswitch {
+        d.set_item("keyswitch", keyswitch)?;
+    }
+    if let Some(name) = &info.name {
+        d.set_item("name", name)?;
+    }
+    if let Some(programs) = &info.programs {
+        let p = PyDict::new(py);
+        for (name, program) in programs {
+            let entry = PyDict::new(py);
+            entry.set_item("instance_id", program.instance_id)?;
+            entry.set_item("routines", &program.routines)?;
+            p.set_item(name, entry)?;
+        }
+        d.set_item("programs", p)?;
+    }
+    if let Some(tasks) = &info.tasks {
+        let t = PyDict::new(py);
+        for (name, id) in tasks {
+            let entry = PyDict::new(py);
+            entry.set_item("instance_id", id)?;
+            t.set_item(name, entry)?;
+        }
+        d.set_item("tasks", t)?;
+    }
+    if let Some(modules) = &info.modules {
+        let m = PyDict::new(py);
+        for (name, module) in modules {
+            let entry = PyDict::new(py);
+            let slots = PyDict::new(py);
+            for (slot, types) in &module.slots {
+                let types_dict = PyDict::new(py);
+                types_dict.set_item("types", types)?;
+                slots.set_item(slot, types_dict)?;
+            }
+            entry.set_item("slots", slots)?;
+            for (k, v) in &module.lists {
+                entry.set_item(k, v)?;
+            }
+            m.set_item(name, entry)?;
+        }
+        d.set_item("modules", m)?;
+    }
+    Ok(d)
+}
+
 // ------------------------------------------------------------------------------------------------ cached classes
 
 static TAG_CLASS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -1678,18 +1745,9 @@ impl PyLogixDriver {
     }
 
     /// The reference driver's `info` (a new dict).
-    fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let info = py.detach(|| self.inner.info_py());
-        let dict = pyobj_to_py(py, &info)?;
-        // PyObj has no bytes: the status word is rendered as a list of its two byte values
-        if let Ok(d) = dict.cast::<PyDict>()
-            && let Some(status) = d.get_item(pyo3::intern!(py, "status"))?
-            && let Ok(list) = status.cast::<PyList>()
-        {
-            let bytes: Vec<u8> = list.extract()?;
-            d.set_item(pyo3::intern!(py, "status"), PyBytes::new(py, &bytes))?;
-        }
-        Ok(dict)
+    fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let info = py.detach(|| self.inner.info());
+        controller_info(py, &info)
     }
 
     /// Shares the tag definitions of another connection to the same controller.

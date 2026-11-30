@@ -324,7 +324,7 @@ impl Logix {
         symbol_lists: &[(Option<String>, Vec<Symbol>)],
         namespace_filter: &str,
     ) -> Result<Vec<TagDef>> {
-        let mut scope = std::mem::take(&mut self.info.scope);
+        let mut scope = self.info.take_scope();
         let user: Vec<(String, Symbol)> = symbol_lists
             .iter()
             .flat_map(|(program, symbols)| {
@@ -334,7 +334,7 @@ impl Logix {
                     .collect::<Vec<_>>()
             })
             .collect();
-        self.info.scope = scope;
+        self.info.put_scope(scope);
         let mut run = || -> Result<Vec<TagDef>> {
             let ids: BTreeSet<u16> = user
                 .iter()
