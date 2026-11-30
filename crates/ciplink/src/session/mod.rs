@@ -94,9 +94,10 @@ impl SessionOptions {
 }
 
 /// Where the link is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConnectionState {
     /// Never opened, closed by the user, or lost with reconnect off. Requests run as before (and fail as before).
+    #[default]
     Closed,
     /// Opened, and not lost since.
     Connected,
@@ -446,7 +447,10 @@ impl<P: Protocol> Session<P> {
         let now = Instant::now();
         let mut stats = {
             let q = self.shared.lock_queue();
-            let mut stats = SessionStats::empty(q.state);
+            let mut stats = SessionStats {
+                state: q.state,
+                ..SessionStats::default()
+            };
             stats.state_duration = now.saturating_duration_since(q.since);
             stats.queue_depth = q.jobs.len();
             stats.oldest_queued = q
@@ -505,6 +509,7 @@ impl<P: Protocol> Session<P> {
 
     fn submit(&self, job: Job<P>) {
         let mut q = self.shared.lock_queue();
+        let mut queue_full = false;
         let reject = if q.thread_id == Some(std::thread::current().id()) {
             Some(own_thread_error())
         } else if q.stopping.is_some() {
@@ -518,10 +523,7 @@ impl<P: Protocol> Session<P> {
             .map(|max| (max, Self::waiting_requests(&q)))
             .and_then(|(max, waiting)| (waiting >= max).then_some(waiting))
         {
-            log::warn!(
-                "ciplink session {}: request queue full ({waiting} waiting)",
-                self.shared.endpoint
-            );
+            queue_full = true;
             Some(queue_full_error(waiting))
         } else {
             None
@@ -529,6 +531,10 @@ impl<P: Protocol> Session<P> {
         if let Some(error) = reject {
             q.calls.rejected += 1;
             drop(q);
+            // logged without the queue lock: a logger may wait for a lock a stats() caller holds (the GIL)
+            if queue_full {
+                log::warn!("ciplink session {}: {error}", self.shared.endpoint);
+            }
             job.fail(error);
             return;
         }
@@ -1126,6 +1132,7 @@ fn reconnect<P: Protocol>(shared: &Shared<P>) {
         return;
     }
     let now = Instant::now();
+    let mut failed_attempt = None;
     let event = match reopened {
         Ok(()) => {
             set_state(&mut q, ConnectionState::Connected);
@@ -1138,11 +1145,7 @@ fn reconnect<P: Protocol>(shared: &Shared<P>) {
             ConnectionEvent::Connected
         }
         Err(cause) => {
-            log::warn!(
-                "ciplink session {}: reconnect attempt {} failed: {cause}",
-                shared.endpoint,
-                q.attempt
-            );
+            failed_attempt = Some((q.attempt, cause.clone()));
             q.attempt = q.attempt.saturating_add(1);
             let delay = backoff(
                 shared.options.reconnect_min,
@@ -1158,6 +1161,13 @@ fn reconnect<P: Protocol>(shared: &Shared<P>) {
         }
     };
     drop(q);
+    // logged without the queue lock: a logger may wait for a lock a stats() caller holds (the GIL)
+    if let Some((attempt, cause)) = failed_attempt {
+        log::warn!(
+            "ciplink session {}: reconnect attempt {attempt} failed: {cause}",
+            shared.endpoint
+        );
+    }
     shared.emit(vec![event]);
 }
 

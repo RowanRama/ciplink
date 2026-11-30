@@ -5,7 +5,7 @@ received, how long replies took, what failed, how often it reconnected and what 
 them with `stats()`. It never waits for I/O, so you can call it from a health check or a status page while a request
 or a reconnect is in flight. The plain CIP driver has no session and no stats.
 
-The counters cost one relaxed atomic add per frame, so they are always on. `reset_stats()` zeroes them and forgets
+The counters cost a few relaxed atomic adds per frame and no locks, so they are always on. `reset_stats()` zeroes them and forgets
 the last error and reconnect cause; the connection state and the queue stay as they are.
 
 ## What each field means
@@ -21,9 +21,9 @@ read count once.
 | `state_seconds` | how long the link has been in that state |
 | `requests` | request frames sent |
 | `replies` | reply frames received |
-| `errors` | requests that failed as a whole: an error returned to the caller, a failed keep-alive or `open()`. A per-tag error inside a good reply does not count |
+| `errors` | requests that failed as a whole: an error returned to the caller, a failed keep-alive or `open()`. A per-tag error inside a good reply does not count. Modbus: a request that failed on the wire (timeout, bad CRC, bad frame) comes back as per-tag errors, so it shows in `timeouts`, `crc_errors` and `bad_frames`, not in `errors` or `last_error` |
 | `timeouts` | request frames that got no reply within the socket timeout |
-| `rejected` | requests failed without being sent: the queue was full (`max_queue`), they waited past `request_deadline`, the driver was reconnecting or closed |
+| `rejected` | requests failed without being sent: the queue was full (`max_queue`), they waited past `request_deadline`, they were made while the driver was reconnecting or closing, or on its session thread |
 | `reconnects` | background reconnects that succeeded |
 | `last_reconnect_cause` | the error that lost the link the last time; none if it was never lost |
 | `last_error` | the error of the last failed request (see `errors`); none if none failed |
@@ -33,7 +33,7 @@ read count once.
 | `oldest_queued` | how long the oldest of them has waited, in seconds; none with an empty queue |
 | `bytes_sent`, `bytes_received` | bytes of the frames sent and received. S7comm-plus counts the PDUs inside TLS |
 | `crc_errors` | Modbus RTU replies with a bad CRC. 0 for other drivers |
-| `bad_frames` | Modbus replies that were malformed or short, came from the wrong unit or function, or did not answer the request. 0 for other drivers |
+| `bad_frames` | Modbus replies that were malformed or short (part of a reply, then silence: also a timeout), came from the wrong unit or function, or did not answer the request (a Modbus TCP reply with another transaction id; it is not counted in `replies`). 0 for other drivers |
 
 A few patterns to read them by:
 

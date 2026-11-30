@@ -142,18 +142,19 @@ impl PyModbusDriver {
 
     /// 'closed', 'connected' or 'reconnecting'.
     #[getter]
-    fn connection_state(&self) -> &'static str {
-        session::state_name(self.inner.connection_state())
+    fn connection_state(&self, py: Python<'_>) -> &'static str {
+        session::state_name(py.detach(|| self.inner.connection_state()))
     }
 
     /// The connection diagnostics as a dict (see `ciplink.subscription._Session.stats`). Never waits for I/O.
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        session::stats_dict(py, &self.inner.stats())
+        let stats = py.detach(|| self.inner.stats());
+        session::stats_dict(py, &stats)
     }
 
     /// Zeroes the counters of `stats` and forgets the last error and reconnect cause.
-    fn reset_stats(&self) {
-        self.inner.reset_stats();
+    fn reset_stats(&self, py: Python<'_>) {
+        py.detach(|| self.inner.reset_stats());
     }
 
     fn read<'py>(&self, py: Python<'py>, tags: Vec<String>) -> PyResult<Bound<'py, PyList>> {

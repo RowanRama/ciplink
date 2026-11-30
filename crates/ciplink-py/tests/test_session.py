@@ -348,6 +348,47 @@ def test_stats_count_requests_a_timeout_and_a_reconnect(sim, caplog):
         plc.close()
 
 
+_STATS_WHILE_RECONNECTING = """
+import socket, sys, threading, time
+from ciplink import ModbusDriver
+
+listener = socket.create_server(("127.0.0.1", 0))
+port = listener.getsockname()[1]
+accepted = []
+threading.Thread(target=lambda: accepted.append(listener.accept()[0]), daemon=True).start()
+plc = ModbusDriver(f"tcp://127.0.0.1:{port}", keep_alive=None, socket_timeout=1.0)
+events = []
+plc.on_connection(events.append)
+assert plc.open()
+while not accepted:
+    time.sleep(0.01)
+accepted[0].close()
+listener.close()  # every reconnect attempt is refused, and each one logs a warning
+try:
+    plc.read("hr0")
+except Exception:
+    pass
+deadline = time.monotonic() + 30
+while sum(e.event == "reconnecting" for e in events) < 4:  # stats() with the GIL held, as a health check would
+    plc.stats()
+    assert time.monotonic() < deadline, events
+plc.close()
+print("ok")
+"""
+
+
+def test_stats_while_reconnect_attempts_fail_does_not_deadlock():
+    # stats() polled while failed reconnect attempts log warnings (which take the GIL) must not hang
+    import subprocess
+
+    try:
+        done = subprocess.run([sys.executable, "-c", _STATS_WHILE_RECONNECTING], capture_output=True, text=True,
+                              timeout=60)
+    except subprocess.TimeoutExpired:
+        pytest.fail("stats() deadlocked against a failed reconnect attempt")
+    assert done.returncode == 0 and done.stdout.strip() == "ok", done.stderr[-2000:]
+
+
 def test_stats_of_every_session_driver_have_the_same_keys(sim):
     from ciplink import ModbusDriver, S7PlusDriver
 

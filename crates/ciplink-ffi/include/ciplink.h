@@ -916,9 +916,10 @@ enum CiplinkConnectionState ciplink_connection_state(const struct CiplinkDriver 
 
 // The driver's connection diagnostics as a JSON object; never waits for I/O. Keys: `state` (`"closed"`,
 // `"connected"`, `"reconnecting"`), `state_seconds` (time in that state), `requests` and `replies` (frames
-// sent and received), `errors` (requests that failed as a whole), `timeouts` (frames without a reply in time),
-// `rejected` (requests failed unsent: queue full, deadline, reconnecting), `reconnects` (background reconnects
-// that succeeded), `last_reconnect_cause` (why the link was last lost, or null), `last_error` and
+// sent and received), `errors` (requests that failed as a whole; a Modbus request that failed on the wire comes
+// back as per-tag errors instead), `timeouts` (frames without a reply in time), `rejected` (requests failed
+// unsent: queue full, deadline, reconnecting or closing, made on the session thread), `reconnects` (background
+// reconnects that succeeded), `last_reconnect_cause` (why the link was last lost, or null), `last_error` and
 // `last_error_time` (seconds since 1970 UTC, or null), `rtt_last`, `rtt_avg`, `rtt_max` (round trip of a request
 // frame in seconds, null before the first reply), `queue_depth` and `oldest_queued` (seconds the oldest queued
 // request has waited, or null), `bytes_sent`, `bytes_received`, and for Modbus `crc_errors` and `bad_frames`.
