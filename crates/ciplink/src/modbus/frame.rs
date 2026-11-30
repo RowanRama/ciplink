@@ -4,12 +4,12 @@
 use crate::{Error, Result};
 
 /// MBAP header size: transaction id, protocol id, length, unit id.
-pub(crate) const MBAP_HEADER: usize = 7;
+pub const MBAP_HEADER: usize = 7;
 /// Longest RTU frame (address, PDU of at most 253 bytes, CRC).
-pub(crate) const RTU_MAX: usize = 256;
+pub const RTU_MAX: usize = 256;
 
 /// CRC-16/MODBUS of `data`: reflected polynomial 0xA001, initial 0xFFFF. Sent low byte first.
-pub(crate) fn crc16(data: &[u8]) -> u16 {
+pub fn crc16(data: &[u8]) -> u16 {
     let mut crc: u16 = 0xFFFF;
     for &byte in data {
         crc ^= u16::from(byte);
@@ -25,7 +25,7 @@ pub(crate) fn crc16(data: &[u8]) -> u16 {
 }
 
 /// A Modbus TCP request: MBAP header then `pdu`.
-pub(crate) fn mbap_frame(transaction: u16, unit: u8, pdu: &[u8]) -> Vec<u8> {
+pub fn mbap_frame(transaction: u16, unit: u8, pdu: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(MBAP_HEADER + pdu.len());
     out.extend_from_slice(&transaction.to_be_bytes());
     out.extend_from_slice(&[0, 0]);
@@ -39,15 +39,17 @@ pub(crate) fn mbap_frame(transaction: u16, unit: u8, pdu: &[u8]) -> Vec<u8> {
 
 /// A parsed MBAP header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Mbap {
+pub struct Mbap {
+    /// Transaction id.
     pub transaction: u16,
+    /// Unit id.
     pub unit: u8,
     /// Bytes of PDU that follow the header.
     pub pdu_len: usize,
 }
 
 /// Parses an MBAP header; a protocol id other than 0 or a length outside 2..=254 means the stream is out of step.
-pub(crate) fn parse_mbap(header: &[u8; MBAP_HEADER]) -> Result<Mbap> {
+pub fn parse_mbap(header: &[u8; MBAP_HEADER]) -> Result<Mbap> {
     let protocol = u16::from_be_bytes([header[2], header[3]]);
     let length = u16::from_be_bytes([header[4], header[5]]);
     if protocol != 0 {
@@ -66,7 +68,7 @@ pub(crate) fn parse_mbap(header: &[u8; MBAP_HEADER]) -> Result<Mbap> {
 }
 
 /// An RTU frame: unit, `pdu`, CRC low byte first.
-pub(crate) fn rtu_frame(unit: u8, pdu: &[u8]) -> Vec<u8> {
+pub fn rtu_frame(unit: u8, pdu: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(pdu.len() + 3);
     out.push(unit);
     out.extend_from_slice(pdu);
@@ -76,7 +78,7 @@ pub(crate) fn rtu_frame(unit: u8, pdu: &[u8]) -> Vec<u8> {
 }
 
 /// True if the last two bytes of `frame` are the CRC of the rest.
-pub(crate) fn rtu_crc_ok(frame: &[u8]) -> bool {
+pub fn rtu_crc_ok(frame: &[u8]) -> bool {
     match frame.len().checked_sub(2) {
         Some(n) if n > 0 => crc16(&frame[..n]).to_le_bytes() == frame[n..],
         _ => false,
@@ -86,7 +88,7 @@ pub(crate) fn rtu_crc_ok(frame: &[u8]) -> bool {
 /// The length of the RTU reply that starts with `buf`: the whole frame's length when `buf` holds enough to know it,
 /// else a lower bound above `buf.len()`. Read until `buf` is that long and ask again, until the answer is
 /// `buf.len()`. Err for a function whose reply length is unknown or a frame longer than 256 bytes.
-pub(crate) fn rtu_reply_len(buf: &[u8]) -> Result<usize> {
+pub fn rtu_reply_len(buf: &[u8]) -> Result<usize> {
     if buf.len() < 2 {
         return Ok(2);
     }

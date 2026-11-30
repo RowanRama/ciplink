@@ -78,6 +78,23 @@ jobs:
           cbindgen --config cbindgen.toml --crate ciplink-ffi --output include/ciplink.h
           git diff --exit-code include/ciplink.h
 
+  # each fuzz target for a minute (cargo-fuzz needs nightly)
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - name: cargo fuzz
+        working-directory: fuzz
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" -- -max_total_time=60
+          done
+
   python:
     name: python ${{ matrix.python }} (${{ matrix.os }})
     strategy:

@@ -181,6 +181,12 @@ Windows.  Every job runs against `ciplink-sim`.  It also checks what must not dr
 - `generated`: `tools/reference/ciplink_ref` is still the `ciplink` package of the `v0.2.0` tag
   (`git diff --exit-code v0.2.0:ciplink HEAD:tools/reference/ciplink_ref`), the reference driver's tests pass,
   `tools/fixtures/gen_all.py` reproduces the committed fixtures and tables, and cbindgen reproduces `ciplink.h`.
+- `fuzz`: each target of `fuzz/` (cargo-fuzz, nightly, not in the workspace) runs for a minute: the CIP reply
+  parsers, the S7comm-plus framing, PDUs and values, the Modbus framing and replies, and paths and tag names.
+  Locally: `cargo install cargo-fuzz`, then `cd fuzz && cargo +nightly fuzz run epath` (Linux or macOS).
+
+`crates/ciplink/tests/properties.rs` holds proptest round trips of the S7comm-plus VLQ integers and values and the
+Modbus frames; they run with `cargo test` (`PROPTEST_CASES=10000` for a longer run).
 
 ### Releasing
 
