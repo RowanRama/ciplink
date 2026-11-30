@@ -71,6 +71,26 @@ pub struct Config {
     pub whole_max_bytes: u64,
     /// A pressed momentary tag with no hold this long is released.
     pub momentary_timeout_ms: u64,
+    /// A WebSocket that sends no `hello` this long is closed.
+    pub hello_timeout_ms: u64,
+    /// A WebSocket the server hears nothing from (not even a pong to its pings) this long is closed.
+    pub idle_timeout_ms: u64,
+    /// A message the client does not take within this long closes its WebSocket.
+    pub send_timeout_ms: u64,
+    /// Most WebSockets open at once; more are refused with 503.
+    pub max_sessions: usize,
+    /// Most subscriptions per WebSocket.
+    pub max_subs_per_session: usize,
+    /// Most tags per subscription.
+    pub max_tags_per_sub: usize,
+    /// Most writes of one WebSocket queued to the PLCs at once; more are refused with `busy`.
+    pub max_writes_per_session: usize,
+    /// PEM certificate chain: with `tls_key`, the server serves HTTPS and `wss://`.
+    pub tls_cert: Option<PathBuf>,
+    /// PEM private key of `tls_cert`.
+    pub tls_key: Option<PathBuf>,
+    /// When set, `GET /stats` needs `Authorization: Bearer <stats_token>`.
+    pub stats_token: Option<String>,
     /// The PLCs in file order.
     pub plcs: IndexMap<String, PlcConfig>,
     /// The tokens in file order.
@@ -92,6 +112,16 @@ impl Default for Config {
             planner: true,
             whole_max_bytes: 1500,
             momentary_timeout_ms: 1000,
+            hello_timeout_ms: 10_000,
+            idle_timeout_ms: 60_000,
+            send_timeout_ms: 10_000,
+            max_sessions: 100,
+            max_subs_per_session: 100,
+            max_tags_per_sub: 10_000,
+            max_writes_per_session: 32,
+            tls_cert: None,
+            tls_key: None,
+            stats_token: None,
             plcs: IndexMap::new(),
             tokens: IndexMap::new(),
             decorators: Map::new(),
@@ -139,6 +169,52 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
     parse_config(&data, base).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+const TOP_KEYS: [&str; 4] = ["server", "plc", "token", "decorator"];
+const SERVER_KEYS: [&str; 20] = [
+    "host",
+    "port",
+    "cycle_ms",
+    "audit_log",
+    "tier2_period_s",
+    "grace_s",
+    "pages_file",
+    "planner",
+    "whole_max_bytes",
+    "momentary_timeout_ms",
+    "hello_timeout_ms",
+    "idle_timeout_ms",
+    "send_timeout_ms",
+    "max_sessions",
+    "max_subs_per_session",
+    "max_tags_per_sub",
+    "max_writes_per_session",
+    "tls_cert",
+    "tls_key",
+    "stats_token",
+];
+const PLC_KEYS: [&str; 11] = [
+    "path",
+    "protocol",
+    "tls_fingerprint",
+    "tag_cache_file",
+    "mock_tags",
+    "rule",
+    "group",
+    "udt",
+    "tags",
+    "map_file",
+    "modbus",
+];
+const TOKEN_KEYS: [&str; 2] = ["secret", "write"];
+
+/// An error naming the first key of `table` not in `known`; `where_` is the table's name with its dot.
+fn known_keys(table: &Map<String, Json>, known: &[&str], where_: &str) -> Result<(), String> {
+    match table.keys().find(|k| !known.contains(&k.as_str())) {
+        Some(key) => Err(format!("unknown key {where_}{key}")),
+        None => Ok(()),
+    }
+}
+
 /// Builds a Config from the parsed TOML; relative file paths are relative to `base_dir`.
 pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
     let resolve = |value: Option<&Json>| -> Option<PathBuf> {
@@ -148,10 +224,14 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
         }
     };
     let empty = Map::new();
+    if let Some(top) = data.as_object() {
+        known_keys(top, &TOP_KEYS, "")?;
+    }
     let server = data
         .get("server")
         .and_then(Json::as_object)
         .unwrap_or(&empty);
+    known_keys(server, &SERVER_KEYS, "server.")?;
     let defaults = Config::default();
     let int = |key: &str, default: u64| -> Result<u64, String> {
         match server.get(key) {
@@ -160,6 +240,16 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
                 .as_u64()
                 .ok_or_else(|| format!("server.{key} must be a non-negative integer")),
         }
+    };
+    let positive = |key: &str, default: u64| -> Result<u64, String> {
+        match int(key, default)? {
+            0 => Err(format!("server.{key} must be > 0")),
+            n => Ok(n),
+        }
+    };
+    let count = |key: &str, default: usize| -> Result<usize, String> {
+        usize::try_from(positive(key, default as u64)?)
+            .map_err(|_| format!("server.{key} is out of range"))
     };
     let float = |key: &str, default: f64| -> Result<f64, String> {
         match server.get(key) {
@@ -171,6 +261,11 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
     };
     let audit_default = Json::String("audit.log".into());
     let pages_default = Json::String("pages.json".into());
+    let stats_token = match server.get("stats_token") {
+        None => None,
+        Some(Json::String(t)) if !t.is_empty() => Some(t.clone()),
+        Some(_) => return Err("server.stats_token must be a non-empty string".into()),
+    };
     let mut config = Config {
         host: server
             .get("host")
@@ -178,7 +273,7 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
             .unwrap_or(&defaults.host)
             .to_owned(),
         port: u16::try_from(int("port", 8765)?).map_err(|_| "server.port is out of range")?,
-        cycle_ms: int("cycle_ms", defaults.cycle_ms)?,
+        cycle_ms: positive("cycle_ms", defaults.cycle_ms)?,
         audit_log: resolve(Some(server.get("audit_log").unwrap_or(&audit_default))),
         tier2_period_s: float("tier2_period_s", defaults.tier2_period_s)?,
         grace_s: float("grace_s", defaults.grace_s)?,
@@ -188,15 +283,32 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
             .and_then(Json::as_bool)
             .unwrap_or(true),
         whole_max_bytes: int("whole_max_bytes", defaults.whole_max_bytes)?,
-        momentary_timeout_ms: int("momentary_timeout_ms", defaults.momentary_timeout_ms)?,
+        momentary_timeout_ms: positive("momentary_timeout_ms", defaults.momentary_timeout_ms)?,
+        hello_timeout_ms: positive("hello_timeout_ms", defaults.hello_timeout_ms)?,
+        idle_timeout_ms: positive("idle_timeout_ms", defaults.idle_timeout_ms)?,
+        send_timeout_ms: positive("send_timeout_ms", defaults.send_timeout_ms)?,
+        max_sessions: count("max_sessions", defaults.max_sessions)?,
+        max_subs_per_session: count("max_subs_per_session", defaults.max_subs_per_session)?,
+        max_tags_per_sub: count("max_tags_per_sub", defaults.max_tags_per_sub)?,
+        max_writes_per_session: count("max_writes_per_session", defaults.max_writes_per_session)?,
+        tls_cert: resolve(server.get("tls_cert")),
+        tls_key: resolve(server.get("tls_key")),
+        stats_token,
         decorators: object(data.get("decorator"), "decorator")?,
         ..defaults
     };
-    if config.cycle_ms == 0 {
-        return Err("server.cycle_ms must be > 0".into());
+    if config.grace_s.is_nan() || config.grace_s < 0.0 {
+        return Err("server.grace_s must be >= 0".into());
+    }
+    if config.tls_cert.is_some() != config.tls_key.is_some() {
+        return Err("server.tls_cert and server.tls_key go together".into());
     }
     for (name, plc) in object(data.get("plc"), "plc")? {
         let where_ = format!("plc.{name}");
+        let plc = plc
+            .as_object()
+            .ok_or_else(|| format!("{where_} must be a table"))?;
+        known_keys(plc, &PLC_KEYS, &format!("{where_}."))?;
         let path = plc
             .get("path")
             .and_then(Json::as_str)
@@ -267,10 +379,23 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
         config.plcs.insert(name.clone(), cfg);
     }
     for (name, token) in object(data.get("token"), "token")? {
+        let token = token
+            .as_object()
+            .ok_or_else(|| format!("token.{name} must be a table"))?;
+        known_keys(token, &TOKEN_KEYS, &format!("token.{name}."))?;
         let secret = token
             .get("secret")
             .and_then(Json::as_str)
             .ok_or_else(|| format!("token.{name} needs a secret"))?;
+        if secret.is_empty() {
+            return Err(format!("token.{name}.secret must not be empty"));
+        }
+        if let Some(other) = config.tokens.values().find(|t| t.secret == secret) {
+            return Err(format!(
+                "token.{name} has the same secret as token.{}",
+                other.name
+            ));
+        }
         let write = match token.get("write") {
             None => Vec::new(),
             Some(Json::Array(items)) => items
@@ -388,6 +513,96 @@ mod tests {
                 .unwrap();
         assert_eq!(config.tokens["hmi"].write, vec!["P/A*"]);
         assert!(config.tokens["v"].write.is_empty());
+    }
+
+    #[test]
+    fn unknown_keys_are_errors() {
+        for (text, key) in [
+            ("[server]\nprot = 1\n", "server.prot"),
+            (
+                "[plc.P]\npath = \"x\"\nmock_tag = \"m.json\"\n",
+                "plc.P.mock_tag",
+            ),
+            (
+                "[token.t]\nsecret = \"s\"\nwrites = [\"*\"]\n",
+                "token.t.writes",
+            ),
+            ("[plcs.P]\npath = \"x\"\n", "plcs"),
+        ] {
+            assert_eq!(parse(text).unwrap_err(), format!("unknown key {key}"));
+        }
+    }
+
+    #[test]
+    fn bad_secrets_and_timings_are_errors() {
+        let err = |text: &str| parse(text).unwrap_err();
+        assert_eq!(
+            err("[token.t]\nsecret = \"\"\n"),
+            "token.t.secret must not be empty"
+        );
+        assert_eq!(
+            err("[token.a]\nsecret = \"s\"\n[token.b]\nsecret = \"s\"\n"),
+            "token.b has the same secret as token.a"
+        );
+        for key in [
+            "momentary_timeout_ms",
+            "cycle_ms",
+            "hello_timeout_ms",
+            "idle_timeout_ms",
+            "send_timeout_ms",
+            "max_sessions",
+            "max_subs_per_session",
+            "max_tags_per_sub",
+            "max_writes_per_session",
+        ] {
+            assert_eq!(
+                err(&format!("[server]\n{key} = 0\n")),
+                format!("server.{key} must be > 0")
+            );
+        }
+        assert_eq!(
+            err("[server]\ngrace_s = -1\n"),
+            "server.grace_s must be >= 0"
+        );
+        assert_eq!(
+            err("[server]\ntls_cert = \"c.pem\"\n"),
+            "server.tls_cert and server.tls_key go together"
+        );
+        assert_eq!(
+            err("[server]\nstats_token = \"\"\n"),
+            "server.stats_token must be a non-empty string"
+        );
+    }
+
+    #[test]
+    fn limits_tls_and_stats_token() {
+        let config = parse("").unwrap();
+        assert_eq!(
+            (
+                config.hello_timeout_ms,
+                config.idle_timeout_ms,
+                config.send_timeout_ms
+            ),
+            (10_000, 60_000, 10_000)
+        );
+        assert_eq!(
+            (
+                config.max_sessions,
+                config.max_subs_per_session,
+                config.max_tags_per_sub,
+                config.max_writes_per_session
+            ),
+            (100, 100, 10_000, 32)
+        );
+        assert_eq!((config.tls_cert, config.stats_token), (None, None));
+        let config = parse(
+            "[server]\ntls_cert = \"c.pem\"\ntls_key = \"k.pem\"\nstats_token = \"st\"\nmax_sessions = 2\n",
+        )
+        .unwrap();
+        assert_eq!(config.tls_cert, Some(Path::new("base").join("c.pem")));
+        assert_eq!(config.tls_key, Some(Path::new("base").join("k.pem")));
+        assert_eq!(config.stats_token.as_deref(), Some("st"));
+        assert_eq!(config.max_sessions, 2);
     }
 
     // ---- ports of ciplink-tagserver's tests/test_config_values.py

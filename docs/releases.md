@@ -4,6 +4,9 @@
 
 - :bug: `ciplink-server`: a write whose value holds a null inside a list or struct (`[null]`, `{"x": null}`) is
   refused with `bad_value`; it used to write `false`.
+- :bug: `ciplink-server` refuses a config with an unknown key in `[server]`, `[plc.X]` or `[token.X]`, an empty
+  or repeated token secret (an empty one let an empty `hello` in), `momentary_timeout_ms = 0` or a negative
+  `grace_s`, naming the key.
 
 ## ciplink 0.3.7
 

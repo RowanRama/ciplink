@@ -162,6 +162,10 @@ for Modbus PLCs too (it writes the map's tags).
 An `s7plus` PLC serves its data blocks and I/Q/M tags by their TIA names (`Line2/Line1.Conveyor.Speed`);
 tags have no descriptions, and the read planner is not used for it (reads are batched by the PLC's item limit).
 
+The config is checked at startup, and a mistake stops the server with a message naming it: an unknown key in
+`[server]`, `[plc.X]` or `[token.X]` (a typo would otherwise be silently ignored), an empty token secret, two
+tokens with the same secret, a zero `cycle_ms`, `momentary_timeout_ms` or limit, or a negative `grace_s`.
+
 Relative file paths are relative to the config file. A complete example is
 the Test Bench example of [ciplink-tagserver](https://github.com/RowanRama/ciplink-tagserver/tree/main/examples/bench).
 
