@@ -5,6 +5,13 @@ use crate::tables;
 
 pub use crate::tables::{product_type, state, vendor};
 
+/// The lookup tables, (key, text) sorted by key: the Python package builds `ciplink.cip.status_info` from them.
+#[doc(hidden)]
+pub use crate::tables::{
+    ENCAP_STATUS, EXTEND_CODES, EXTERNAL_ACCESS, KEYSWITCH, PCCC_ERROR_CODE, PRODUCT_TYPES,
+    SERVICE_STATUS, STATES, VENDORS,
+};
+
 /// Text of a CIP general status, e.g. `"Permission denied"`.
 pub fn service_status_text(status: u8) -> String {
     tables::service_status(status)

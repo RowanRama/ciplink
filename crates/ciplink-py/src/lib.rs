@@ -453,16 +453,17 @@ fn generic(
     })
 }
 
-/// The raw reply frame of a generic message, for the Python response packet to parse (and decode with its
-/// data type) exactly as the reference driver does.
+/// A generic message's reply as `(raw, data, error)`: the raw reply frame (None if nothing came back), the reply
+/// data after the status (None if it had none) and the error text (None on success). Python decodes `data` with
+/// the message's data type.
 fn generic_reply<'py>(
     py: Python<'py>,
     reply: ciplink::cip::GenericReply,
 ) -> PyResult<Bound<'py, PyAny>> {
-    Ok(match reply.reply.raw {
-        Some(raw) => PyBytes::new(py, &raw).into_any(),
-        None => py.None().into_bound(py),
-    })
+    let raw = reply.reply.raw.map(|raw| PyBytes::new(py, &raw));
+    let data = reply.reply.data.map(|data| PyBytes::new(py, &data));
+    let error = reply.tag.error.map(|err| err.message);
+    Ok((raw, data, error).into_pyobject(py)?.into_any())
 }
 
 fn identity<'py>(
@@ -1848,6 +1849,60 @@ impl PyTrend {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ status
+
+/// The lookup tables of `ciplink.cip.status_info`: name -> list of (key, text) sorted by key.
+#[pyfunction]
+fn status_tables(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    use ciplink::status as s;
+    let tables = PyDict::new(py);
+    tables.set_item("service_status", s::SERVICE_STATUS)?;
+    tables.set_item("extend_codes", s::EXTEND_CODES)?;
+    tables.set_item("encap_status", s::ENCAP_STATUS)?;
+    tables.set_item("keyswitch", s::KEYSWITCH)?;
+    tables.set_item("external_access", s::EXTERNAL_ACCESS)?;
+    tables.set_item("states", s::STATES)?;
+    tables.set_item("product_types", s::PRODUCT_TYPES)?;
+    tables.set_item("vendors", s::VENDORS)?;
+    tables.set_item("pccc_error", s::PCCC_ERROR_CODE)?;
+    Ok(tables)
+}
+
+/// Text of a CIP general status.
+#[pyfunction]
+fn service_status_text(status: u8) -> String {
+    ciplink::status::service_status_text(status)
+}
+
+/// Text of the extended status after the general status at `msg[start]`, None if there is none.
+#[pyfunction]
+fn extended_status_text(msg: &[u8], start: usize) -> Option<String> {
+    ciplink::status::extended_status_text(msg, start)
+}
+
+/// The first extended status word after the general status at `msg[start]`, None if there is none.
+#[pyfunction]
+fn extended_status_code(msg: &[u8], start: usize) -> Option<u16> {
+    ciplink::status::extended_status_code(msg, start)
+}
+
+/// The `ErrorKind` value of a CIP general status and its first extended status word.
+#[pyfunction]
+#[pyo3(signature = (status, ext=None))]
+fn status_kind(status: u8, ext: Option<u16>) -> &'static str {
+    ciplink::status::status_kind(status, ext).as_str()
+}
+
+/// The metadata credentials sealed into the library: (certificate, DER private key).
+#[pyfunction]
+fn load_metadata_bundle(py: Python<'_>) -> PyResult<(Bound<'_, PyBytes>, Bound<'_, PyBytes>)> {
+    let (certificate, private_key) = ciplink::logix::bundle::load_bundled().py()?;
+    Ok((
+        PyBytes::new(py, &certificate),
+        PyBytes::new(py, &private_key),
+    ))
+}
+
 // ------------------------------------------------------------------------------------------------ module
 
 static LOGGER: PyLogger = PyLogger;
@@ -1869,5 +1924,11 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<adapter::PyAdapter>()?;
     m.add_class::<modbus::PyModbusDriver>()?;
     m.add_function(wrap_pyfunction!(server::server_main, m)?)?;
+    m.add_function(wrap_pyfunction!(status_tables, m)?)?;
+    m.add_function(wrap_pyfunction!(service_status_text, m)?)?;
+    m.add_function(wrap_pyfunction!(extended_status_text, m)?)?;
+    m.add_function(wrap_pyfunction!(extended_status_code, m)?)?;
+    m.add_function(wrap_pyfunction!(status_kind, m)?)?;
+    m.add_function(wrap_pyfunction!(load_metadata_bundle, m)?)?;
     Ok(())
 }
