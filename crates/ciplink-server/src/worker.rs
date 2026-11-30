@@ -15,7 +15,8 @@ use serde_json::{Map, Value as Json, json};
 use crate::config::PlcConfig;
 use crate::planner::{self, Read};
 use crate::plc::{Catalog, Factory, Plc};
-use crate::rules::{Group, Rules, split_bit, truthy};
+use crate::rules::{Group, Rules, truthy};
+use crate::tagpath::split_bit;
 use crate::values::{Entry, merge, now_ms, to_value};
 
 /// Seconds between reconnect attempts, the last one repeats.

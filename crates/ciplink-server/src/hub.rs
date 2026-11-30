@@ -12,7 +12,8 @@ use serde_json::{Map, Value as Json, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::config::{Config, TokenConfig, py_repr};
-use crate::rules::{Rules, canonical, glob_match, split_bit, truthy};
+use crate::rules::{Rules, glob_match, truthy};
+use crate::tagpath::{canonical, split_bit};
 use crate::values::from_json;
 use crate::worker::{Event, PlcWorker, WriteResult};
 

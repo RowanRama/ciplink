@@ -18,6 +18,7 @@ pub mod rules;
 pub mod s7plus_plc;
 pub mod server;
 pub mod service;
+pub mod tagpath;
 pub mod values;
 pub mod worker;
 
