@@ -31,6 +31,17 @@
   the adapter and the simulator share; `ciplink::packets` re-exports its service and status constants from it, and
   `packets::CONNECTION_MANAGER` is now a `u16` like the other class codes. No change on the wire.
   See [CIP reference](cip-reference.md).
+- :recycle: Python: the status and identity tables (`ciplink.cip.status_info`: `SERVICE_STATUS`, `EXTEND_CODES`,
+  `VENDORS`, `PRODUCT_TYPES`...), the status helpers of `ciplink.packets.util` (`get_service_status`,
+  `get_extended_status`, `get_extended_status_code`, `status_kind`), `generic_message` reply parsing and
+  `LogixMetadataCredentials.bundled()` now come from the Rust core instead of copies of the reference driver's
+  Python code; the names, import paths and values are unchanged. `get_extended_status` of a truncated reply now
+  returns None instead of raising, so `generic_message` of an error reply with a truncated extended status now
+  returns a Tag whose error is the general status text (it used to raise). See [Python API](api-python.md#lookup-tables-and-low-level-modules).
+- :fire: Python: removed the internal modules `ciplink.socket_` (the Rust core does the transport; nothing used
+  it), `ciplink._logix_bundle_codec` and `ciplink._logix_metadata_bundle` (the bundle is sealed into the core).
+  They were importable but never documented. `examples/bundle_logix_metadata.py` runs against the reference
+  driver only.
 - :bug: a successful Forward Open reply too short to hold the target connection ID now fails the open with a
   `ResponseError` instead of opening with a truncated ID.
 - :bug: a TCP connect that fails keeps the OS error: `Failed to open socket to host:port: <reason>` (refused,

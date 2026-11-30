@@ -1,7 +1,10 @@
-"""Generate a sealed, obfuscated Python credential module for this package.
+"""Generate a sealed, obfuscated Python credential module for the pure-Python reference driver.
 
 The result can parse itself without FactoryTalk or optional crypto libraries.
 Anyone with the package can reverse this obfuscation and recover the credentials.
+
+Needs the reference driver (tools/reference/ciplink_ref) loaded as ``ciplink``: the Rust-backed package has no
+Python bundle codec, its bundle is sealed into the Rust core (tools/fixtures/gen_bundle_data.py).
 """
 
 import argparse

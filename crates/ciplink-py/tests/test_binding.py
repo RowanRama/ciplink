@@ -137,6 +137,8 @@ def test_generic_message_decodes_with_its_data_type(plc):
     assert packet.value.data == b"\x01\x00"
     bad = plc.generic_message(service=0x0E, class_code=0x01, instance=1, attribute=99)
     assert not bad and bad.error
+    short = plc.generic_message(service=0x0E, class_code=0x01, instance=1, attribute=1, data_type=DINT)
+    assert short.value is None and short.error.startswith("Failed to parse reply - ")  # 2-byte vendor as DINT
 
 
 def test_send_passes_caller_packets_through(plc):

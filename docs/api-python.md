@@ -190,3 +190,25 @@ The CIP types used to decode generic message replies (`data_type=`) and to encod
 ::: ciplink.custom_types
     options:
       show_root_heading: false
+
+## Lookup tables and low-level modules
+
+Besides the classes above, these modules are part of the package and keep their pycomm3 names:
+
+| Module | What |
+|---|---|
+| `ciplink.cip` | the data types above, CIP services and class codes ([CIP reference](cip-reference.md)), path segments, and the tables of `ciplink.cip.status_info` |
+| `ciplink.cip.status_info` | dicts of status and identity texts: `SERVICE_STATUS` and `EXTEND_CODES` (CIP general and extended status), `STATUS` (encapsulation), `PCCC_ERROR_CODE`, `VENDORS` and `PRODUCT_TYPES` (by code and by name), `STATES`, `KEYSWITCH`, `EXTERNAL_ACCESS` |
+| `ciplink.packets` | request and response packets, for `CIPDriver.send`; `ciplink.packets.util` has `request_path`, `get_service_status`, `get_extended_status`, `status_kind`... |
+| `ciplink.const`, `ciplink.logger`, `ciplink.exceptions`, `ciplink.tag` | constants, logging setup ([Logging](logging.md)), exceptions and results |
+
+The status tables and texts are the Rust core's (the same tables every binding uses), built into these dicts when
+the package is imported:
+
+```python
+from ciplink.cip import SERVICE_STATUS, VENDORS
+from ciplink.packets.util import get_service_status
+
+print(SERVICE_STATUS[0x0F], VENDORS[1])      # Permission denied, Rockwell Automation/Allen-Bradley
+print(get_service_status(0x05))
+```

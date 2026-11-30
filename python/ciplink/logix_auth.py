@@ -150,14 +150,10 @@ class LogixMetadataCredentials:
 
     @classmethod
     def bundled(cls):
-        """Load the generated Python credential bundle without external files."""
-        try:
-            from ._logix_metadata_bundle import load
-        except ModuleNotFoundError as error:
-            if error.name != __package__ + "._logix_metadata_bundle":
-                raise
-            raise ValueError("Metadata credential bundle is missing; supply credentials or generate the bundle") from None
-        certificate, private_key = load()
+        """Load the credentials bundled with ciplink (sealed into the Rust core) without external files."""
+        from ._core import load_metadata_bundle
+
+        certificate, private_key = load_metadata_bundle()
         return cls(certificate, private_key)
 
     @property

@@ -50,6 +50,7 @@ from .packets import (
     GenericConnectedResponsePacket,
     GenericUnconnectedResponsePacket,
 )
+from .packets.cip import decode_generic
 from .tag import Tag
 from .util import cycle
 
@@ -357,15 +358,16 @@ class CIPDriver:
         """
         if not isinstance(route_path, (bool, str, bytes)) and route_path is not None:
             route_path = PADDED_EPATH.encode(route_path, length=True, pad_length=True) if route_path else None
-        raw = self._core.generic_message(
+        raw, data, error = self._core.generic_message(
             service, class_code, instance, attribute, bytes(request_data or b""), name, bool(connected),
             bool(unconnected_send), route_path,
         )
-        response_class = GenericConnectedResponsePacket if connected else GenericUnconnectedResponsePacket
-        response = response_class(_ReplyOf(data_type), raw)
         if kwargs.get("return_response_packet"):
+            response_class = GenericConnectedResponsePacket if connected else GenericUnconnectedResponsePacket
+            response = response_class(_ReplyOf(data_type), raw)
             return Tag(name, response, data_type, error=response.error)
-        return Tag(name, response.value, data_type, error=response.error)
+        value, parse_error = decode_generic(data_type, data, error is None, self.__log)
+        return Tag(name, value, data_type, error=error or parse_error)
 
     def send(self, request: RequestPacket) -> ResponsePacket:
         """
