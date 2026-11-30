@@ -7,7 +7,7 @@
   technicians (connection state and how long it has been up or down, last error, reconnects, cycle times, missing tags, clients,
   version, uptime). `/stats` gains per PLC `state`, `state_s`, `last_error`, `last_error_ts`, `cycles`,
   `avg_cycle_ms`, `max_cycle_ms`, `tags_polled`, `read_errors`, `tag_errors`, `writes_ok`, `writes_failed`,
-  `missing`, `missing_tags` and the driver's `session` stats, and `version` and `uptime_s`. `/metrics` and
+  `missing`, `missing_tags` and the driver's `session` stats, and `version`, `uptime_s` and `now_ms`. `/metrics` and
   `/status` take the `stats_token` like `/stats`, which now also accepts it as `?token=`.
   See [The tag server](server.md#diagnostics).
 - :sparkles: `stats()` and `reset_stats()` on every session driver (Logix, SLC, Modbus, S7comm-plus) in every

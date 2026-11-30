@@ -265,7 +265,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Python's `round(x, 1)` for display.
-fn round1(x: f64) -> f64 {
+pub(crate) fn round1(x: f64) -> f64 {
     (x * 10.0).round_ties_even() / 10.0
 }
 
@@ -345,6 +345,11 @@ impl PlcWorker {
         names.sort();
         names.truncate(MAX_MISSING_LISTED);
         (names, count)
+    }
+
+    /// How many tags the PLC does not have or will not let be read.
+    pub fn missing_count(&self) -> usize {
+        lock(&self.shared.inner).missing.len()
     }
 
     /// The tag table version, null when unknown.

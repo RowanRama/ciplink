@@ -504,7 +504,7 @@ The server is meant to face a plant network, so one client cannot take it over:
 
 ## Diagnostics
 
-`GET /stats` gives the server's counters: `version`, `uptime_s`, `sessions` (WebSocket clients past `hello`),
+`GET /stats` gives the server's counters: `version`, `uptime_s`, `now_ms` (the server's clock, ms since 1970), `sessions` (WebSocket clients past `hello`),
 `writes`, `write_rejects`, `momentary_timeouts`, `audit_errors`. Per PLC:
 
 | key | meaning |

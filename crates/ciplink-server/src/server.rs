@@ -426,36 +426,7 @@ async fn stats(
     if !stats_allowed(&state, &headers, &query) {
         return detail(StatusCode::UNAUTHORIZED, "invalid token");
     }
-    let shared = &state.shared;
-    let plcs: Map<String, Json> = shared
-        .workers
-        .iter()
-        .map(|(name, w)| {
-            let stats = w.stats();
-            let mut entry = diag::plc_json(w, &stats);
-            entry.insert("reads_per_cycle".into(), json!(stats.reads_per_cycle));
-            entry.insert("tags_per_cycle".into(), json!(stats.tags_per_cycle));
-            entry.insert("last_cycle_ms".into(), json!(stats.last_cycle_ms));
-            entry.insert("cycle_ms".into(), json!(shared.config.cycle_ms));
-            entry.insert("overruns".into(), json!(stats.overruns));
-            entry.insert("subscriptions".into(), json!(w.subscriptions()));
-            entry.extend(w.tier_counts());
-            entry.insert("group_fallbacks".into(), json!(stats.group_fallbacks));
-            entry.insert("groups".into(), Json::Object(w.group_stats()));
-            (name.clone(), Json::Object(entry))
-        })
-        .collect();
-    axum::Json(json!({
-        "version": diag::VERSION,
-        "uptime_s": (shared.started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
-        "sessions": shared.sessions.load(Ordering::Relaxed),
-        "writes": shared.writes.load(Ordering::Relaxed),
-        "write_rejects": shared.write_rejects.load(Ordering::Relaxed),
-        "momentary_timeouts": shared.momentary_timeouts.load(Ordering::Relaxed),
-        "audit_errors": shared.audit_errors.load(Ordering::Relaxed),
-        "plcs": plcs,
-    }))
-    .into_response()
+    axum::Json(diag::stats(&state.shared)).into_response()
 }
 
 /// The counters in the Prometheus text format; behind `stats_token` like `/stats`.

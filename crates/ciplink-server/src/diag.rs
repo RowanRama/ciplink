@@ -8,7 +8,8 @@ use ciplink::session::{ConnectionState, SessionStats};
 use serde_json::{Map, Value as Json, json};
 
 use crate::hub::Shared;
-use crate::worker::{PlcWorker, Stats};
+use crate::values::now_ms;
+use crate::worker::{MAX_TAG_ERRORS, PlcWorker, Stats, round1};
 
 /// The server's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -56,12 +57,34 @@ pub fn session_json(s: &SessionStats) -> Json {
     })
 }
 
-fn round1(x: f64) -> f64 {
-    (x * 10.0).round() / 10.0
+/// Seconds since the server started.
+fn uptime(shared: &Shared) -> f64 {
+    shared.started.elapsed().as_secs_f64()
 }
 
-/// The diagnostics fields of a PLC in `/stats`.
-pub fn plc_json(worker: &PlcWorker, stats: &Stats) -> Map<String, Json> {
+/// `/stats`: the server's counters and each PLC's.
+pub fn stats(shared: &Shared) -> Json {
+    let plcs: Map<String, Json> = shared
+        .workers
+        .iter()
+        .map(|(name, w)| (name.clone(), Json::Object(plc_json(shared, w))))
+        .collect();
+    json!({
+        "version": VERSION,
+        "now_ms": now_ms(),
+        "uptime_s": round1(uptime(shared)),
+        "sessions": shared.sessions.load(Ordering::Relaxed),
+        "writes": shared.writes.load(Ordering::Relaxed),
+        "write_rejects": shared.write_rejects.load(Ordering::Relaxed),
+        "momentary_timeouts": shared.momentary_timeouts.load(Ordering::Relaxed),
+        "audit_errors": shared.audit_errors.load(Ordering::Relaxed),
+        "plcs": plcs,
+    })
+}
+
+/// A PLC in `/stats`.
+fn plc_json(shared: &Shared, worker: &PlcWorker) -> Map<String, Json> {
+    let stats = worker.stats();
     let (missing, missing_count) = worker.missing();
     let tag_errors: Map<String, Json> = stats
         .tag_errors
@@ -89,6 +112,15 @@ pub fn plc_json(worker: &PlcWorker, stats: &Stats) -> Map<String, Json> {
         "session".into(),
         stats.session.as_ref().map_or(Json::Null, session_json),
     );
+    entry.insert("reads_per_cycle".into(), json!(stats.reads_per_cycle));
+    entry.insert("tags_per_cycle".into(), json!(stats.tags_per_cycle));
+    entry.insert("last_cycle_ms".into(), json!(stats.last_cycle_ms));
+    entry.insert("cycle_ms".into(), json!(shared.config.cycle_ms));
+    entry.insert("overruns".into(), json!(stats.overruns));
+    entry.insert("subscriptions".into(), json!(worker.subscriptions()));
+    entry.extend(worker.tier_counts());
+    entry.insert("group_fallbacks".into(), json!(stats.group_fallbacks));
+    entry.insert("groups".into(), Json::Object(worker.group_stats()));
     entry
 }
 
@@ -102,28 +134,15 @@ fn label(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
-/// A sample value: integers without a fraction, `NaN`, `+Inf`, `-Inf`.
-fn number(v: f64) -> String {
-    if v.is_nan() {
-        "NaN".into()
-    } else if v.is_infinite() {
-        if v > 0.0 { "+Inf" } else { "-Inf" }.into()
-    } else if v.fract() == 0.0 && v.abs() < 1e15 {
-        format!("{v:.0}")
-    } else {
-        format!("{v}")
-    }
-}
-
 /// The text of one metric family: its HELP and TYPE, then a line per (labels, value).
 fn family(out: &mut String, name: &str, kind: &str, help: &str, samples: &[(String, f64)]) {
     let _ = writeln!(out, "# HELP {name} {help}");
     let _ = writeln!(out, "# TYPE {name} {kind}");
     for (labels, value) in samples {
         if labels.is_empty() {
-            let _ = writeln!(out, "{name} {}", number(*value));
+            let _ = writeln!(out, "{name} {value}");
         } else {
-            let _ = writeln!(out, "{name}{{{labels}}} {}", number(*value));
+            let _ = writeln!(out, "{name}{{{labels}}} {value}");
         }
     }
 }
@@ -146,13 +165,12 @@ pub fn metrics(shared: &Shared) -> String {
         "The server version (always 1).",
         &[(format!("version=\"{}\"", label(VERSION)), 1.0)],
     );
-    let uptime = shared.started.elapsed().as_secs_f64();
     one(
         &mut out,
         "ciplink_server_uptime_seconds",
         "gauge",
         "Seconds since the server started.",
-        uptime,
+        uptime(shared),
     );
     let count = |n: &std::sync::atomic::AtomicU64| n.load(Ordering::Relaxed) as f64;
     let clients = shared.sessions.load(Ordering::Relaxed) as f64;
@@ -270,7 +288,7 @@ pub fn metrics(shared: &Shared) -> String {
             "ciplink_plc_missing_tags",
             "gauge",
             "Subscribed tags the PLC does not have or will not let be read.",
-            |w, _| Some(w.missing().1 as f64),
+            |w, _| Some(w.missing_count() as f64),
         ),
         (
             "ciplink_plc_group_fallbacks_total",
@@ -422,7 +440,9 @@ pub fn status_page(shared: &Shared) -> String {
     let names: Vec<&String> = shared.workers.keys().collect();
     // safe inside <script>: no "</script>" or "<!--" can come out of a JSON string with `<` escaped
     let names = json!(names).to_string().replace('<', "\\u003c");
-    STATUS_PAGE.replace("[/*PLCS*/]", &names)
+    STATUS_PAGE
+        .replace("[/*PLCS*/]", &names)
+        .replace("0/*MAX_TAG_ERRORS*/", &MAX_TAG_ERRORS.to_string())
 }
 
 #[cfg(test)]
@@ -430,12 +450,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numbers_and_labels() {
-        assert_eq!(number(3.0), "3");
-        assert_eq!(number(0.25), "0.25");
-        assert_eq!(number(f64::NAN), "NaN");
-        assert_eq!(number(f64::INFINITY), "+Inf");
-        assert_eq!(number(f64::NEG_INFINITY), "-Inf");
+    fn labels_are_escaped() {
         assert_eq!(label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
     }
 }

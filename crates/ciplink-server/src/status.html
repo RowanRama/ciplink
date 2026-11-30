@@ -71,6 +71,7 @@ td.tall, th.tall { height: auto; padding: 4px 0; vertical-align: top; }
 <script>
 "use strict";
 const PLCS = [/*PLCS*/];
+const MAX_TAG_ERRORS = 0/*MAX_TAG_ERRORS*/; // the server lists the read errors of this many tags at most
 const REFRESH_MS = 2000;
 const token = new URLSearchParams(location.search).get("token");
 const headers = token ? { Authorization: "Bearer " + token } : {};
@@ -157,17 +158,20 @@ function duration(s) {
 const ms = (v) => (v === null || v === undefined ? DASH : Number(v).toFixed(1));
 const secMs = (v) => (v === null || v === undefined ? DASH : (v * 1000).toFixed(1));
 const n = (v) => (v === null || v === undefined ? DASH : String(v));
-function clock(t) {
+// t and now are the server's clock (ms), so a browser clock that is off cannot make the age wrong
+function clock(t, now) {
   if (!t) return DASH;
   const d = new Date(t);
-  const ago = duration((Date.now() - t) / 1000);
+  const ago = duration(Math.max(0, (now - t) / 1000));
   const day = d.toDateString() === new Date().toDateString() ? "" : d.toLocaleDateString() + " ";
   return `${day}${d.toLocaleTimeString()} (${ago} ago)`;
 }
 
-function fillList(entry, items, count) {
+function fillList(entry, items, count, capped) {
   const { caption, list, label } = entry;
-  caption.textContent = `${label}: ${count}` + (items.length < count ? ` (first ${items.length} listed)` : "");
+  caption.textContent = capped
+    ? `${label}: ${count}+ (first ${items.length} listed)`
+    : `${label}: ${count}` + (items.length < count ? ` (first ${items.length} listed)` : "");
   list.replaceChildren(...(items.length ? items : [el("div", "muted", "none")]).map((x) => {
     if (typeof x !== "string") return x;
     const row = el("div", "", x);
@@ -199,13 +203,13 @@ function render(s) {
     const q = p.session;
     c.rtt.textContent = q ? `${secMs(q.rtt_last)} / ${secMs(q.rtt_avg)} / ${secMs(q.rtt_max)} ms` : DASH;
     c.traffic.textContent = q ? `${q.requests} / ${q.timeouts}` : DASH;
-    c.last_error_at.textContent = clock(p.last_error_ts);
+    c.last_error_at.textContent = clock(p.last_error_ts, s.now_ms || Date.now());
     c.last_error.textContent = p.last_error || "none";
     c.last_error.title = p.last_error || "";
     c.last_error.className = "err" + (p.last_error ? " on" : "");
     fillList(c.missing, p.missing_tags || [], p.missing || 0);
     const failing = Object.entries(p.tag_errors || {}).map(([tag, e]) => `${tag}  ×${e.count}  ${e.error}`);
-    fillList(c.failing, failing, failing.length);
+    fillList(c.failing, failing, failing.length, failing.length >= MAX_TAG_ERRORS);
   }
 }
 

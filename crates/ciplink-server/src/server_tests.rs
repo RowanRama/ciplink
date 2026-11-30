@@ -1362,6 +1362,8 @@ async fn stats_diagnostics_per_plc() {
         .await;
     assert_eq!(stats["version"], crate::diag::VERSION);
     assert!(stats["uptime_s"].is_f64());
+    // the server's clock, so the status page ages the last error without trusting the browser's
+    assert!(stats["now_ms"].as_i64().unwrap() > 1_600_000_000_000);
     let plc = &stats["plcs"]["PLC1"];
     assert_eq!(plc["state"], "connected");
     assert!(plc["state_s"].is_number());
@@ -1475,6 +1477,8 @@ async fn status_page_is_one_self_contained_file() {
     // the PLCs are in the page, so it lays out before the first refresh; it polls /stats
     assert!(page.contains(r#"const PLCS = ["PLC1","Line2"];"#));
     assert!(page.contains(r#"fetch("stats""#));
+    let cap = format!("const MAX_TAG_ERRORS = {};", crate::worker::MAX_TAG_ERRORS);
+    assert!(page.contains(&cap));
     // nothing loaded from elsewhere
     for external in ["http://", "https://", " src=", "<link", "@import", "url("] {
         assert!(!page.contains(external), "{external}");
