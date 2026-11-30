@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- :sparkles: tag server diagnostics: `GET /metrics` serves the server's and each PLC's counters in the Prometheus
+  text format (labelled by PLC name, never the address), and `GET /status` is a self-refreshing status page for
+  technicians (connection state and time in it, last error, reconnects, cycle times, missing tags, clients,
+  version, uptime). `/stats` gains per PLC `state`, `state_s`, `last_error`, `last_error_ts`, `cycles`,
+  `avg_cycle_ms`, `max_cycle_ms`, `tags_polled`, `read_errors`, `tag_errors`, `writes_ok`, `writes_failed`,
+  `missing`, `missing_tags` and the driver's `session` stats, and `version` and `uptime_s`. `/metrics` and
+  `/status` take the `stats_token` like `/stats`, which now also accepts it as `?token=`.
+  See [The tag server](server.md#diagnostics).
 - :sparkles: `stats()` and `reset_stats()` on every session driver (Logix, SLC, Modbus, S7comm-plus) in every
   binding: requests and replies sent and received, errors, timeouts, rejected requests, reconnects and the last
   reconnect cause, the last error and its time, round trip last / mean / max per request frame, queue depth and the

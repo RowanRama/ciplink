@@ -111,6 +111,9 @@ A few patterns to read them by:
      "bytes_sent": 2310, "bytes_received": 18822, "crc_errors": 0, "bad_frames": 0}
     ```
 
+The tag server shows these counters for each PLC it polls, with its own poll counters, in `GET /stats`,
+`GET /metrics` (Prometheus) and a status page: see [The tag server](server.md#diagnostics).
+
 ## Traffic hex dump
 
 To see the bytes themselves, turn on the hex dump. It is off by default. When on, the driver logs every request and
