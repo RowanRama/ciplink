@@ -7,6 +7,7 @@ use std::path::Path;
 pub mod cli;
 pub mod codegen;
 pub mod config;
+pub mod diag;
 pub mod hub;
 pub mod logging;
 pub mod mock;

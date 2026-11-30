@@ -8,7 +8,7 @@ use ciplink::cip::TagResult;
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
 use ciplink::logix::types::TypeRef;
-use ciplink::session::SessionOptions;
+use ciplink::session::{SessionOptions, SessionStats};
 use ciplink::transport::tcp_connector;
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json, json};
@@ -39,6 +39,10 @@ pub trait Plc: Send {
     /// The controller descriptions of tags, None for each the controller has none of (or can't tell).
     fn descriptions(&mut self, tags: &[&str]) -> Result<Vec<Option<String>>, String> {
         Ok(vec![None; tags.len()])
+    }
+    /// The driver's connection diagnostics, None for a driver without a session (the mock).
+    fn session_stats(&self) -> Option<SessionStats> {
+        None
     }
 }
 
@@ -472,6 +476,10 @@ impl Plc for LogixPlc {
 
     fn describes(&self) -> bool {
         true
+    }
+
+    fn session_stats(&self) -> Option<SessionStats> {
+        Some(self.driver.stats())
     }
 
     fn descriptions(&mut self, tags: &[&str]) -> Result<Vec<Option<String>>, String> {

@@ -119,7 +119,7 @@ max_tags_per_sub = 10000      # tags per subscription
 max_writes_per_session = 32   # writes of one WebSocket waiting for the PLC
 # tls_cert = "server.pem"     # optional: serve HTTPS and wss:// (see TLS)
 # tls_key = "server-key.pem"
-# stats_token = "change-me-3"  # optional: GET /stats needs it as a Bearer token
+# stats_token = "change-me-3"  # optional: /stats, /metrics and /status need it (see HTTP)
 
 [plc.PLC1]
 path = "192.168.1.10"                # a ciplink/pycomm3 path, e.g. "10.0.0.5/1/3"
@@ -491,14 +491,84 @@ The server is meant to face a plant network, so one client cannot take it over:
 - `GET /health`: per PLC `state`, `last_cycle_ms`, `last_ok_ts`, `reconnects`, `reloads`. The status is 200
   while every PLC is connected and **503** otherwise (same body), so a load balancer or monitor can use it. It
   needs no token.
-- `GET /stats`: with `stats_token` set in `[server]`, only with `Authorization: Bearer <stats_token>` (else 401);
-  open without it. `sessions`, `writes`, `write_rejects`, `momentary_timeouts`, `audit_errors`, and per PLC
-  `reads_per_cycle`, `tags_per_cycle`, `last_cycle_ms`, `cycle_ms`, `overruns`, `subscriptions`, `tier1`,
-  `tier2`, `tier3`, `group_fallbacks` and `groups`.
+- `GET /stats`: the server's counters and each PLC's diagnostics as JSON (see [Diagnostics](#diagnostics)).
+- `GET /metrics`: the same counters in the Prometheus text format (see [Metrics](#metrics)).
+- `GET /status`: a status page for technicians, in a browser (see [Status page](#status-page)).
+- **The stats token.** With `stats_token` set in `[server]`, `/stats`, `/metrics` and `/status` need it, as
+  `Authorization: Bearer <stats_token>` or as `?token=<stats_token>` in the URL (for a browser), else they answer
+  401. Without it they are open. A client token is not the stats token.
 - `GET /tags?plc=NAME` with `Authorization: Bearer <secret>`: `{plc, state, version, tags: [{name, type,
   dims?, aoi_readable?}], types: {UDT: {members: {m: {type, dims?}}}}, rules, groups, decorators, udt,
   tag_settings}` (`tag_settings` is the PLC's `[plc.P.tags]` table). Strings show as type
   `STRING`. `plc` may be left out with one PLC. CORS allows GET from any origin (the TagBrowser fetches it).
+
+## Diagnostics
+
+`GET /stats` gives the server's counters: `version`, `uptime_s`, `now_ms` (the server's clock, ms since 1970), `sessions` (WebSocket clients past `hello`),
+`writes`, `write_rejects`, `momentary_timeouts`, `audit_errors`. Per PLC:
+
+| key | meaning |
+|---|---|
+| `state`, `state_s` | `connecting`, `connected` or `disconnected`, and the seconds since the PLC last connected or lost its connection (how long it has been up, or down: retries do not restart it) |
+| `reconnects`, `reloads` | reconnect attempts, tag table reloads |
+| `last_error`, `last_error_ts` | the last connection error (an open that failed, or the error that lost the link) and its time in ms since the epoch; kept after a reconnect |
+| `cycles`, `last_cycle_ms`, `avg_cycle_ms`, `max_cycle_ms` | poll cycles run, and the last, mean and longest cycle time |
+| `cycle_ms`, `overruns` | the configured poll period, and cycles that took longer than their period |
+| `reads_per_cycle`, `tags_per_cycle`, `tags_polled` | read services and tags of the last cycle, tags read in total |
+| `read_errors`, `tag_errors` | tag reads that failed (quality `bad`; missing tags are not counted), and per tag `{count, error}` for the first 50 tags that failed |
+| `missing`, `missing_tags` | subscribed tags the PLC does not have or will not let be read, and the first 100 of their names |
+| `writes_ok`, `writes_failed` | writes that went through, and writes that failed (refused while disconnected, rejected by the PLC, lost with the link). Writes the server's checks rejected are `write_rejects` |
+| `subscriptions`, `tier1`, `tier2`, `tier3`, `group_fallbacks`, `groups` | see [Tiers and pages](#tiers-and-pages) and [Poll groups](#poll-groups) |
+| `session` | the driver's own connection counters, as `stats()` gives them ([Connection diagnostics](diagnostics.md)); null in mock mode |
+
+The server makes a new driver for each connection, so `session` counts the current connection only (the last one
+while disconnected); the other counters run from the server's start.
+
+### Metrics
+
+`GET /metrics` serves the counters in the Prometheus text exposition format (version 0.0.4), for Prometheus, Grafana
+Agent, Telegraf and the like. Each PLC's series carry a `plc` label with its name in the config, never its address:
+
+```text
+ciplink_plc_connected{plc="PLC1"} 1
+ciplink_plc_poll_cycles_total{plc="PLC1"} 18204
+ciplink_plc_cycle_avg_seconds{plc="PLC1"} 0.0123
+ciplink_plc_writes_total{plc="PLC1",result="failed"} 2
+ciplink_plc_tag_read_errors_total{plc="PLC1",tag="Line1.Motor.Speed"} 4
+```
+
+| metric | type |
+|---|---|
+| `ciplink_server_info{version}` (always 1), `ciplink_server_uptime_seconds`, `ciplink_server_clients` | gauge |
+| `ciplink_server_writes_total`, `_write_rejects_total`, `_momentary_timeouts_total`, `_audit_errors_total` | counter |
+| `ciplink_plc_connected` (1 or 0), `ciplink_plc_state_seconds`, `ciplink_plc_subscriptions`, `ciplink_plc_missing_tags` | gauge |
+| `ciplink_plc_cycle_last_seconds`, `_cycle_avg_seconds`, `_cycle_max_seconds` (none before the first cycle) | gauge |
+| `ciplink_plc_reconnects_total`, `_reloads_total`, `_poll_cycles_total`, `_cycle_overruns_total`, `_tags_polled_total`, `_read_errors_total`, `_group_fallbacks_total` | counter |
+| `ciplink_plc_writes_total{result}` (`ok`, `failed`), `ciplink_plc_tag_read_errors_total{tag}` (the first 50 tags that failed) | counter |
+| `ciplink_session_requests_total`, `_replies_total`, `_errors_total`, `_timeouts_total`, `_rejected_total`, `_bytes_sent_total`, `_bytes_received_total`, `_crc_errors_total`, `_bad_frames_total` | counter |
+| `ciplink_session_rtt_last_seconds`, `_rtt_avg_seconds`, `_rtt_max_seconds`, `ciplink_session_queue_depth` | gauge |
+
+The `ciplink_session_*` series are the driver's [connection diagnostics](diagnostics.md) of the current connection,
+so they start over at each reconnect (Prometheus' `rate()` and `increase()` handle that); mock PLCs have none. With
+a stats token, give it to the scraper as a bearer token:
+
+```yaml
+scrape_configs:
+  - job_name: tagserver
+    authorization: { credentials: change-me-3 }
+    static_configs: [{ targets: ["192.0.2.5:8765"] }]
+```
+
+### Status page
+
+`http://host:8765/status` (add `?token=<stats_token>` when one is set) is a page for technicians: one card per PLC
+with its connection state and how long it has been up or down, the last connection error and when it happened, reconnects, cycle time
+(last, mean, longest), poll cycles, tags read, read errors, writes, the driver's round trip and requests, the
+missing tags and the tags with read errors (each list scrolls in a box of its own), and above them the server's
+version, uptime, clients connected and how many PLCs are connected. It refreshes itself from `/stats` every 2
+seconds; the line under the header says when it last did, or that the server cannot be reached. Every value has a
+fixed place, so nothing moves while it refreshes. The page is one file served by the server, with nothing loaded
+from elsewhere, so it works on a plant network without internet access.
 
 ## Mock mode
 

@@ -357,6 +357,57 @@ fn cycle_stats_and_overruns() {
 }
 
 #[test]
+fn time_in_state_runs_from_the_last_connect_or_loss() {
+    let w = make_worker(&Fake::default(), json!([]));
+    let earlier = Instant::now()
+        .checked_sub(Duration::from_millis(50))
+        .unwrap();
+    *lock(&w.shared().since) = earlier;
+    // down: retries between connecting and disconnected keep the time
+    for state in ["disconnected", "connecting", "disconnected"] {
+        w.shared().set_state(state);
+    }
+    assert_eq!(*lock(&w.shared().since), earlier);
+    assert!(w.worker.state_seconds() >= 0.05);
+    w.shared().set_state("connected"); // up: from now
+    assert!(*lock(&w.shared().since) > earlier);
+}
+
+#[test]
+fn meter_counts_cycles_tags_errors_and_writes() {
+    let fake = Fake::default();
+    {
+        let mut f = fake.lock();
+        f.set("T", Value::DInt(1));
+        f.errors.insert("Bad".into(), other("boom"));
+    }
+    let w = worker_with(&fake, json!([]), json!([]), options(10));
+    w.add_tags(&["T", "Bad", "Gone"], 1);
+    w.worker.start();
+    wait_for(|| w.stats().cycles >= 3);
+    let (tx, rx) = mpsc::channel();
+    w.worker
+        .write("T", Value::DInt(2), Box::new(move |r| tx.send(r).unwrap()));
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().ok);
+    fake.lock().write_error = Some(other("Privilege violation"));
+    let (tx, rx) = mpsc::channel();
+    w.worker
+        .write("T", Value::DInt(3), Box::new(move |r| tx.send(r).unwrap()));
+    assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap().ok);
+    w.worker.stop();
+    let stats = w.stats();
+    assert!(stats.tags_polled >= 3 * 2); // Gone is read once, then skipped as missing
+    assert!(stats.read_errors >= 3);
+    assert_eq!(stats.tag_errors["Bad"].error, "boom");
+    assert_eq!(stats.tag_errors.len(), 1);
+    assert_eq!((stats.writes_ok, stats.writes_failed), (1, 1));
+    let (avg, max) = (stats.avg_cycle_ms.unwrap(), stats.max_cycle_ms.unwrap());
+    assert!(avg <= max);
+    assert_eq!(w.worker.missing(), (vec!["Gone".to_owned()], 1));
+    assert!(stats.session.is_none()); // the fake has no session
+}
+
+#[test]
 fn missing_tags_are_skipped_until_retry_or_reload() {
     let fake = Fake::default();
     fake.lock().set("T", Value::DInt(1));

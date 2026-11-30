@@ -211,6 +211,8 @@ pub struct Shared {
     pub momentary_timeouts: AtomicU64,
     /// Audit log lines that could not be written (and are lost).
     pub audit_errors: AtomicU64,
+    /// When the server was built (its uptime).
+    pub started: std::time::Instant,
 }
 
 impl Shared {

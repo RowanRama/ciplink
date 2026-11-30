@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ciplink::cip::TagResult;
+use ciplink::session::SessionStats;
 use ciplink::{ErrorKind, TagError, Value};
 use futures_util::{SinkExt, StreamExt};
 use indexmap::IndexMap;
@@ -272,6 +273,8 @@ pub struct FakeState {
     pub desc_calls: Vec<Vec<String>>,
     /// A descriptions call with this name fails like a lost reply.
     pub desc_fail: Option<String>,
+    /// The driver's connection diagnostics (None: a driver without a session).
+    pub session: Option<SessionStats>,
 }
 
 impl Default for FakeState {
@@ -295,6 +298,7 @@ impl Default for FakeState {
             descriptions: HashMap::new(),
             desc_calls: Vec::new(),
             desc_fail: None,
+            session: None,
         }
     }
 }
@@ -528,6 +532,10 @@ impl Plc for FakePlc {
         self.0.lock().describes
     }
 
+    fn session_stats(&self) -> Option<SessionStats> {
+        self.0.lock().session.clone()
+    }
+
     fn descriptions(&mut self, tags: &[&str]) -> Result<Vec<Option<String>>, String> {
         let mut s = self.0.lock();
         s.desc_calls
@@ -748,6 +756,21 @@ pub async fn http(
     path: &str,
     headers: &[(&str, &str)],
 ) -> (u16, HashMap<String, String>, Json) {
+    let (status, headers, body) = http_text(addr, method, path, headers).await;
+    (
+        status,
+        headers,
+        serde_json::from_str(&body).unwrap_or(Json::Null),
+    )
+}
+
+/// (status, lowercase headers, body) of an HTTP request.
+pub async fn http_text(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (u16, HashMap<String, String>, String) {
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     for (k, v) in headers {
@@ -772,11 +795,7 @@ pub async fn http(
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_owned()))
         .collect();
-    (
-        status,
-        headers,
-        serde_json::from_str(body).unwrap_or(Json::Null),
-    )
+    (status, headers, body.to_owned())
 }
 
 type Stream =
