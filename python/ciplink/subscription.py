@@ -22,7 +22,7 @@ import asyncio
 import functools
 import weakref
 from collections import namedtuple
-from typing import Callable, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .tag import Tag
 
@@ -184,3 +184,24 @@ class _Session:
     def connection_state(self) -> str:
         """``'closed'``, ``'connected'`` or ``'reconnecting'`` (lost, reconnecting in the background)"""
         return self._core.connection_state
+
+    def stats(self) -> Dict[str, Any]:
+        """
+        The connection diagnostics, as a dict; never waits for I/O.  Times are in seconds, None when there is
+        nothing to report yet.
+
+        ``state`` and ``state_seconds`` (time in that state); ``requests`` and ``replies`` (frames sent and
+        received, the driver's own session and keep-alive frames included); ``errors`` (requests that failed as a
+        whole, not per-tag errors); ``timeouts`` (frames without a reply within the socket timeout); ``rejected``
+        (requests failed without being sent: queue full, past their deadline, while reconnecting); ``reconnects``
+        (background reconnects that succeeded) and ``last_reconnect_cause`` (why the link was last lost);
+        ``last_error`` and ``last_error_time`` (seconds since 1970 UTC, as :func:`time.time`); ``rtt_last``,
+        ``rtt_avg``, ``rtt_max`` (round trip of a request frame); ``queue_depth`` and ``oldest_queued`` (how long the
+        oldest queued request has waited); ``bytes_sent``, ``bytes_received``; Modbus ``crc_errors`` and
+        ``bad_frames``.  See the Diagnostics page of the documentation.
+        """
+        return self._core.stats()
+
+    def reset_stats(self) -> None:
+        """zeroes the counters of :meth:`stats` and forgets the last error and reconnect cause"""
+        self._core.reset_stats()

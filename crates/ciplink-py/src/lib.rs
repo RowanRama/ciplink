@@ -278,7 +278,9 @@ fn pyobj_to_py<'py>(py: Python<'py>, obj: &PyObj) -> PyResult<Bound<'py, PyAny>>
 struct PyLogger;
 
 fn logger_name(target: &str) -> &'static str {
-    if target.starts_with("ciplink::logix") {
+    if target == "ciplink::traffic" {
+        "ciplink.traffic" // the hex dump of `hex_dump=True`
+    } else if target.starts_with("ciplink::logix") {
         "ciplink.logix_driver.LogixDriver"
     } else if target.starts_with("ciplink::slc") {
         "ciplink.slc_driver.SLCDriver"
@@ -797,7 +799,8 @@ fn pairs(names: &[String], values: Vec<Value>) -> Vec<(&str, Value)> {
 impl PySlcDriver {
     #[new]
     #[pyo3(signature = (path, socket_timeout=Some(5.0), connection_size=500, reconnect=true, keep_alive=Some(30.0),
-                        max_queue=None, request_deadline=None))]
+                        max_queue=None, request_deadline=None, hex_dump=false))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         path: &str,
         socket_timeout: Option<f64>,
@@ -806,6 +809,7 @@ impl PySlcDriver {
         keep_alive: Option<f64>,
         max_queue: Option<usize>,
         request_deadline: Option<f64>,
+        hex_dump: bool,
     ) -> PyResult<Self> {
         Ok(PySlcDriver {
             inner: SlcDriver::with_session(
@@ -815,6 +819,7 @@ impl PySlcDriver {
                     session::session_options(reconnect, keep_alive)?,
                     max_queue,
                     request_deadline,
+                    hex_dump,
                 )?,
                 tcp_connector(),
             )
@@ -879,6 +884,16 @@ impl PySlcDriver {
     #[getter]
     fn connection_state(&self, py: Python<'_>) -> &'static str {
         session::state_name(py.detach(|| self.inner.connection_state()))
+    }
+
+    /// The connection diagnostics as a dict (see `ciplink.subscription._Session.stats`). Never waits for I/O.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        session::stats_dict(py, &self.inner.stats())
+    }
+
+    /// Zeroes the counters of `stats` and forgets the last error and reconnect cause.
+    fn reset_stats(&self) {
+        self.inner.reset_stats();
     }
 
     fn open(&self, py: Python<'_>) -> PyResult<bool> {
@@ -1217,7 +1232,8 @@ impl PyLogixDriver {
     #[new]
     #[pyo3(signature = (path, init_tags=true, init_program_tags=true, tag_namespace_filter=String::new(),
                         lazy_tags=false, tag_cache_file=None, socket_timeout=Some(5.0), connection_size=4000,
-                        reconnect=true, keep_alive=Some(30.0), max_queue=None, request_deadline=None))]
+                        reconnect=true, keep_alive=Some(30.0), max_queue=None, request_deadline=None,
+                        hex_dump=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         path: &str,
@@ -1232,6 +1248,7 @@ impl PyLogixDriver {
         keep_alive: Option<f64>,
         max_queue: Option<usize>,
         request_deadline: Option<f64>,
+        hex_dump: bool,
     ) -> PyResult<Self> {
         let options = LogixOptions {
             init_tags,
@@ -1250,6 +1267,7 @@ impl PyLogixDriver {
                     session::session_options(reconnect, keep_alive)?,
                     max_queue,
                     request_deadline,
+                    hex_dump,
                 )?,
                 hook_connector(Arc::clone(&hook)),
             )
@@ -1316,6 +1334,16 @@ impl PyLogixDriver {
     #[getter]
     fn connection_state(&self, py: Python<'_>) -> &'static str {
         session::state_name(py.detach(|| self.inner.connection_state()))
+    }
+
+    /// The connection diagnostics as a dict (see `ciplink.subscription._Session.stats`). Never waits for I/O.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        session::stats_dict(py, &self.inner.stats())
+    }
+
+    /// Zeroes the counters of `stats` and forgets the last error and reconnect cause.
+    fn reset_stats(&self) {
+        self.inner.reset_stats();
     }
 
     /// Installs (or with None removes) the callable that replaces the driver's sends.

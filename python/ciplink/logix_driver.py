@@ -103,7 +103,9 @@ class LogixDriver(CIPDriver, _Session):
     never): after this long without a request, send a small one so the connection is not dropped as idle.
     ``max_queue`` (default None, no limit): most requests waiting in the driver's queue; one more fails at once
     with a :class:`~ciplink.exceptions.CommError`.  ``request_deadline`` (seconds, default None, no limit): a request
-    that waited longer in the queue fails with a CommError without being sent.
+    that waited longer in the queue fails with a CommError without being sent.  ``hex_dump`` (default False): log
+    every request and reply frame as hex at DEBUG level on the ``ciplink.traffic`` logger; see :meth:`stats` for the
+    connection's counters.
     The driver can be shared by threads and asyncio tasks: see :meth:`read_async`, :meth:`write_async`,
     :meth:`subscribe` and :meth:`on_connection`.
 
@@ -128,10 +130,11 @@ class LogixDriver(CIPDriver, _Session):
         keep_alive: Optional[float] = 30.0,
         max_queue: Optional[int] = None,
         request_deadline: Optional[float] = None,
+        hex_dump: bool = False,
         **kwargs,
     ):
         self._init_session()
-        self._session_options = (bool(reconnect), keep_alive, max_queue, request_deadline)
+        self._session_options = (bool(reconnect), keep_alive, max_queue, request_deadline, bool(hex_dump))
         self._init_args = {
             "init_tags": init_tags and not lazy_tags,
             "init_program_tags": init_program_tags,

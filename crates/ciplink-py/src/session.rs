@@ -10,12 +10,12 @@ use std::time::Duration;
 use ciplink::Error;
 use ciplink::cip::TagResult;
 use ciplink::session::{
-    Changes, ConnectionCallback, ConnectionEvent, ConnectionState, SessionOptions,
+    Changes, ConnectionCallback, ConnectionEvent, ConnectionState, SessionOptions, SessionStats,
     SubscribeOptions, Subscription,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyList;
+use pyo3::types::{PyDict, PyList};
 
 use crate::{make_py_err, tag_results, written_results};
 
@@ -40,12 +40,13 @@ pub(crate) fn session_options(
     })
 }
 
-/// `options` with the drivers' `max_queue` (most requests waiting, None: no limit) and `request_deadline`
-/// (seconds a request may wait in the queue, None: no limit) arguments.
+/// `options` with the drivers' `max_queue` (most requests waiting, None: no limit), `request_deadline`
+/// (seconds a request may wait in the queue, None: no limit) and `hex_dump` (log every frame as hex) arguments.
 pub(crate) fn with_limits(
     options: SessionOptions,
     max_queue: Option<usize>,
     request_deadline: Option<f64>,
+    hex_dump: bool,
 ) -> PyResult<SessionOptions> {
     let request_deadline = match request_deadline {
         None => None,
@@ -59,8 +60,42 @@ pub(crate) fn with_limits(
     Ok(SessionOptions {
         max_queue,
         request_deadline,
+        hex_dump,
         ..options
     })
+}
+
+/// A driver's `stats()`: a dict of the [`SessionStats`] fields, times in seconds (None when there is nothing yet),
+/// `last_error_time` in seconds since 1970 UTC.
+pub(crate) fn stats_dict<'py>(py: Python<'py>, s: &SessionStats) -> PyResult<Bound<'py, PyDict>> {
+    let secs = |d: Option<Duration>| d.map(|d| d.as_secs_f64());
+    let d = PyDict::new(py);
+    d.set_item("state", state_name(s.state))?;
+    d.set_item("state_seconds", s.state_duration.as_secs_f64())?;
+    d.set_item("requests", s.requests)?;
+    d.set_item("replies", s.replies)?;
+    d.set_item("errors", s.errors)?;
+    d.set_item("timeouts", s.timeouts)?;
+    d.set_item("rejected", s.rejected)?;
+    d.set_item("reconnects", s.reconnects)?;
+    d.set_item("last_reconnect_cause", s.last_reconnect_cause.as_deref())?;
+    d.set_item("last_error", s.last_error.as_deref())?;
+    d.set_item(
+        "last_error_time",
+        s.last_error_time
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64()),
+    )?;
+    d.set_item("rtt_last", secs(s.rtt_last))?;
+    d.set_item("rtt_avg", secs(s.rtt_avg))?;
+    d.set_item("rtt_max", secs(s.rtt_max))?;
+    d.set_item("queue_depth", s.queue_depth)?;
+    d.set_item("oldest_queued", secs(s.oldest_queued))?;
+    d.set_item("bytes_sent", s.bytes_sent)?;
+    d.set_item("bytes_received", s.bytes_received)?;
+    d.set_item("crc_errors", s.crc_errors)?;
+    d.set_item("bad_frames", s.bad_frames)?;
+    Ok(d)
 }
 
 pub(crate) fn subscribe_options(
