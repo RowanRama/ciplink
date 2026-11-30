@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tag server status</title>
+<style>
+:root {
+  --bg: #f3f4f6; --card: #ffffff; --fg: #1b2230; --muted: #5b6474; --line: #dde1e7;
+  --ok: #1a7f37; --ok-bg: #dcf3e3; --warn: #8a5a00; --warn-bg: #fbefd2; --bad: #b42318; --bad-bg: #fde4e1;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12151b; --card: #1b2029; --fg: #e5e8ee; --muted: #9aa3b2; --line: #2e3542;
+    --ok: #5fd27d; --ok-bg: #173523; --warn: #e9b949; --warn-bg: #3a2e12; --bad: #ff8a7e; --bad-bg: #3d1a17;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1400px; margin: 0 auto; padding: 12px 16px 24px; }
+h1 { font-size: 18px; margin: 0 0 8px; font-weight: 600; }
+.num, .mono { font-variant-numeric: tabular-nums; }
+.mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12.5px; }
+.one { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* the server facts: fixed columns, values clipped, never wrapping */
+.facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr)); gap: 6px 16px; margin: 0 0 8px; }
+.facts div { min-width: 0; }
+.facts dt { color: var(--muted); font-size: 12px; margin: 0; }
+.facts dd { margin: 0; height: 1.45em; }
+/* the banner is always there, one line high: only its text and colour change */
+#banner { height: 2.2rem; line-height: 2.2rem; padding: 0 10px; border-radius: 6px; margin: 0 0 12px;
+  background: var(--card); border: 1px solid var(--line); color: var(--muted); }
+#banner.error { background: var(--bad-bg); border-color: var(--bad); color: var(--bad); font-weight: 600; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 25rem), 1fr)); gap: 12px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+.head { display: flex; align-items: center; gap: 8px; height: 2rem; margin-bottom: 4px; }
+.head h2 { flex: 1 1 auto; min-width: 0; font-size: 16px; margin: 0; }
+.state { flex: 0 0 8.5rem; width: 8.5rem; text-align: center; border-radius: 999px; padding: 2px 0; font-weight: 600;
+  font-size: 12.5px; background: var(--warn-bg); color: var(--warn); }
+.state.connected { background: var(--ok-bg); color: var(--ok); }
+.state.disconnected, .state.stopped { background: var(--bad-bg); color: var(--bad); }
+table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+col.k { width: 42%; }
+th, td { text-align: left; font-weight: normal; padding: 0 0 0 0; height: 1.75rem; border-top: 1px solid var(--line);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
+th { color: var(--muted); padding-right: 8px; }
+td.tall, th.tall { height: auto; padding: 4px 0; vertical-align: top; }
+/* fixed-height boxes: an error message, the missing tags, the failing tags */
+.err { height: 2.9em; overflow: hidden; white-space: normal; overflow-wrap: anywhere; display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.err.on { color: var(--bad); }
+.list { height: 5.5rem; overflow: auto; white-space: normal; border: 1px solid var(--line); border-radius: 4px;
+  padding: 2px 6px; margin-top: 2px; }
+.list div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+<h1>Tag server status</h1>
+<dl class="facts">
+  <div><dt>Version</dt><dd class="one num" id="version">&mdash;</dd></div>
+  <div><dt>Uptime</dt><dd class="one num" id="uptime">&mdash;</dd></div>
+  <div><dt>Clients connected</dt><dd class="one num" id="clients">&mdash;</dd></div>
+  <div><dt>PLCs connected</dt><dd class="one num" id="up">&mdash;</dd></div>
+</dl>
+<div id="banner" class="one">Loading&hellip;</div>
+<div class="cards" id="cards"></div>
+</main>
+<script>
+"use strict";
+const PLCS = [/*PLCS*/];
+const REFRESH_MS = 2000;
+const token = new URLSearchParams(location.search).get("token");
+const headers = token ? { Authorization: "Bearer " + token } : {};
+const DASH = "—";
+
+// [key, label, what it means (the label's tooltip)]
+const ROWS = [
+  ["state_s", "Time in state", "How long the PLC has been in this state"],
+  ["reconnects", "Reconnects", "Reconnect attempts since the server started"],
+  ["cycle", "Cycle last/avg/max", "Poll cycle time in ms: the last one, the mean, the longest"],
+  ["cycles", "Poll cycles", "Poll cycles run since the server started"],
+  ["tags", "Tags total / cycle", "Tags read since the server started / in the last cycle"],
+  ["read_errors", "Read errors", "Tag reads that failed (missing tags not counted)"],
+  ["writes", "Writes ok / failed", "Writes that went through / that failed"],
+  ["rtt", "RTT last/avg/max", "Round trip of a request to the PLC in ms (this connection): last, mean, longest"],
+  ["traffic", "Requests / timeouts", "Requests sent to the PLC / requests without a reply in time (this connection)"],
+  ["last_error_at", "Last error at", "When the connection last failed"],
+];
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+// one card per PLC, built once: refreshes only change text, so nothing moves
+const cards = {};
+for (const name of PLCS) {
+  const card = el("section", "card");
+  const head = el("div", "head");
+  const title = el("h2", "one", name);
+  title.title = name;
+  const state = el("span", "state one", DASH);
+  head.append(title, state);
+  const table = el("table");
+  const cols = el("colgroup");
+  cols.append(el("col", "k"), el("col"));
+  table.append(cols);
+  const cells = { state };
+  const body = el("tbody");
+  for (const [key, label, help] of ROWS) {
+    const tr = el("tr");
+    const td = el("td", "num", DASH);
+    const th = el("th", "", label);
+    th.title = help;
+    tr.append(th, td);
+    body.append(tr);
+    cells[key] = td;
+  }
+  const errRow = el("tr");
+  const errTd = el("td", "tall");
+  errTd.colSpan = 2;
+  cells.last_error = el("div", "err", DASH);
+  errTd.append(el("div", "muted", "Last error"), cells.last_error);
+  errRow.append(errTd);
+  body.append(errRow);
+  for (const [key, label] of [["missing", "Missing tags"], ["failing", "Tags with read errors"]]) {
+    const tr = el("tr");
+    const td = el("td", "tall");
+    td.colSpan = 2;
+    const caption = el("div", "muted one", label);
+    const list = el("div", "list mono");
+    td.append(caption, list);
+    tr.append(td);
+    body.append(tr);
+    cells[key] = { caption, list, label };
+  }
+  table.append(body);
+  card.append(head, table);
+  document.getElementById("cards").append(card);
+  cards[name] = cells;
+}
+
+function duration(s) {
+  if (s === null || s === undefined) return DASH;
+  s = Math.floor(s);
+  const d = Math.floor(s / 86400), h = Math.floor(s / 3600) % 24, m = Math.floor(s / 60) % 60, sec = s % 60;
+  if (d) return `${d} d ${h} h ${m} min`;
+  if (h) return `${h} h ${m} min`;
+  if (m) return `${m} min ${sec} s`;
+  return `${sec} s`;
+}
+const ms = (v) => (v === null || v === undefined ? DASH : Number(v).toFixed(1));
+const secMs = (v) => (v === null || v === undefined ? DASH : (v * 1000).toFixed(1));
+const n = (v) => (v === null || v === undefined ? DASH : String(v));
+function clock(t) {
+  if (!t) return DASH;
+  const d = new Date(t);
+  const ago = duration((Date.now() - t) / 1000);
+  const day = d.toDateString() === new Date().toDateString() ? "" : d.toLocaleDateString() + " ";
+  return `${day}${d.toLocaleTimeString()} (${ago} ago)`;
+}
+
+function fillList(entry, items, count) {
+  const { caption, list, label } = entry;
+  caption.textContent = `${label}: ${count}` + (items.length < count ? ` (first ${items.length} listed)` : "");
+  list.replaceChildren(...(items.length ? items : [el("div", "muted", "none")]).map((x) => {
+    if (typeof x !== "string") return x;
+    const row = el("div", "", x);
+    row.title = x;
+    return row;
+  }));
+}
+
+function render(s) {
+  document.getElementById("version").textContent = s.version || DASH;
+  document.getElementById("uptime").textContent = duration(s.uptime_s);
+  document.getElementById("clients").textContent = n(s.sessions);
+  const names = Object.keys(s.plcs || {});
+  const up = names.filter((p) => s.plcs[p].state === "connected").length;
+  document.getElementById("up").textContent = `${up} of ${names.length}`;
+  for (const name of PLCS) {
+    const p = (s.plcs || {})[name];
+    const c = cards[name];
+    if (!p) continue;
+    c.state.textContent = p.state;
+    c.state.className = "state one " + p.state;
+    c.state_s.textContent = duration(p.state_s);
+    c.reconnects.textContent = n(p.reconnects);
+    c.cycle.textContent = `${ms(p.last_cycle_ms)} / ${ms(p.avg_cycle_ms)} / ${ms(p.max_cycle_ms)} ms`;
+    c.cycles.textContent = n(p.cycles);
+    c.tags.textContent = `${n(p.tags_polled)} / ${n(p.tags_per_cycle)}`;
+    c.read_errors.textContent = n(p.read_errors);
+    c.writes.textContent = `${n(p.writes_ok)} / ${n(p.writes_failed)}`;
+    const q = p.session;
+    c.rtt.textContent = q ? `${secMs(q.rtt_last)} / ${secMs(q.rtt_avg)} / ${secMs(q.rtt_max)} ms` : DASH;
+    c.traffic.textContent = q ? `${q.requests} / ${q.timeouts}` : DASH;
+    c.last_error_at.textContent = clock(p.last_error_ts);
+    c.last_error.textContent = p.last_error || "none";
+    c.last_error.title = p.last_error || "";
+    c.last_error.className = "err" + (p.last_error ? " on" : "");
+    fillList(c.missing, p.missing_tags || [], p.missing || 0);
+    const failing = Object.entries(p.tag_errors || {}).map(([tag, e]) => `${tag}  ×${e.count}  ${e.error}`);
+    fillList(c.failing, failing, failing.length);
+  }
+}
+
+function banner(text, error) {
+  const b = document.getElementById("banner");
+  b.textContent = text;
+  b.title = text;
+  b.className = "one" + (error ? " error" : "");
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("stats", { headers, cache: "no-store" });
+    if (r.status === 401) {
+      banner("This server needs its stats token: open this page as /status?token=...", true);
+    } else if (!r.ok) {
+      banner(`The server answered ${r.status}`, true);
+    } else {
+      render(await r.json());
+      banner(`Updated ${new Date().toLocaleTimeString()}, every ${REFRESH_MS / 1000} s`, false);
+    }
+  } catch (e) {
+    banner("Server not reachable, retrying", true);
+    document.getElementById("banner").title = e.message;
+  }
+  setTimeout(refresh, REFRESH_MS);
+}
+refresh();
+</script>
+</body>
+</html>

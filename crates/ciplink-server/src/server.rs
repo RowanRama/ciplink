@@ -1,4 +1,4 @@
-//! The HTTP side (WebSocket `/ws`, `GET /health`, `/stats`, `/tags`) and the server that ties the hub and the PLC
+//! The HTTP side (WebSocket `/ws`, `GET /health`, `/stats`, `/metrics`, `/status`, `/tags`) and the server that ties the hub and the PLC
 //! workers together.
 
 use std::collections::HashMap;
@@ -25,6 +25,7 @@ use tokio_rustls::server::TlsStream;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::config::{Config, py_repr};
+use crate::diag;
 use crate::hub::{FEATURES, Hub, Msg, Next, Outbox, PROTOCOL, Shared};
 use crate::plc::Factory;
 use crate::rules::Rules;
@@ -83,6 +84,7 @@ pub(crate) fn build(
         write_rejects: AtomicU64::new(0),
         momentary_timeouts: AtomicU64::new(0),
         audit_errors: AtomicU64::new(0),
+        started: std::time::Instant::now(),
     }))
 }
 
@@ -214,6 +216,8 @@ async fn serve_built(
     let app = Router::new()
         .route("/health", get(health))
         .route("/stats", get(stats))
+        .route("/metrics", get(metrics))
+        .route("/status", get(status))
         .route("/tags", get(tags))
         .route("/ws", get(ws))
         .layer(cors)
@@ -402,21 +406,33 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.strip_prefix("Bearer "))
 }
 
-/// With `stats_token` set, only a request carrying it as a Bearer token gets the stats.
-async fn stats(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let shared = &state.shared;
-    if let Some(token) = &shared.config.stats_token {
-        let given = bearer(&headers).unwrap_or_default();
-        if !crate::hub::constant_time_eq(token.as_bytes(), given.as_bytes()) {
-            return detail(StatusCode::UNAUTHORIZED, "invalid token");
-        }
+/// With `stats_token` set, whether the request carries it, as a Bearer token or as `?token=` (for a browser).
+fn stats_allowed(state: &AppState, headers: &HeaderMap, query: &HashMap<String, String>) -> bool {
+    let Some(token) = &state.shared.config.stats_token else {
+        return true;
+    };
+    let given = bearer(headers)
+        .or(query.get("token").map(String::as_str))
+        .unwrap_or_default();
+    crate::hub::constant_time_eq(token.as_bytes(), given.as_bytes())
+}
+
+/// The counters of the server and of each PLC; behind `stats_token` when it is set.
+async fn stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !stats_allowed(&state, &headers, &query) {
+        return detail(StatusCode::UNAUTHORIZED, "invalid token");
     }
+    let shared = &state.shared;
     let plcs: Map<String, Json> = shared
         .workers
         .iter()
         .map(|(name, w)| {
             let stats = w.stats();
-            let mut entry = Map::new();
+            let mut entry = diag::plc_json(w, &stats);
             entry.insert("reads_per_cycle".into(), json!(stats.reads_per_cycle));
             entry.insert("tags_per_cycle".into(), json!(stats.tags_per_cycle));
             entry.insert("last_cycle_ms".into(), json!(stats.last_cycle_ms));
@@ -430,6 +446,8 @@ async fn stats(State(state): State<AppState>, headers: HeaderMap) -> Response {
         })
         .collect();
     axum::Json(json!({
+        "version": diag::VERSION,
+        "uptime_s": (shared.started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "sessions": shared.sessions.load(Ordering::Relaxed),
         "writes": shared.writes.load(Ordering::Relaxed),
         "write_rejects": shared.write_rejects.load(Ordering::Relaxed),
@@ -438,6 +456,46 @@ async fn stats(State(state): State<AppState>, headers: HeaderMap) -> Response {
         "plcs": plcs,
     }))
     .into_response()
+}
+
+/// The counters in the Prometheus text format; behind `stats_token` like `/stats`.
+async fn metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !stats_allowed(&state, &headers, &query) {
+        return detail(StatusCode::UNAUTHORIZED, "invalid token");
+    }
+    (
+        [(header::CONTENT_TYPE, diag::METRICS_CONTENT_TYPE)],
+        diag::metrics(&state.shared),
+    )
+        .into_response()
+}
+
+/// The status page for technicians (it polls `/stats`); behind `stats_token` like `/stats`, given as `?token=`.
+async fn status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !stats_allowed(&state, &headers, &query) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "This server needs its stats token: open /status?token=<stats_token>\n",
+        )
+            .into_response();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        diag::status_page(&state.shared),
+    )
+        .into_response()
 }
 
 async fn tags(

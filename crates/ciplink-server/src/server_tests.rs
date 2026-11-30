@@ -6,9 +6,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ciplink::Value;
+use ciplink::session::{ConnectionState, SessionStats};
 use serde_json::{Value as Json, json};
 
 use crate::config::load_config;
@@ -1111,6 +1112,373 @@ async fn stats_groups_and_write_counters() {
     let group = &stats["plcs"]["PLC1"]["groups"]["fast"];
     assert_eq!(group["rate_ms"], 10);
     assert!(group.get("last_period_ms").is_some());
+}
+
+// ------------------------------------------------------------------------------------------------ diagnostics
+
+/// What the fake driver reports as its connection diagnostics.
+fn session_stats() -> SessionStats {
+    SessionStats {
+        state: ConnectionState::Connected,
+        state_duration: Duration::from_secs(5),
+        requests: 10,
+        replies: 9,
+        errors: 1,
+        timeouts: 1,
+        rejected: 0,
+        reconnects: 0,
+        last_reconnect_cause: None,
+        last_error: Some("socket timed out".into()),
+        last_error_time: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+        rtt_last: Some(Duration::from_millis(2)),
+        rtt_avg: Some(Duration::from_millis(3)),
+        rtt_max: Some(Duration::from_millis(8)),
+        queue_depth: 0,
+        oldest_queued: None,
+        bytes_sent: 400,
+        bytes_received: 900,
+        crc_errors: 0,
+        bad_frames: 0,
+    }
+}
+
+/// A sample of the Prometheus text format: (name, labels, value).
+type Sample = (String, Vec<(String, String)>, f64);
+
+fn metric_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().enumerate().all(|(i, c)| {
+            c == '_' || c == ':' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
+        })
+}
+
+/// `a="x",b="y\"z"` as pairs, escapes undone; panics on anything malformed.
+fn parse_labels(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (name, after) = rest.split_once("=\"").expect("label without =\"");
+        assert!(
+            metric_name(name) && !name.contains(':'),
+            "bad label name {name}"
+        );
+        let mut value = String::new();
+        let mut chars = after.char_indices();
+        let end = loop {
+            let (i, c) = chars.next().expect("unterminated label value");
+            match c {
+                '\\' => value.push(match chars.next().expect("dangling escape").1 {
+                    'n' => '\n',
+                    '\\' => '\\',
+                    '"' => '"',
+                    other => panic!("bad escape \\{other}"),
+                }),
+                '"' => break i,
+                c => value.push(c),
+            }
+        };
+        out.push((name.to_owned(), value));
+        rest = &after[end + 1..];
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',').expect("labels not separated by ,");
+        }
+    }
+    out
+}
+
+/// Parses the text exposition format line by line: each family has one HELP and one TYPE (counter or gauge) before
+/// its samples, its samples are together, a counter's name ends in `_total`, and every sample line is
+/// `name{labels} value` with a number for the value.
+fn parse_metrics(text: &str) -> Vec<Sample> {
+    let mut helped = std::collections::HashSet::new();
+    let mut typed: HashMap<String, String> = HashMap::new();
+    let mut current: Option<String> = None;
+    let mut samples = Vec::new();
+    assert!(text.ends_with('\n'));
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let (name, help) = rest.split_once(' ').unwrap();
+            assert!(metric_name(name) && !help.trim().is_empty(), "{line}");
+            assert!(helped.insert(name.to_owned()), "HELP twice: {line}");
+        } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let (name, kind) = rest.split_once(' ').unwrap();
+            assert!(helped.contains(name), "TYPE before HELP: {line}");
+            assert!(["counter", "gauge"].contains(&kind), "{line}");
+            assert!(
+                kind != "counter" || name.ends_with("_total"),
+                "counter not _total: {line}"
+            );
+            assert!(
+                typed.insert(name.to_owned(), kind.to_owned()).is_none(),
+                "TYPE twice: {line}"
+            );
+            current = Some(name.to_owned());
+        } else {
+            assert!(!line.is_empty() && !line.starts_with('#'), "{line:?}");
+            let (series, value) = line.rsplit_once(' ').unwrap();
+            let value: f64 = match value {
+                "+Inf" => f64::INFINITY,
+                "-Inf" => f64::NEG_INFINITY,
+                v => v.parse().unwrap_or_else(|_| panic!("bad value: {line}")),
+            };
+            let (name, labels) = match series.split_once('{') {
+                Some((name, rest)) => (name, parse_labels(rest.strip_suffix('}').unwrap())),
+                None => (series, Vec::new()),
+            };
+            assert_eq!(
+                current.as_deref(),
+                Some(name),
+                "sample outside its family: {line}"
+            );
+            if typed[name] == "counter" {
+                assert!(value >= 0.0, "{line}");
+            }
+            samples.push((name.to_owned(), labels, value));
+        }
+    }
+    samples
+}
+
+/// The value of the sample with this name and exactly these labels.
+fn sample(samples: &[Sample], name: &str, labels: &[(&str, &str)]) -> Option<f64> {
+    samples
+        .iter()
+        .find(|(n, l, _)| {
+            n == name
+                && l.len() == labels.len()
+                && labels
+                    .iter()
+                    .all(|(k, v)| l.iter().any(|(lk, lv)| lk == k && lv == v))
+        })
+        .map(|s| s.2)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_in_the_prometheus_text_format() {
+    let server = Make {
+        names: &["PLC1", "PLC2"],
+        extra: WRITABLE,
+        ..make()
+    }
+    .start(|f| {
+        let mut a = f["PLC1"].lock();
+        a.set("Speed", Value::DInt(3));
+        a.set("SpeedSP", Value::DInt(0));
+        a.errors.insert("Bad".into(), other("boom"));
+        a.session = Some(session_stats());
+        f["PLC2"].lock().fail = true;
+    });
+    let mut ws = server.ws().await;
+    ws.hello("s3cret").await;
+    ws.send(json!({"op": "sub", "id": 1, "tags": ["PLC1/Speed", "PLC1/Bad", "PLC1/Nope"]}))
+        .await;
+    ws.until(is_values).await;
+    server.connected("PLC1").await;
+    assert_eq!(ws.write(2, "PLC1/SpeedSP", json!(5)).await["ok"], true);
+    server
+        .wait_get("/stats", |s| {
+            let a = &s["plcs"]["PLC1"];
+            a["read_errors"].as_u64() >= Some(1)
+                && a["missing"] == 1
+                && !s["plcs"]["PLC2"]["last_error"].is_null()
+        })
+        .await;
+
+    let (status, headers, text) =
+        crate::testing::http_text(server.handle.addr(), "GET", "/metrics", &[]).await;
+    assert_eq!(status, 200);
+    assert!(headers["content-type"].starts_with("text/plain; version=0.0.4"));
+    let samples = parse_metrics(&text);
+    let a = [("plc", "PLC1")];
+    let b = [("plc", "PLC2")];
+    assert_eq!(sample(&samples, "ciplink_plc_connected", &a), Some(1.0));
+    assert_eq!(sample(&samples, "ciplink_plc_connected", &b), Some(0.0));
+    assert!(sample(&samples, "ciplink_plc_poll_cycles_total", &a).unwrap() >= 1.0);
+    assert!(sample(&samples, "ciplink_plc_cycle_max_seconds", &a).is_some());
+    assert_eq!(sample(&samples, "ciplink_plc_cycle_last_seconds", &b), None); // never polled
+    assert!(
+        sample(
+            &samples,
+            "ciplink_plc_tag_read_errors_total",
+            &[("plc", "PLC1"), ("tag", "Bad")]
+        )
+        .unwrap()
+            >= 1.0
+    );
+    assert_eq!(sample(&samples, "ciplink_plc_missing_tags", &a), Some(1.0));
+    let ok = [("plc", "PLC1"), ("result", "ok")];
+    assert_eq!(sample(&samples, "ciplink_plc_writes_total", &ok), Some(1.0));
+    assert_eq!(
+        sample(&samples, "ciplink_session_requests_total", &a),
+        Some(10.0)
+    );
+    assert_eq!(
+        sample(&samples, "ciplink_session_rtt_max_seconds", &a),
+        Some(0.008)
+    );
+    assert_eq!(sample(&samples, "ciplink_session_requests_total", &b), None); // no driver session
+    assert_eq!(sample(&samples, "ciplink_server_clients", &[]), Some(1.0));
+    assert_eq!(
+        sample(
+            &samples,
+            "ciplink_server_info",
+            &[("version", crate::diag::VERSION)]
+        ),
+        Some(1.0)
+    );
+    // PLCs are labelled by their config name, never their address
+    assert!(!text.contains("192.0.2"));
+    for (_, labels, _) in &samples {
+        for (k, v) in labels {
+            assert!(k != "plc" || v == "PLC1" || v == "PLC2");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_diagnostics_per_plc() {
+    let server = Make {
+        extra: WRITABLE,
+        ..make()
+    }
+    .start(|f| {
+        let mut f = f["PLC1"].lock();
+        f.set("Speed", Value::DInt(3));
+        for i in 0..60 {
+            f.errors.insert(format!("E{i}"), other("boom"));
+        }
+        f.session = Some(session_stats());
+    });
+    let mut tags = vec![json!("Speed")];
+    tags.extend((0..60).map(|i| json!(format!("E{i}"))));
+    tags.extend((0..101).map(|i| json!(format!("M{i:03}"))));
+    let mut ws = server.ws().await;
+    ws.hello("s3cret").await;
+    ws.send(json!({"op": "sub", "id": 1, "tags": tags})).await;
+    let stats = server
+        .wait_get("/stats", |s| {
+            s["plcs"]["PLC1"]["cycles"].as_u64() >= Some(2) && s["plcs"]["PLC1"]["missing"] == 101
+        })
+        .await;
+    assert_eq!(stats["version"], crate::diag::VERSION);
+    assert!(stats["uptime_s"].is_f64());
+    let plc = &stats["plcs"]["PLC1"];
+    assert_eq!(plc["state"], "connected");
+    assert!(plc["state_s"].is_number());
+    let (avg, max) = (
+        plc["avg_cycle_ms"].as_f64().unwrap(),
+        plc["max_cycle_ms"].as_f64().unwrap(),
+    );
+    assert!(avg <= max);
+    assert!(plc["tags_polled"].as_u64().unwrap() >= 162);
+    assert!(plc["read_errors"].as_u64().unwrap() >= 60);
+    // bounded: the first 50 failing tags one by one, all of them in the total
+    let errors = plc["tag_errors"].as_object().unwrap();
+    assert_eq!(errors.len(), crate::worker::MAX_TAG_ERRORS);
+    assert_eq!(errors["E0"]["error"], "boom");
+    assert!(errors["E0"]["count"].as_u64().unwrap() >= 1);
+    let missing = plc["missing_tags"].as_array().unwrap();
+    assert_eq!(missing.len(), crate::worker::MAX_MISSING_LISTED);
+    assert_eq!(
+        (&missing[0], &missing[99]),
+        (&json!("M000"), &json!("M099"))
+    );
+    assert_eq!(
+        (&plc["session"]["requests"], &plc["session"]["state"]),
+        (&json!(10), &json!("connected"))
+    );
+    assert_eq!(plc["session"]["rtt_max"], 0.008);
+    assert_eq!(plc["session"]["last_error_time"], 1_700_000_000.0);
+    assert_eq!(
+        json!([plc["last_error"], plc["writes_ok"], plc["writes_failed"]]),
+        json!([null, 0, 0])
+    );
+
+    // connected -> disconnected: the error and its time; a write refused counts as failed
+    server.fake().fail = true;
+    let stats = server
+        .wait_get("/stats", |s| {
+            s["plcs"]["PLC1"]["state"] != "connected" && !s["plcs"]["PLC1"]["last_error"].is_null()
+        })
+        .await;
+    let plc = &stats["plcs"]["PLC1"];
+    assert!(
+        plc["last_error"]
+            .as_str()
+            .unwrap()
+            .starts_with("fake: connection")
+    );
+    assert!(plc["last_error_ts"].as_i64().unwrap() > 0);
+    ws.until(|m| m["op"] == "status" && m["plcs"]["PLC1"] != "connected")
+        .await;
+    let ack = ws.write(2, "SpeedSP", json!(1)).await;
+    assert_eq!(ack["kind"], "refused");
+    // -> reconnected
+    server.fake().fail = false;
+    let stats = server
+        .wait_get("/stats", |s| s["plcs"]["PLC1"]["state"] == "connected")
+        .await;
+    let plc = &stats["plcs"]["PLC1"];
+    assert!(plc["reconnects"].as_u64().unwrap() >= 1);
+    assert_eq!(plc["writes_failed"], 1);
+    assert!(!plc["last_error"].is_null()); // the last error stays after the reconnect
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_and_status_need_the_stats_token() {
+    let server = Make {
+        server: "grace_s = 0
+stats_token = \"st\"",
+        ..make()
+    }
+    .start(|_| {});
+    let addr = server.handle.addr();
+    let get = |path: &'static str, headers: &'static [(&'static str, &'static str)]| async move {
+        crate::testing::http_text(addr, "GET", path, headers).await
+    };
+    let bearer = &[("Authorization", "Bearer st")];
+    for path in ["/metrics", "/status", "/stats"] {
+        assert_eq!(get(path, &[]).await.0, 401, "{path}");
+        assert_eq!(
+            get(path, &[("Authorization", "Bearer s3cret")]).await.0,
+            401
+        ); // a client token is not it
+        assert_eq!(get(path, bearer).await.0, 200, "{path}");
+    }
+    // a browser gives it in the URL
+    assert_eq!(get("/status?token=nope", &[]).await.0, 401);
+    let (status, headers, _) = get("/status?token=st", &[]).await;
+    assert_eq!(
+        (status, headers["content-type"].as_str()),
+        (200, "text/html; charset=utf-8")
+    );
+    assert_eq!(get("/stats?token=st", &[]).await.0, 200);
+    assert_eq!(get("/metrics?token=st", &[]).await.0, 200);
+    let (_, headers, body) = get("/status", &[]).await;
+    assert!(headers["content-type"].starts_with("text/plain"));
+    assert!(body.contains("/status?token="));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_page_is_one_self_contained_file() {
+    let server = Make {
+        names: &["PLC1", "Line2"],
+        ..make()
+    }
+    .start(|_| {});
+    let (status, headers, page) =
+        crate::testing::http_text(server.handle.addr(), "GET", "/status", &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(page.starts_with("<!doctype html>"));
+    // the PLCs are in the page, so it lays out before the first refresh; it polls /stats
+    assert!(page.contains(r#"const PLCS = ["PLC1","Line2"];"#));
+    assert!(page.contains(r#"fetch("stats""#));
+    // nothing loaded from elsewhere
+    for external in ["http://", "https://", " src=", "<link", "@import", "url("] {
+        assert!(!page.contains(external), "{external}");
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ test_decorators.py
