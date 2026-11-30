@@ -5,9 +5,9 @@
 //!
 //! Python runs tools/diff/py_runner.py with `uv run --no-project --isolated --python 3.12` (or the interpreter
 //! named by `CIPLINK_DIFF_PYTHON`) against a simulator served over TCP; Rust uses the in-memory connector. The
-//! test is skipped, with a message, when neither can be started. `CIPLINK_DIFF_ONLY=substring` runs only the
-//! scenarios whose name contains it. Both sides' frames and results are written to
-//! `target/tmp/differential/<scenario>.json`.
+//! test is skipped, with a message, when neither can be started (it fails instead when `CIPLINK_DIFF_REQUIRED=1`,
+//! as in CI). `CIPLINK_DIFF_ONLY=substring` runs only the scenarios whose name contains it. Both sides' frames
+//! and results are written to `target/tmp/differential/<scenario>.json`.
 #![allow(clippy::unwrap_used)]
 
 use std::fmt::Write as _;
@@ -70,6 +70,9 @@ impl Python {
             .spawn();
         let mut child = match child {
             Ok(child) => child,
+            Err(e) if std::env::var("CIPLINK_DIFF_REQUIRED").as_deref() == Ok("1") => {
+                panic!("cannot start the reference Python ({e}) and CIPLINK_DIFF_REQUIRED=1")
+            }
             Err(e) => {
                 eprintln!("differential: skipped, cannot start the reference Python ({e})");
                 return None;

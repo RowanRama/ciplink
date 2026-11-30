@@ -5,6 +5,7 @@
 #   bindings/cpp/build_and_test.sh                  debug build, compiled with $CXX (default g++)
 #   PROFILE=release bindings/cpp/build_and_test.sh
 #   BUILD=cmake bindings/cpp/build_and_test.sh      compiled through CMakeLists.txt (e.g. MSVC on Windows)
+#   SANITIZE=1 bindings/cpp/build_and_test.sh       the C++ code under AddressSanitizer and UBSan (g++ or clang, Linux)
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -12,6 +13,11 @@ repo="$(cd "$here/../.." && pwd)"
 profile="${PROFILE:-debug}"
 build="${BUILD:-cxx}"
 cxx="${CXX:-g++}"
+sanitize=()
+if [ "${SANITIZE:-}" = 1 ]; then
+    sanitize=(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
+fi
 out="$here/build"
 mkdir -p "$out"
 
@@ -39,7 +45,7 @@ if [ "$build" = cmake ]; then
 else
     inc=(-I "$here/include" -I "$repo/crates/ciplink-ffi/include")
     for src in tests/test_ciplink examples/example; do
-        "$cxx" -std=c++17 -Wall -Wextra -O1 "${inc[@]}" "$here/$src.cpp" -L "$target" -lciplink \
+        "$cxx" -std=c++17 -Wall -Wextra -O1 ${sanitize[@]+"${sanitize[@]}"} "${inc[@]}" "$here/$src.cpp" -L "$target" -lciplink \
             -Wl,-rpath,"$target" -o "$out/$(basename "$src")$exe"
     done
     if [ -n "$exe" ]; then cp "$target/ciplink.dll" "$out/"; fi

@@ -97,7 +97,7 @@ checkout never shadows the installed package when the tests run from the root.
 
 ### Toolchain
 
-- Rust 1.85 or newer (edition 2024) with `rustfmt` and `clippy`.  On Windows, either the MSVC toolchain, or the GNU
+- Rust 1.88 or newer (edition 2024) with `rustfmt` and `clippy`.  On Windows, either the MSVC toolchain, or the GNU
   toolchain with a MinGW-w64 distribution (`dlltool`, `as` and `g++`) on `PATH`.
 - [uv](https://docs.astral.sh/uv/) for the Python environments (and `uvx maturin`), Python 3.9 or newer (the commands
   below use 3.12).
@@ -155,12 +155,15 @@ for the wire behaviour:
 - `tools/fixtures/gen_*.py` run the reference and write what it sends and returns as JSON fixtures in
   `crates/ciplink/tests/fixtures` (and the tables in `crates/ciplink/src/tables.rs` and `logix/bundle_data.rs`).
   The Rust tests must reproduce them exactly.  Regenerate one with
-  `uv run --no-project --isolated -p 3.12 python tools/fixtures/gen_codec.py`, run `cargo fmt --all` for the `.rs`
-  outputs, and check with `git diff` that only what you meant to change did change.
+  `uv run --no-project --isolated -p 3.12 --with pytest python tools/fixtures/gen_codec.py` and run `cargo fmt --all`
+  for the `.rs` outputs, or all of them with `tools/fixtures/gen_all.py` (which runs `cargo fmt` too), and check with
+  `git diff --text` that only what you meant to change did change (`.gitattributes` hides the JSON fixtures from a
+  plain `git diff`).
 - `tools/diff/gen_scenarios.py` writes `tools/diff/scenarios.json`.  `crates/ciplink-sim/tests/differential.rs` runs
   each scenario with the reference (`tools/diff/py_runner.py`, started with `uv`, or the interpreter named by
   `CIPLINK_DIFF_PYTHON`) and with the Rust driver against identical simulators, and requires byte-identical request
-  frames and identical results.  `CIPLINK_DIFF_ONLY=<substring>` runs a subset.
+  frames and identical results.  `CIPLINK_DIFF_ONLY=<substring>` runs a subset.  The test is skipped when the
+  reference cannot be started, unless `CIPLINK_DIFF_REQUIRED=1` (set in CI) makes that a failure.
 - `tools/sim/check_python_against_sim.py --reference` and `tools/sim/run_online_tests.py --reference` run the
   simulator checks with the reference instead of the installed package.
 
@@ -170,8 +173,14 @@ Do not change the reference driver to make a test pass: it records the behaviour
 
 `.github/workflows/ci.yml` runs on every push and pull request: `cargo fmt --check`, clippy with `-D warnings` and
 `cargo test --workspace` on Linux, Windows (MSVC) and macOS; the Python suites against a `maturin develop` build on
-Python 3.9 and 3.13 (Linux and Windows); the C++ suite with g++ on Linux and with MSVC through CMake on Windows; and
-`dotnet test` on Linux and Windows.  Every job runs against `ciplink-sim`.
+Python 3.9 and 3.13 (Linux and Windows, and 3.13 on macOS); the C++ suite with g++ on Linux (also under
+AddressSanitizer and UBSan, `SANITIZE=1`) and with MSVC through CMake on Windows; and `dotnet test` on Linux and
+Windows.  Every job runs against `ciplink-sim`.  It also checks what must not drift:
+
+- `msrv`: `cargo check` with the `rust-version` of `Cargo.toml` (1.88).
+- `generated`: `tools/reference/ciplink_ref` is still the `ciplink` package of the `v0.2.0` tag
+  (`git diff --exit-code v0.2.0:ciplink HEAD:tools/reference/ciplink_ref`), the reference driver's tests pass,
+  `tools/fixtures/gen_all.py` reproduces the committed fixtures and tables, and cbindgen reproduces `ciplink.h`.
 
 ### Releasing
 
