@@ -18,8 +18,10 @@ use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json, json};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::config::{Config, py_repr};
@@ -91,9 +93,97 @@ pub async fn serve(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
+    let tls = tls_acceptor(&config)?;
     let (tx, rx) = mpsc::unbounded_channel();
     let shared = build(config, factory, &tx)?;
-    serve_built(shared, tx, rx, listener, shutdown).await
+    serve_built(shared, tx, rx, listener, tls, shutdown).await
+}
+
+/// The TLS acceptor of the config's `tls_cert` and `tls_key`, None without them.
+fn tls_acceptor(config: &Config) -> Result<Option<TlsAcceptor>, String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) else {
+        return Ok(None);
+    };
+    let certs = CertificateDer::pem_file_iter(cert)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|e| format!("{}: {e}", cert.display()))?;
+    if certs.is_empty() {
+        return Err(format!("{}: no certificate in it", cert.display()));
+    }
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{}: {e}", key.display()))?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .and_then(|b| b.with_no_client_auth().with_single_cert(certs, key))
+        .map_err(|e| format!("server.tls_cert: {e}"))?;
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Some(TlsAcceptor::from(Arc::new(tls))))
+}
+
+/// A listener that hands out TLS connections, handshaken on tasks of their own so a slow client holds up no one.
+struct TlsListener {
+    incoming: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    addr: Option<SocketAddr>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl TlsListener {
+    fn new(listener: TcpListener, acceptor: TlsAcceptor, handshake: Duration) -> Self {
+        let addr = listener.local_addr().ok();
+        let (tx, incoming) = mpsc::channel(64);
+        let accept = tokio::spawn(async move {
+            loop {
+                let (tcp, peer) = match listener.accept().await {
+                    Ok(connection) => connection,
+                    Err(err) => {
+                        log::debug!("accept: {err}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let (acceptor, tx) = (acceptor.clone(), tx.clone());
+                tokio::spawn(async move {
+                    match tokio::time::timeout(handshake, acceptor.accept(tcp)).await {
+                        Ok(Ok(tls)) => {
+                            let _ = tx.send((tls, peer)).await;
+                        }
+                        Ok(Err(err)) => log::debug!("TLS handshake with {peer}: {err}"),
+                        Err(_) => log::debug!("TLS handshake with {peer} timed out"),
+                    }
+                });
+            }
+        });
+        TlsListener {
+            incoming,
+            addr,
+            accept,
+        }
+    }
+}
+
+impl Drop for TlsListener {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.incoming.recv().await {
+            Some(connection) => connection,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.addr
+            .ok_or_else(|| std::io::Error::other("no local address"))
+    }
 }
 
 async fn serve_built(
@@ -101,8 +191,10 @@ async fn serve_built(
     tx: mpsc::UnboundedSender<Msg>,
     rx: mpsc::UnboundedReceiver<Msg>,
     listener: TcpListener,
+    tls: Option<TlsAcceptor>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
+    let handshake = ms(shared.config.hello_timeout_ms);
     let hub = Hub::new(Arc::clone(&shared), tx.clone());
     let hub_task = tokio::spawn(hub.run(rx));
 
@@ -125,13 +217,24 @@ async fn serve_built(
         .route("/ws", get(ws))
         .layer(cors)
         .with_state(state);
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            let _ = closing_tx.send(true); // the WebSockets close, so the graceful shutdown can finish
-        })
-        .await
-        .map_err(|e| e.to_string());
+    let signal = async move {
+        shutdown.await;
+        let _ = closing_tx.send(true); // the WebSockets close, so the graceful shutdown can finish
+    };
+    let result = match tls {
+        Some(acceptor) => {
+            let listener = TlsListener::new(listener, acceptor, handshake);
+            axum::serve(listener, app)
+                .with_graceful_shutdown(signal)
+                .await
+        }
+        None => {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(signal)
+                .await
+        }
+    }
+    .map_err(|e| e.to_string());
     let (done_tx, done_rx) = oneshot::channel();
     if tx.send(Msg::Stop(done_tx)).is_ok() {
         let _ = done_rx.await;
@@ -146,7 +249,12 @@ pub async fn run(config: Config, factory: Factory) -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot listen on {}:{}: {e}", config.host, config.port))?;
     log::info!(
-        "serving on http://{}",
+        "serving on {}://{}",
+        if config.tls_cert.is_some() {
+            "https"
+        } else {
+            "http"
+        },
         listener
             .local_addr()
             .map_or_else(|_| "?".into(), |a| a.to_string())
@@ -171,6 +279,7 @@ impl ServerHandle {
     pub fn start(config: Config, factory: Factory) -> Result<Self, String> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let tls = tls_acceptor(&config)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = build(config, factory, &tx)?;
         let server = Arc::clone(&shared);
@@ -192,7 +301,7 @@ impl ServerHandle {
                         }
                     };
                     let _ = ready_tx.send(listener.local_addr().map_err(|e| e.to_string()));
-                    serve_built(server, tx, rx, listener, async {
+                    serve_built(server, tx, rx, listener, tls, async {
                         let _ = stop_rx.await;
                     })
                     .await

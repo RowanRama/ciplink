@@ -117,6 +117,8 @@ max_sessions = 100            # WebSockets open at once
 max_subs_per_session = 100    # subscriptions per WebSocket
 max_tags_per_sub = 10000      # tags per subscription
 max_writes_per_session = 32   # writes of one WebSocket waiting for the PLC
+# tls_cert = "server.pem"     # optional: serve HTTPS and wss:// (see TLS)
+# tls_key = "server-key.pem"
 
 [plc.PLC1]
 path = "192.168.1.10"                # a ciplink/pycomm3 path, e.g. "10.0.0.5/1/3"
@@ -376,7 +378,7 @@ one tree per PLC with qualified names. `--format names` writes the 0.2 union `ty
 
 ## Protocol (v1)
 
-JSON messages over `ws://host:port/ws`. Every 0.3 addition is optional, so 0.2 clients keep working.
+JSON messages over `ws://host:port/ws` (`wss://` with TLS). Every 0.3 addition is optional, so 0.2 clients keep working.
 
 | op | dir | fields |
 |---|---|---|
@@ -444,6 +446,23 @@ whatever the cost (if it fits a packet). Never grouped: bit access, element coun
 BOOL arrays, and AOIs that cannot be read whole. If a struct read fails, its members are read one by one
 in the same cycle, and the struct is tried whole again after 60 s or a reload (`group_fallbacks`).
 `planner = false` turns it off.
+
+## TLS
+
+Plain HTTP and `ws://` are the default. With a certificate the server serves HTTPS and `wss://` on the same
+port instead (TLS 1.3, plain connections are refused):
+
+```toml
+[server]
+host = "0.0.0.0"
+tls_cert = "certs/server.pem"      # PEM certificate chain, the server's certificate first
+tls_key = "certs/server-key.pem"   # PEM private key (PKCS#8, PKCS#1 or SEC1)
+```
+
+Both are needed, and a file that cannot be read stops the server at startup. Clients then connect to
+`wss://host:port/ws` and fetch `https://host:port/tags`; the certificate must be one the browser trusts for that
+host name (your CA's, or a public one behind a DNS name). The key file is read at startup only: restart the
+server after renewing the certificate. A client gets `hello_timeout_ms` for its TLS handshake too.
 
 ## Limits
 

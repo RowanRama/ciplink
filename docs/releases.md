@@ -13,6 +13,8 @@
   connection (`busy`), and a connection flooding the server is closed with 1008.  A page learns only tags the
   PLC has, and the PLC thread runs at most four queued writes between packets, so writes never stop the
   polling.  See [The tag server](server.md#limits).
+- :sparkles: `ciplink-server` serves HTTPS and `wss://` when `[server]` names a `tls_cert` and `tls_key` (PEM);
+  plain HTTP stays the default.  See [The tag server](server.md#tls).
 
 ## ciplink 0.3.7
 

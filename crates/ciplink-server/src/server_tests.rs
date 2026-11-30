@@ -1630,3 +1630,90 @@ async fn a_client_that_does_not_read_is_dropped_after_send_timeout_ms() {
     }
     server.wait_get("/stats", |s| s["sessions"] == 0).await;
 }
+
+// ------------------------------------------------------------------------------------------------ TLS
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tls_serves_wss_and_https() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = Arc::new(TempDir::new());
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    std::fs::write(dir.path().join("cert.pem"), cert.cert.pem()).unwrap();
+    std::fs::write(dir.path().join("key.pem"), cert.key_pair.serialize_pem()).unwrap();
+    let server = Make {
+        server: "grace_s = 0\ntls_cert = \"cert.pem\"\ntls_key = \"key.pem\"",
+        ..make()
+    }
+    .start_in(dir, |_| {});
+    let addr = server.handle.addr();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+    let tls = || async {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        connector.connect(name, tcp).await.unwrap()
+    };
+
+    // wss
+    let (mut ws, _) = tokio_tungstenite::client_async("wss://localhost/ws", tls().await)
+        .await
+        .unwrap();
+    ws.send(Message::text(
+        json!({"op": "hello", "v": 1, "token": "view"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let welcome = loop {
+        if let Some(Ok(Message::Text(text))) = ws.next().await {
+            break serde_json::from_str::<Json>(&text).unwrap();
+        }
+    };
+    assert_eq!(welcome["op"], "welcome");
+
+    // https
+    let mut stream = tls().await;
+    stream
+        .write_all(b"GET /stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap_or_default();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+
+    // plain ws:// gets nothing
+    assert!(
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn a_bad_tls_certificate_stops_the_start() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("cert.pem"), "not a certificate").unwrap();
+    std::fs::write(dir.path().join("key.pem"), "not a key").unwrap();
+    let path = dir.path().join("tagserver.toml");
+    std::fs::write(
+        &path,
+        "[server]\nport = 0\naudit_log = \"\"\npages_file = \"\"\ntls_cert = \"cert.pem\"\ntls_key = \"key.pem\"\n",
+    )
+    .unwrap();
+    let config = load_config(&path).unwrap();
+    let err = ServerHandle::start(config, crate::factory(false))
+        .err()
+        .unwrap();
+    assert!(err.contains("cert.pem"), "{err}");
+}
