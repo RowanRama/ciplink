@@ -54,20 +54,23 @@ impl TcpTransport {
     }
 }
 
-/// A TCP connection to `host:port` (IPv4) within `timeout`, with no delay and TCP keep-alive.
+/// A TCP connection to `host:port` (IPv4) within `timeout`, with no delay and TCP keep-alive. A failure is a
+/// CommError `Failed to open socket to host:port: <the OS error>`.
 pub(crate) fn tcp_stream(host: &str, port: u16, timeout: Option<Duration>) -> Result<TcpStream> {
-    let fail = || Error::comm(format!("Failed to open socket to {host}:{port}"));
+    let fail = |e: &dyn std::fmt::Display| {
+        Error::comm(format!("Failed to open socket to {host}:{port}: {e}"))
+    };
     let addr = (host, port)
         .to_socket_addrs()
-        .map_err(|_| fail())?
+        .map_err(|e| fail(&e))?
         .find(|a| a.is_ipv4())
-        .ok_or_else(fail)?;
+        .ok_or_else(|| fail(&"no IPv4 address"))?;
     let stream = match timeout {
         Some(t) => TcpStream::connect_timeout(&addr, t),
         None => TcpStream::connect(addr),
     }
-    .map_err(|_| fail())?;
-    stream.set_nodelay(true).map_err(|_| fail())?;
+    .map_err(|e| fail(&e))?;
+    stream.set_nodelay(true).map_err(|e| fail(&e))?;
     // finds a dead peer while idle (about a minute with the OS's probe count); not a reason to fail
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(KEEP_ALIVE_TIME)

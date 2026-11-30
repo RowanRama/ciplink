@@ -4,6 +4,8 @@
 
 - :bug: a successful Forward Open reply too short to hold the target connection ID now fails the open with a
   `ResponseError` instead of opening with a truncated ID.
+- :bug: a TCP connect that fails keeps the OS error: `Failed to open socket to host:port: <reason>` (refused,
+  timed out, no route, name not found) for Modbus and S7comm-plus, and in the Logix/SLC debug log.
 
 ## ciplink 0.3.7
 

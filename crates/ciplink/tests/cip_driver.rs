@@ -944,10 +944,13 @@ fn tcp_connect_failure_is_a_comm_error() {
     let err = TcpTransport::connect("127.0.0.1", port, Some(Duration::from_secs(2)))
         .err()
         .unwrap();
-    assert_eq!(
-        err,
-        Error::comm(format!("Failed to open socket to 127.0.0.1:{port}"))
-    );
+    // the OS error follows the address
+    let Error::Comm(message) = err else {
+        panic!("{err:?}")
+    };
+    let prefix = format!("Failed to open socket to 127.0.0.1:{port}: ");
+    assert!(message.starts_with(&prefix), "{message}");
+    assert!(message.len() > prefix.len(), "{message}");
 }
 
 #[test]
