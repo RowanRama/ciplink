@@ -1,5 +1,10 @@
 # Release History
 
+## Unreleased
+
+- :bug: `ciplink-server`: a write whose value holds a null inside a list or struct (`[null]`, `{"x": null}`) is
+  refused with `bad_value`; it used to write `false`.
+
 ## ciplink 0.3.7
 
 - The v0.3.6 tag's release build failed (the aarch64 manylinux wheel), so 0.3.6 was not published; 0.3.7 is

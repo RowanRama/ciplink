@@ -1065,10 +1065,10 @@ impl Hub {
             None => {
                 self.shared.writes.fetch_add(1, Ordering::Relaxed);
                 let (plc, tag) = qname.split_once('/').unwrap_or_default();
-                let value = from_json(value).unwrap_or(ciplink::Value::Bool(false));
-                match self.worker(plc) {
-                    Some(worker) => worker.write(tag, value, Box::new(done)),
-                    None => done(WriteResult::failed("unknown PLC", "bad_request")),
+                match (self.worker(plc), from_json(value)) {
+                    (Some(worker), Some(value)) => worker.write(tag, value, Box::new(done)),
+                    (None, _) => done(WriteResult::failed("unknown PLC", "bad_request")),
+                    (_, None) => done(WriteResult::failed("null is not a value", "bad_value")),
                 }
                 (qname, true)
             }
@@ -1145,6 +1145,14 @@ impl Hub {
                 qname,
                 old,
                 Some(self.reject("out of range", "out_of_range")),
+            );
+        }
+        if from_json(value).is_none() {
+            // a null inside a list or struct ([null], {"x": null}) has no PLC value
+            return (
+                qname,
+                old,
+                Some(self.reject("null is not a value", "bad_value")),
             );
         }
         (qname, old, None)

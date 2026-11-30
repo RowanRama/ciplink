@@ -303,7 +303,7 @@ Checked in this order, before anything is sent to the PLC; a rejected write's ac
 | a token write pattern matches (as sent, or after bit-name resolution) | `not_allowed` |
 | the tag's settings (decorators, else rules) say `writable = true` | `not_writable` |
 | numbers (also inside lists and dicts) are within the written path's own `min`/`max` | `out_of_range` |
-| type and size, checked by ciplink per tag, nothing sent | `bad_value` |
+| no null anywhere in the value (`[null]`, `{"x": null}`); type and size, checked by ciplink per tag, nothing sent | `bad_value` |
 
 The PLC thread runs queued writes between the packets of a cycle (a write waits about one packet, not a
 whole cycle), then reads the written tag back (a bit: its word) and publishes it. The ack is

@@ -940,3 +940,15 @@ async fn an_array_written_by_name_is_refused() {
     assert_eq!(json!([b[0], b[1], b[2]]), refused);
     assert!(h.fake.lock().attempts.is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_null_inside_a_written_value_is_a_bad_value() {
+    let mut h = hub();
+    let (id, outbox) = h.session("op");
+    for value in [json!([null]), json!({"A": null}), json!({"A": [1, null]})] {
+        let r = h.write((id, &outbox), json!("Recipe"), value).await;
+        assert_eq!(r, json!([false, "null is not a value", "bad_value", null]));
+    }
+    assert!(h.fake.lock().attempts.is_empty()); // nothing reached the PLC, false least of all
+    assert_eq!(h.counters().1, 3);
+}
