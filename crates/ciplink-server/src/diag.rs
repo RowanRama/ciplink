@@ -7,7 +7,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use ciplink::session::{ConnectionState, SessionStats};
 use serde_json::{Map, Value as Json, json};
 
-use crate::hub::Shared;
+use crate::tagservice::Shared;
 use crate::values::now_ms;
 use crate::worker::{MAX_TAG_ERRORS, PlcWorker, Stats, round1};
 

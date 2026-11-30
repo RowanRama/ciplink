@@ -4,15 +4,16 @@
 
 use std::path::Path;
 
+pub mod audit;
 pub mod cli;
 pub mod codegen;
 pub mod config;
 pub mod diag;
-pub mod hub;
 pub mod kinds;
 pub mod logging;
 pub mod mock;
 pub mod modbus;
+pub mod pages;
 pub mod planner;
 pub mod plc;
 pub mod rules;
@@ -20,8 +21,10 @@ pub mod s7plus_plc;
 pub mod server;
 pub mod service;
 pub mod tagpath;
+pub mod tagservice;
 pub mod values;
 pub mod worker;
+pub mod ws;
 
 #[cfg(test)]
 mod server_tests;

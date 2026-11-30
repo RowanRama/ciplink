@@ -23,8 +23,13 @@ impl QName {
 
     /// `plc/tag` split at the first slash; None without one.
     pub fn parse(text: &str) -> Option<Self> {
-        let (plc, tag) = text.split_once('/')?;
+        let (plc, tag) = QName::split(text)?;
         Some(QName::new(plc, tag))
+    }
+
+    /// (`plc`, `tag`) of `plc/tag`, split at the first slash; None without one.
+    pub fn split(text: &str) -> Option<(&str, &str)> {
+        text.split_once('/')
     }
 }
 
