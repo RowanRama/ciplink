@@ -2,7 +2,7 @@
   "name": "PLC_Line1",
   "types": {"Recipe": {"members": {"Speed": "REAL", "Count": "DINT", "Name": "STRING[10]", "Flag": "BOOL"}}},
   "dbs": [
-    {"name": "Line1", "number": 5, "members": {
+    {"name": "Line1", "number": 5, "comment": "Main line", "members": {
       "Conveyor": {"type": "STRUCT", "members": {
         "Speed": {"type": "REAL", "value": 1.5}, "Running": {"type": "BOOL", "value": true}}},
       "Count": {"type": "DINT", "value": -300},

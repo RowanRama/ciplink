@@ -10,7 +10,7 @@ use serde_json::{Value as Json, json};
 use crate::config::PlcConfig;
 use crate::plc::{Catalog, Kind, Node, Plc, TypeDef};
 
-/// A real S7 CPU over S7comm-plus with TLS. Tag comments are not read (`describes()` is false).
+/// A real S7 CPU over S7comm-plus with TLS. A data block's comment is its description; members have none.
 pub struct S7PlusPlc {
     driver: S7PlusDriver,
 }
@@ -107,6 +107,19 @@ impl Plc for S7PlusPlc {
     fn connection_size(&self) -> usize {
         0
     }
+
+    fn describes(&self) -> bool {
+        true
+    }
+
+    /// The block comment of a data block named exactly; None for everything else (member comments are not read).
+    fn descriptions(&mut self, tags: &[&str]) -> Result<Vec<Option<String>>, String> {
+        let top = self.driver.tags();
+        Ok(tags
+            .iter()
+            .map(|t| top.get(*t).and_then(|tag| tag.description.clone()))
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -122,7 +135,7 @@ mod tests {
       "dbs": [{"name": "Line1", "number": 5, "members": {
         "Speed": {"type": "REAL", "value": 1.5},
         "Items": "ARRAY[1..10] OF INT",
-        "Recipe": "Recipe"}}],
+        "Recipe": "Recipe"}, "comment": "Line one"}],
       "areas": {"M": {"Mode": {"type": "INT", "value": 3}}}
     }}"#;
 
@@ -143,7 +156,11 @@ mod tests {
         let cfg = cfg(format!("127.0.0.1:{}", server.port()), None);
         let mut plc = crate::factory(false)(&cfg).unwrap();
         plc.open().unwrap();
-        assert!(!plc.describes());
+        assert!(plc.describes());
+        assert_eq!(
+            plc.descriptions(&["Line1", "Line1.Speed", "Mode"]).unwrap(),
+            vec![Some("Line one".to_owned()), None, None]
+        );
         assert_eq!(plc.connection_size(), 0);
 
         let catalog = plc.catalog();

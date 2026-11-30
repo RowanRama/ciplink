@@ -36,6 +36,9 @@ void run_s7plus_tests() {
         ciplink::S7Plus plc(path);
         plc.open();
         CHECK(plc.tags()["Line1"]["kind"].as_string() == "data_block");
+        CHECK(plc.tags()["Line1"]["description"].as_string() == "Main line");
+        CHECK(plc.tags()["StartButton"]["description"].is_null());
+        CHECK(!plc.data_types()["Recipe"].is_null());
         CHECK(plc.tags()["StartButton"]["type"].as_string() == "BOOL");
         CHECK(!plc.data_types().as_struct().empty());
         bool found = false;
@@ -48,7 +51,9 @@ void run_s7plus_tests() {
         auto cpu = plc.plc_info();
         CHECK(cpu["name"].as_string() == "PLC_Line1");
         CHECK(cpu["max_read"].as_int() == 100);
+        CHECK(plc.tags_version() == 1);
         CHECK(!plc.refresh_tags());
+        CHECK(plc.tags_version() == 1);
         expect_error(CIPLINK_STATUS_UNSUPPORTED, [&] { plc.get_identity(); });
         expect_error(CIPLINK_STATUS_UNSUPPORTED, [&] { plc.connection_size(); });
     });

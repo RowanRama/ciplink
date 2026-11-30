@@ -31,6 +31,7 @@ fn tag_dict<'py>(py: Python<'py>, tag: &S7Tag) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("hmi_visible", tag.hmi_visible)?;
     d.set_item("hmi_accessible", tag.hmi_accessible)?;
     d.set_item("hmi_read_only", tag.hmi_read_only)?;
+    d.set_item("description", &tag.description)?;
     Ok(d)
 }
 
@@ -253,6 +254,12 @@ impl PyS7PlusDriver {
     fn refresh_tags(&self, py: Python<'_>) -> PyResult<bool> {
         sync_log_level(py);
         py.detach(|| self.inner.refresh_tags()).py()
+    }
+
+    /// The number of browses whose result differed (0 before the first browse). No I/O.
+    #[getter]
+    fn tags_version(&self, py: Python<'_>) -> u64 {
+        py.detach(|| self.inner.tags_version())
     }
 
     fn get_plc_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {

@@ -65,6 +65,11 @@ pub mod ids {
     pub const PLC_PROGRAM: u32 = 3;
     pub const TYPE_INFO_CONTAINER: u32 = 537;
     pub const CLASS_DB: u32 = 2574;
+    /// A PLC data type (UDT) in the block list; its RID is `UDT_OBJECT_BASE` + n.
+    pub const CLASS_UDT: u32 = 3932;
+    pub const UDT_OBJECT_BASE: u32 = 0x89FD_0000;
+    pub const ATTR_BLOCK_NUMBER: u32 = 2521;
+    pub const ATTR_COMMENT: u32 = 4288;
     pub const CLASS_TYPE_INFO: u32 = 511;
     pub const ATTR_NAME: u32 = 233;
     pub const ATTR_SESSION_VERSION: u32 = 306;
@@ -572,6 +577,15 @@ impl Explore {
             filter: None,
             attributes: attributes.to_vec(),
         }
+    }
+
+    /// The block list (spec 13.2): the PLC program with its children, attributes name, block number and
+    /// comment.
+    pub fn block_list() -> Self {
+        Explore::children(
+            ids::PLC_PROGRAM,
+            &[ids::ATTR_NAME, ids::ATTR_BLOCK_NUMBER, ids::ATTR_COMMENT],
+        )
     }
 
     /// The DB-only Explore of the PLC program (spec 13.2): filter "instance of class 2574", attribute 233.
@@ -1636,9 +1650,8 @@ mod tests {
 
     #[test]
     fn explore_requests_are_the_spec_bytes() {
-        let blocks = Explore::children(ids::PLC_PROGRAM, &[233, 2521, 4288]);
         assert_eq!(
-            explore(11, SESSION, &blocks, 8),
+            explore(11, SESSION, &Explore::block_list(), 8),
             hex("0231000004bb0000000b70000a10340000000300010100000381699359a140080000000000")
         );
         assert_eq!(

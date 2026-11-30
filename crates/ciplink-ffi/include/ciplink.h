@@ -791,6 +791,15 @@ enum CiplinkStatus ciplink_s7plus_fingerprint(const struct CiplinkDriver *handle
 enum CiplinkStatus ciplink_s7plus_refresh_tags(const struct CiplinkDriver *handle,
                                                bool *out_changed);
 
+// The symbol table's version: the number of browses whose result differed (0 before the first browse). It
+// changes when the tags or types change (a download, or [`ciplink_s7plus_refresh_tags`] finding a change). No
+// I/O.
+//
+// # Safety
+// `handle` is NULL or a live handle; `out_version` is writable.
+enum CiplinkStatus ciplink_s7plus_tags_version(const struct CiplinkDriver *handle,
+                                               uint64_t *out_version);
+
 // Queues a read of `count` tags (as [`ciplink_read`]) and returns at once. Reads queued together, by any thread
 // or subscription, go out as one read.
 //

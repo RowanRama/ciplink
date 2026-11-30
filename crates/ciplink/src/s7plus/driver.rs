@@ -436,7 +436,7 @@ impl S7Plus {
     /// Reads the symbol table (spec 13.2 to 13.4). Returns true if it differs from the one before.
     fn browse(&mut self) -> Result<bool> {
         let started = Instant::now();
-        let blocks = self.io(|l| l.explore(&Explore::data_blocks()))?;
+        let blocks = self.io(|l| l.explore(&Explore::block_list()))?;
         let dbs = browse::data_blocks(&blocks.objects);
         let mut db_types = HashMap::new();
         let items: Vec<ItemAddress> = dbs
@@ -459,7 +459,8 @@ impl S7Plus {
         }
         let info = self.io(|l| l.explore(&Explore::children(ids::TYPE_INFO_CONTAINER, &[])))?;
         let types = browse::type_infos(&info.objects);
-        let tree = SymbolTree::new(dbs, &db_types, types);
+        let mut tree = SymbolTree::new(dbs, &db_types, types);
+        tree.name_blocks(&blocks.objects);
         log::info!(
             "S7comm-plus browse: {} data blocks, {} types in {:.1} s",
             tree.dbs.len(),

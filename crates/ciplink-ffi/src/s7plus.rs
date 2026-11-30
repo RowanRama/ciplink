@@ -117,6 +117,28 @@ pub unsafe extern "C" fn ciplink_s7plus_refresh_tags(
     })
 }
 
+/// The symbol table's version: the number of browses whose result differed (0 before the first browse). It
+/// changes when the tags or types change (a download, or [`ciplink_s7plus_refresh_tags`] finding a change). No
+/// I/O.
+///
+/// # Safety
+/// `handle` is NULL or a live handle; `out_version` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ciplink_s7plus_tags_version(
+    handle: *const CiplinkDriver,
+    out_version: *mut u64,
+) -> CiplinkStatus {
+    with_handle(handle, |h| {
+        if out_version.is_null() {
+            return Err(FfiError::Invalid("output pointer is NULL".into()));
+        }
+        let version = s7plus(h, "s7plus_tags_version")?.tags_version();
+        // SAFETY: not NULL and the caller passes a writable u64.
+        unsafe { *out_version = version };
+        Ok(())
+    })
+}
+
 // ------------------------------------------------------------------------------------------------ JSON
 
 fn kind_name(kind: S7Kind) -> &'static str {
@@ -143,6 +165,7 @@ fn tag_json(t: &S7Tag) -> Json {
         "hmi_visible": t.hmi_visible,
         "hmi_accessible": t.hmi_accessible,
         "hmi_read_only": t.hmi_read_only,
+        "description": t.description,
     })
 }
 

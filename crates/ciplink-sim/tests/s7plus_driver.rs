@@ -970,11 +970,7 @@ fn a_large_array_of_structures_is_read_element_by_element() {
         panic!("a struct")
     };
     assert_eq!(last["Count"], Value::DInt(12));
-    assert!(
-        r[0].data_type
-            .as_deref()
-            .is_some_and(|t| t.ends_with("[12]"))
-    );
+    assert_eq!(r[0].data_type.as_deref(), Some("Part[12]"));
     // the small array came whole in the first request
     let Some(Value::Array(few)) = &r[1].value else {
         panic!("Few: {:?}", r[1].error)
@@ -995,6 +991,28 @@ fn a_large_array_of_structures_is_read_element_by_element() {
     let e = r[0].error.as_ref().expect("an error");
     assert_eq!(e.kind, ErrorKind::Device);
     assert!(e.message.contains("Plant.Parts[3]"), "{}", e.message);
+    d.close().expect("close");
+}
+
+#[test]
+fn udt_names_and_block_comments_come_from_the_block_list() {
+    let (_sim, server) = start(PROGRAM);
+    let d = open(&server);
+    let tags = d.tags();
+    assert_eq!(
+        tags["Plant"].description.as_deref(),
+        Some("Pumps of line 1")
+    );
+    let types = d.data_types();
+    assert!(types.contains_key("Part"), "{:?}", types.keys());
+    let pump = types
+        .values()
+        .find(|t| t.members.contains_key("Inlet"))
+        .expect("the Pump FB type");
+    assert_eq!(pump.members["Last"].type_name, "Part");
+    let info = d.get_tag_info("Plant.Parts[2]").expect("info");
+    assert_eq!(info.type_name, "Part");
+    assert_eq!(d.tags_version(), 1);
     d.close().expect("close");
 }
 

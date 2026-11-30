@@ -5,10 +5,13 @@ use std::collections::HashMap;
 
 use indexmap::IndexMap;
 
-use super::codec::{Cursor, Scalar, WireValue, address_crc};
+use super::codec::{Cursor, Payload, Scalar, WireValue, address_crc};
 use super::pdu::{ItemAddress, Object, VarType, ids};
 use super::types::{S7Kind, S7Symbol, S7Tag, S7Type, sdt, softdatatype_name, system_type_name};
 use crate::{ErrorKind, TagError};
+
+/// Struct-form type RIDs of PLC data types: this + n (spec 13.5).
+const UDT_RID_BASE: u32 = 0x9100_0000;
 
 /// The fixed type RIDs of the I, Q and M areas (spec 13.3), with their access areas.
 pub(crate) const AREAS: [(u32, u32); 3] = [
@@ -298,14 +301,40 @@ pub(crate) struct Address {
     indexed: bool,
 }
 
-/// What identifies a tree's content: type RIDs with interface timestamps, and (name, number, type) per DB.
-pub(crate) type Signature = (Vec<(u32, u64)>, Vec<(String, u32, u32)>);
+/// What identifies a tree's content: type RIDs with interface timestamps, (name, number, type) per DB, and the
+/// UDT names and DB comments of the block list.
+pub(crate) type Signature = (
+    Vec<(u32, u64)>,
+    Vec<(String, u32, u32)>,
+    Vec<(u32, String)>,
+    Vec<(u32, String)>,
+);
 
 /// The browsed symbol table.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SymbolTree {
     pub dbs: Vec<Db>,
     pub types: HashMap<u32, TypeInfo>,
+    /// PLC data type names from the block list by type number n (types 0x9100nnnn and their DB-form variants),
+    /// only those matched unambiguously (see `name_blocks`).
+    pub udt_names: HashMap<u32, String>,
+    /// Block comments by DB number.
+    pub comments: HashMap<u32, String>,
+}
+
+/// The first non-empty text of a block comment (attribute 4288: a sparse WString array keyed by a number whose
+/// meaning is unknown, spec 13.2).
+fn comment(o: &Object) -> Option<String> {
+    let v = o.attr(ids::ATTR_COMMENT)?;
+    let texts: Vec<&Scalar> = match &v.payload {
+        Payload::Sparse(items) => items.iter().map(|(_, s)| s).collect(),
+        Payload::Array(items) => items.iter().collect(),
+        Payload::Scalar(s) => vec![s],
+    };
+    texts.into_iter().find_map(|s| match s {
+        Scalar::WString(t) if !t.trim().is_empty() => Some(t.clone()),
+        _ => None,
+    })
 }
 
 /// The data blocks (class 2574) among explored objects, recursively, each once: (name, number).
@@ -593,7 +622,59 @@ impl SymbolTree {
             })
             .collect();
         let types = types.into_iter().map(|t| (t.rid, t)).collect();
-        SymbolTree { dbs, types }
+        SymbolTree {
+            dbs,
+            types,
+            ..SymbolTree::default()
+        }
+    }
+
+    /// Takes the DB comments and the PLC data type names from the block list (spec 13.2). A UDT object has RID
+    /// 0x89FD0000 + n; that n is also the number of its type RID 0x9100nnnn is an assumption the spec does not
+    /// confirm, so a name is only used when it is unambiguous: one object for n, a type 0x9100nnnn that has no
+    /// name of its own, and a name no other UDT object or system type has. Every other type keeps its RID
+    /// name (`0x91000005`).
+    pub fn name_blocks(&mut self, objects: &[Object]) {
+        let mut udts: Vec<(u32, String)> = Vec::new();
+        for o in objects {
+            o.walk(&mut |x| {
+                if x.class == ids::CLASS_DB
+                    && x.rid & 0xFFFF_0000 == ids::DB_AREA_BASE
+                    && let Some(text) = comment(x)
+                {
+                    self.comments.entry(x.rid & 0xFFFF).or_insert(text);
+                }
+                if x.class == ids::CLASS_UDT
+                    && x.rid & 0xFFFF_0000 == ids::UDT_OBJECT_BASE
+                    && let Some(Scalar::WString(name)) =
+                        x.attr(ids::ATTR_NAME).and_then(WireValue::as_scalar)
+                {
+                    udts.push((x.rid & 0xFFFF, name.trim().to_string()));
+                }
+            });
+        }
+        self.udt_names.clear();
+        for (n, name) in &udts {
+            let unique = udts.iter().filter(|(m, _)| m == n).count() == 1
+                && udts
+                    .iter()
+                    .filter(|(_, other)| other.eq_ignore_ascii_case(name))
+                    .count()
+                    == 1;
+            let unnamed_type = self
+                .types
+                .get(&(UDT_RID_BASE + n))
+                .is_some_and(|t| t.name.is_empty());
+            let taken = matches!(name.to_ascii_uppercase().as_str(), "DTL" | "IEC_TIMER")
+                || name.starts_with("0x")
+                || self
+                    .types
+                    .values()
+                    .any(|t| t.name.eq_ignore_ascii_case(name));
+            if !name.is_empty() && unique && unnamed_type && !taken {
+                self.udt_names.insert(*n, name.clone());
+            }
+        }
     }
 
     /// The tree's identity for change detection: type RIDs and interface timestamps, and the DB list.
@@ -606,7 +687,12 @@ impl SymbolTree {
             .iter()
             .map(|d| (d.name.clone(), d.number, d.type_rid))
             .collect();
-        (types, dbs)
+        let sorted = |m: &HashMap<u32, String>| {
+            let mut v: Vec<(u32, String)> = m.iter().map(|(k, s)| (*k, s.clone())).collect();
+            v.sort_unstable();
+            v
+        };
+        (types, dbs, sorted(&self.udt_names), sorted(&self.comments))
     }
 
     fn db(&self, name: &str) -> Option<&Db> {
@@ -735,22 +821,33 @@ impl SymbolTree {
         )
     }
 
-    /// The name of a structure type.
-    pub fn type_name_of(&self, rid: u32) -> String {
+    /// The name a type has: its type-info name, else the block list's name of a PLC data type (struct form
+    /// 0x9100nnnn or one of its DB-form variants, spec 13.5).
+    fn named(&self, rid: u32) -> Option<String> {
         if let Some(t) = self.types.get(&rid)
             && !t.name.is_empty()
         {
-            return t.name.clone();
+            return Some(t.name.clone());
         }
-        system_type_name(rid).map_or_else(|| format!("0x{rid:08X}"), str::to_string)
+        if matches!(rid >> 16, 0x9100 | 0x91FD | 0x91FE | 0x91FF) {
+            return self.udt_names.get(&(rid & 0xFFFF)).cloned();
+        }
+        None
+    }
+
+    /// The name of a structure type.
+    pub fn type_name_of(&self, rid: u32) -> String {
+        self.named(rid)
+            .or_else(|| system_type_name(rid).map(str::to_string))
+            .unwrap_or_else(|| format!("0x{rid:08X}"))
     }
 
     /// The S7 type name of a member's element (no dims).
     pub fn member_type_name(&self, m: &Member) -> String {
         match m.layout.relation {
             Some(rid) if m.layout.is_struct() || m.layout.is_struct_array() => {
-                match self.types.get(&rid) {
-                    Some(t) if !t.name.is_empty() => t.name.clone(),
+                match self.named(rid) {
+                    Some(name) => name,
                     _ if !matches!(m.softdatatype, sdt::STRUCT | sdt::FB_INSTANCE | sdt::NONE) => {
                         softdatatype_name(m.softdatatype)
                     }
@@ -816,7 +913,7 @@ impl SymbolTree {
                     hmi_visible: true,
                     hmi_accessible: true,
                     hmi_read_only: false,
-                    description: None,
+                    description: self.comments.get(&db.number).cloned(),
                 },
             );
         }
@@ -1455,6 +1552,70 @@ pub(crate) mod tests {
         assert_eq!(db.members["Recipe"].kind, S7Kind::String);
         assert_eq!(db.members["Grid"].dims, vec![16, 4]);
         assert_eq!(db.members["Parts"].kind, S7Kind::Struct);
+    }
+
+    #[test]
+    fn udt_names_and_db_comments_come_from_the_block_list() {
+        let mut tree = sample_tree();
+        let mut twin = tree.types[&0x9100_0001].clone();
+        twin.rid = 0x9100_0003;
+        tree.types.insert(twin.rid, twin);
+        let name = |n: &str| (ids::ATTR_NAME, WireValue::scalar(Scalar::WString(n.into())));
+        let udt = |n: u32, text: &str| Object {
+            rid: ids::UDT_OBJECT_BASE + n,
+            class: ids::CLASS_UDT,
+            flags: 0x20,
+            attrs: vec![name(text)],
+            ..Object::default()
+        };
+        let db = Object {
+            rid: ids::DB_AREA_BASE + 5,
+            class: ids::CLASS_DB,
+            flags: 0x20,
+            attrs: vec![
+                name("Line1"),
+                (
+                    ids::ATTR_COMMENT,
+                    WireValue {
+                        flags: 0x40,
+                        datatype: crate::s7plus::codec::dt::WSTRING,
+                        payload: Payload::Sparse(vec![
+                            (1032, Scalar::WString(String::new())),
+                            (1034, Scalar::WString("Line one".into())),
+                        ]),
+                    },
+                ),
+            ],
+            ..Object::default()
+        };
+        let program = Object {
+            rid: ids::PLC_PROGRAM,
+            class: 2520,
+            flags: 0x30,
+            children: vec![
+                db,
+                udt(1, "Part"),
+                udt(2, "Ghost"),
+                udt(3, "Twin"),
+                udt(4, "TWIN"),
+            ],
+            ..Object::default()
+        };
+        tree.name_blocks(&[program]);
+        assert_eq!(
+            tree.tags()["Line1"].description.as_deref(),
+            Some("Line one")
+        );
+        let types = tree.data_types();
+        assert!(types.contains_key("Part"), "{:?}", types.keys());
+        assert_eq!(types["0x92000005"].members["Parts"].type_name, "Part");
+        let parts = tree.resolve("Line1.Parts").expect("parts");
+        assert_eq!(tree.data_type(&parts), "Part[3]");
+        // no type for n = 2, and a name two UDT objects share: the RID name stays
+        assert!(!tree.udt_names.contains_key(&2));
+        assert_eq!(tree.type_name_of(0x9100_0003), "0x91000003");
+        // a tree without a block list has neither
+        assert_eq!(sample_tree().tags()["Line1"].description, None);
     }
 
     #[test]
