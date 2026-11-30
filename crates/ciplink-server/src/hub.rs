@@ -1411,17 +1411,28 @@ fn py_value_repr(value: &Json) -> String {
     }
 }
 
-/// The audit thread: appends the queued lines, so a slow disk never blocks the hub.
+/// The audit thread: appends the queued lines, so a slow disk never blocks the hub. The file stays open; after an
+/// error it is opened again for the next line.
 fn write_audit(path: &Path, rx: &std::sync::mpsc::Receiver<String>) {
     use std::io::Write as _;
-    while let Ok(line) = rx.recv() {
-        let result = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut file| writeln!(file, "{line}"));
+    let mut file: Option<std::fs::File> = None;
+    while let Ok(mut line) = rx.recv() {
+        line.push('\n');
+        let result = match &mut file {
+            Some(f) => f.write_all(line.as_bytes()),
+            None => std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut f| {
+                    f.write_all(line.as_bytes())?;
+                    file = Some(f);
+                    Ok(())
+                }),
+        };
         if let Err(err) = result {
             log::warn!("cannot write {}: {err}", path.display());
+            file = None;
         }
     }
 }

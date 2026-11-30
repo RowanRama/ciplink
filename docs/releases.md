@@ -19,6 +19,8 @@
   and an optional `stats_token` in `[server]` makes `GET /stats` need it as a Bearer token.
 - :zap: `ciplink-server` serializes each changed value once for all the connections showing it, and tag settings
   are shared from a cache that forgets one entry at a time instead of clearing itself at 10,000.
+- :zap: `ciplink-server` keeps the audit log open instead of opening it for every line (rotate it by copy and
+  truncate, or move it and restart the server).
 
 ## ciplink 0.3.7
 

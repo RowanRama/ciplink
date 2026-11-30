@@ -327,7 +327,8 @@ cycle, and a flood of writes never stops the polling), then reads the written ta
 `{"op":"ack","id":N,"ok":true,"error":null,"kind":null,"value":<read-back>}`. A write while the PLC is not
 connected fails at once with `refused`; a connection lost during the write gives `comm`. Writes are never
 retried. Every attempt, allowed or not, is one JSON line in `audit_log` (`time`, `token`, `tag`, `old`,
-`value`, `ok`, `error`, `kind`, and `momentary` for buttons), written by a background thread.
+`value`, `ok`, `error`, `kind`, and `momentary` for buttons), written by a background thread that keeps the
+file open: rotate it by copying and truncating it, or move it and restart the server.
 
 ## Momentary buttons
 

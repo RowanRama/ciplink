@@ -1047,3 +1047,17 @@ async fn a_changed_value_is_serialized_once_for_every_session() {
     assert!(Arc::ptr_eq(&qb.values["Speed"], &qb.values["P/Speed"]));
     assert_eq!(&*qa.values["Speed"], r#"[1.5,"good",7,null]"#);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_audit_log_stays_open() {
+    let mut h = hub();
+    let (id, outbox) = h.session("op");
+    h.write((id, &outbox), json!("SpeedSP"), json!(1)).await;
+    h.audit(1);
+    // moved away while open: the next line follows the open file, not a new one at the old path
+    let moved = h.dir.path().join("audit.1");
+    std::fs::rename(h.dir.path().join("audit.log"), &moved).unwrap();
+    h.write((id, &outbox), json!("SpeedSP"), json!(2)).await;
+    assert_eq!(audit_lines(&moved, 2)[1]["value"], 2);
+    assert!(!h.dir.path().join("audit.log").exists());
+}
