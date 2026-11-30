@@ -99,9 +99,15 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
     let tls = tls_acceptor(&config)?;
+    let mqtt = mqtt_options(&config)?;
     let (tx, rx) = mpsc::unbounded_channel();
     let shared = build(config, factory, &tx)?;
-    serve_built(shared, tx, rx, listener, tls, shutdown).await
+    serve_built(shared, tx, rx, listener, (tls, mqtt), shutdown).await
+}
+
+/// The MQTT client options of the config's `[mqtt]` table, None without one.
+fn mqtt_options(config: &Config) -> Result<Option<rumqttc::MqttOptions>, String> {
+    config.mqtt.as_ref().map(crate::mqtt::options).transpose()
 }
 
 /// The TLS acceptor of the config's `tls_cert` and `tls_key`, None without them.
@@ -196,7 +202,7 @@ async fn serve_built(
     tx: mpsc::UnboundedSender<Msg>,
     rx: mpsc::UnboundedReceiver<Msg>,
     listener: TcpListener,
-    tls: Option<TlsAcceptor>,
+    (tls, mqtt): (Option<TlsAcceptor>, Option<rumqttc::MqttOptions>),
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
     let handshake = ms(shared.config.hello_timeout_ms);
@@ -211,6 +217,7 @@ async fn serve_built(
         closing,
         open: Arc::new(AtomicUsize::new(0)),
     };
+    let mqtt = mqtt.map(|options| tokio::spawn(crate::mqtt::run(state.clone(), options)));
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET])
@@ -242,6 +249,10 @@ async fn serve_built(
         }
     }
     .map_err(|e| e.to_string());
+    if let Some(mqtt) = mqtt {
+        // its goodbye (NDEATH) goes out while the PLCs are still served
+        let _ = tokio::time::timeout(2 * crate::mqtt::STOP_TIMEOUT, mqtt).await;
+    }
     let (done_tx, done_rx) = oneshot::channel();
     if tx.send(Msg::Stop(done_tx)).is_ok() {
         let _ = done_rx.await;
@@ -287,6 +298,7 @@ impl ServerHandle {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let tls = tls_acceptor(&config)?;
+        let mqtt = mqtt_options(&config)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = build(config, factory, &tx)?;
         let server = Arc::clone(&shared);
@@ -308,7 +320,7 @@ impl ServerHandle {
                         }
                     };
                     let _ = ready_tx.send(listener.local_addr().map_err(|e| e.to_string()));
-                    serve_built(server, tx, rx, listener, tls, async {
+                    serve_built(server, tx, rx, listener, (tls, mqtt), async {
                         let _ = stop_rx.await;
                     })
                     .await

@@ -19,8 +19,11 @@ clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 indexmap = "2"
 log = "0.4"
+prost = "0.14"
 regex = "1"
+rumqttc = { version = "0.25.1", default-features = false, features = ["use-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
@@ -30,6 +33,7 @@ tower-http = { version = "0.6", features = ["cors"] }
 
 [dev-dependencies]
 ciplink-sim = { path = "../ciplink-sim" }
+rumqttd = { version = "0.20", default-features = false }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tokio = { version = "1", features = ["test-util"] }
 tokio-tungstenite = "0.29"
