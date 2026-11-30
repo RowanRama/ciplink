@@ -533,7 +533,17 @@ impl CipConnection {
         let reply = self.generic_message(&connection_manager(service, data, "forward_open"))?;
         if reply.is_ok() {
             let data = reply.data().unwrap_or_default();
-            self.target_cid = Some(data[..data.len().min(4)].to_vec());
+            let Some(cid) = data.get(..4) else {
+                log::error!(
+                    "forward_open failed - the reply has {} data bytes, too short for the target connection ID",
+                    data.len()
+                );
+                return Err(Error::response(format!(
+                    "Forward Open reply too short: {} data bytes, the target connection ID needs 4",
+                    data.len()
+                )));
+            };
+            self.target_cid = Some(cid.to_vec());
             self.link.set_target(true);
             log::info!(
                 "{}Forward Open succeeded. Target CID={:02x?}",
@@ -1229,6 +1239,38 @@ mod tests {
         tail.extend(KEEP_ALIVE_REQUEST);
         assert!(frames[1].ends_with(&tail));
         assert_eq!(c.next_sequence(), 3);
+    }
+
+    /// Answers every request with `reply`.
+    struct Fixed(Vec<u8>);
+
+    impl Transport for Fixed {
+        fn send(&mut self, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<Vec<u8>> {
+            Ok(self.0.clone())
+        }
+        fn set_timeout(&mut self, _: Option<Duration>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_successful_forward_open_reply_without_a_full_connection_id_fails_the_open() {
+        // SendRRData, success, then the CIP reply at offset 40: service 0x54 reply, status 0, 2 data bytes
+        let mut frame = vec![0u8; 40];
+        frame[0] = 0x6F;
+        frame.extend([0xD4, 0x00, 0x00, 0x00, 0x01, 0x02]);
+        let mut c = conn();
+        c.transport = Some(Box::new(Fixed(frame)));
+        c.session = 7;
+        c.link.set_opened(true);
+        let err = c.forward_open().expect_err("short reply");
+        assert!(matches!(err, Error::Response { .. }), "{err:?}");
+        assert!(err.to_string().contains("too short"), "{err}");
+        assert!(!c.target_connected());
+        assert_eq!(c.target_cid, None);
     }
 
     #[test]

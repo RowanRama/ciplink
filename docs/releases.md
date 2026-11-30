@@ -1,5 +1,10 @@
 # Release History
 
+## Unreleased
+
+- :bug: a successful Forward Open reply too short to hold the target connection ID now fails the open with a
+  `ResponseError` instead of opening with a truncated ID.
+
 ## ciplink 0.3.7
 
 - The v0.3.6 tag's release build failed (the aarch64 manylinux wheel), so 0.3.6 was not published; 0.3.7 is
