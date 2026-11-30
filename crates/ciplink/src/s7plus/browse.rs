@@ -7,7 +7,7 @@ use indexmap::IndexMap;
 
 use super::codec::{Cursor, Scalar, WireValue, address_crc};
 use super::pdu::{ItemAddress, Object, VarType, ids};
-use super::types::{S7Kind, S7Symbol, S7Tag, S7Type, softdatatype_name, system_type_name};
+use super::types::{S7Kind, S7Symbol, S7Tag, S7Type, sdt, softdatatype_name, system_type_name};
 use crate::{ErrorKind, TagError};
 
 /// The fixed type RIDs of the I, Q and M areas (spec 13.3), with their access areas.
@@ -16,9 +16,6 @@ pub(crate) const AREAS: [(u32, u32); 3] = [
     (ids::AREA_Q, 0x9002_0000),
     (ids::AREA_M, 0x9003_0000),
 ];
-
-/// Softdatatype of a plain STRUCT, UDT or system struct member.
-const STRUCT_SDT: u8 = 17;
 
 /// Where a member's value sits and what shape it has, from its offset info (spec 13.5).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -169,7 +166,7 @@ impl Member {
     fn new(name: String, v: &VarType) -> Self {
         let kind = (v.flags >> 12) as u8;
         let mut layout = Layout::parse(kind, &v.offset_info);
-        if !matches!(v.softdatatype, 19 | 62) {
+        if !matches!(v.softdatatype, sdt::STRING | sdt::WSTRING) {
             layout.string_length = None;
         }
         Member {
@@ -205,7 +202,7 @@ impl Member {
     }
 
     pub fn is_bool(&self) -> bool {
-        matches!(self.softdatatype, 1 | 40)
+        matches!(self.softdatatype, sdt::BOOL | sdt::BBOOL)
     }
 }
 
@@ -291,6 +288,9 @@ pub(crate) struct Address {
     pub hmi_visible: bool,
     pub hmi_accessible: bool,
     pub hmi_read_only: bool,
+    /// Member CRCs of the path, and whether it has an index anywhere (to extend the path).
+    crcs: Vec<u32>,
+    indexed: bool,
 }
 
 /// What identifies a tree's content: type RIDs with interface timestamps, and (name, number, type) per DB.
@@ -449,10 +449,33 @@ fn linear_index(layout: &Layout, index: &[i64]) -> Option<u32> {
     u32::try_from(linear).ok()
 }
 
+/// The linear index of `index` into array member `m`, bounds checked.
+fn linear(name: &str, m: &Member, index: &[i64]) -> Result<u32, TagError> {
+    if !m.layout.is_array() {
+        return Err(bad_name(name, "index on a member that is not an array"));
+    }
+    // The flat order of a multi-dimensional array (which dimension varies fastest, and the padding of BOOL runs)
+    // is not verified on a CPU (spec 11.6), and an element address carries CRC 0, so a wrong guess would read or
+    // write another element without an error. Refused until a bench read settles it; the whole array reads and
+    // writes.
+    if m.layout.counts.len() > 1 {
+        return Err(bad_name(
+            name,
+            "elements of multi-dimensional arrays are not supported: read or write the whole array",
+        ));
+    }
+    linear_index(&m.layout, index).ok_or_else(|| not_found(name))
+}
+
 /// A path being walked: the address so far.
+#[derive(Clone, Debug)]
 struct Walk {
+    area: u32,
+    sub_area: u32,
     lids: Vec<u32>,
+    /// Member CRCs of the path (spec 11.7).
     crcs: Vec<u32>,
+    /// The path has an index somewhere.
     indexed: bool,
     visible: bool,
     accessible: bool,
@@ -460,14 +483,30 @@ struct Walk {
 }
 
 impl Walk {
-    fn new() -> Self {
+    fn new(area: u32, sub_area: u32) -> Self {
         Walk {
+            area,
+            sub_area,
             lids: Vec::new(),
             crcs: Vec::new(),
             indexed: false,
             visible: true,
             accessible: true,
             read_only: false,
+        }
+    }
+
+    /// The walk that led to `a`, to go on from there.
+    fn of(a: &Address) -> Self {
+        Walk {
+            area: a.item.area,
+            sub_area: a.item.sub_area,
+            lids: a.item.lids.clone(),
+            crcs: a.crcs.clone(),
+            indexed: a.indexed,
+            visible: a.hmi_visible,
+            accessible: a.hmi_accessible,
+            read_only: a.hmi_read_only,
         }
     }
 
@@ -479,15 +518,53 @@ impl Walk {
         self.read_only |= m.hmi_read_only();
     }
 
+    /// Element `linear` of array member `m`, whose own LID was entered last (spec 11.6). An element of an array
+    /// of structures takes the literal LID 1 before its members (`deeper`); a whole element of a system type
+    /// (DTL, IEC_TIMER) is addressed without it, as `tag_list` lists it (unverified). Returns the type of the
+    /// element's members.
+    fn element(&mut self, m: &Member, linear: u32, deeper: bool) -> Option<u32> {
+        self.lids.push(linear);
+        self.indexed = true;
+        if !m.layout.is_struct_array() {
+            return None;
+        }
+        if !is_system(m.layout.relation) || deeper {
+            self.lids.push(1);
+        }
+        m.layout.relation
+    }
+
     /// The address CRC of the path walked so far, ending at `leaf`. 0 with an index (no CRC is defined for one)
     /// and for a whole STRUCT / UDT (softdatatype 17): a real CPU rejects the vartype CRC there (item error -17)
     /// although the same CRCs work as a prefix of a member's path, and DTL, IEC_TIMER and other system types
     /// with their own softdatatype accept it.
     fn crc(&self, leaf: &Member) -> u32 {
-        if self.indexed || leaf.softdatatype == STRUCT_SDT {
+        if self.indexed || leaf.softdatatype == sdt::STRUCT {
             0
         } else {
             address_crc(&self.crcs)
+        }
+    }
+
+    fn item(&self, leaf: &Member) -> ItemAddress {
+        ItemAddress {
+            crc: self.crc(leaf),
+            area: self.area,
+            sub_area: self.sub_area,
+            lids: self.lids.clone(),
+        }
+    }
+
+    fn address(self, leaf: Member, element: bool) -> Address {
+        Address {
+            item: self.item(&leaf),
+            leaf,
+            element,
+            hmi_visible: self.visible,
+            hmi_accessible: self.accessible,
+            hmi_read_only: self.read_only,
+            crcs: self.crcs,
+            indexed: self.indexed,
         }
     }
 }
@@ -555,9 +632,19 @@ impl SymbolTree {
     /// Resolves a tag name to its address (spec 11.2, 11.6, 11.7).
     pub fn resolve(&self, name: &str) -> Result<Address, TagError> {
         let segments = parse_name(name)?;
-        let mut walk = Walk::new();
-        let (area, sub_area, mut current, steps): (u32, u32, Option<u32>, &[Segment]);
-        if let Some((db_name, index, k)) = take(&segments, |n| self.db(n).is_some()) {
+        let (walk, rid, steps) = self.root(name, &segments)?;
+        self.walk_members(name, walk, rid, steps)
+    }
+
+    /// Where a name starts: a data block (the segments after the block's name follow) or the area of a PLC tag
+    /// (all segments follow). Returns the walk, the type whose members the following segments name, and those
+    /// segments.
+    fn root<'s>(
+        &self,
+        name: &str,
+        segments: &'s [Segment],
+    ) -> Result<(Walk, u32, &'s [Segment]), TagError> {
+        if let Some((db_name, index, k)) = take(segments, |n| self.db(n).is_some()) {
             let db = self.db(&db_name).ok_or_else(|| not_found(name))?;
             if index.is_some() {
                 return Err(bad_name(name, "a data block has no index"));
@@ -568,19 +655,30 @@ impl SymbolTree {
                     ErrorKind::BadRequest,
                 ));
             }
-            area = ids::DB_AREA_BASE + db.number;
-            sub_area = ids::DB_VALUE_ACTUAL;
-            current = Some(db.type_rid);
-            steps = &segments[k..];
-        } else if let Some((tag, _, _)) = take(&segments, |n| self.area_tag(n).is_some()) {
-            let (a, _) = self.area_tag(&tag).ok_or_else(|| not_found(name))?;
-            area = a;
-            sub_area = ids::CONTROLLER_AREA_VALUE_ACTUAL;
-            current = AREAS.iter().find(|(x, _)| *x == a).map(|(_, rid)| *rid);
-            steps = &segments;
-        } else {
-            return Err(not_found(name));
+            let walk = Walk::new(ids::DB_AREA_BASE + db.number, ids::DB_VALUE_ACTUAL);
+            return Ok((walk, db.type_rid, &segments[k..]));
         }
+        let (tag, _, _) =
+            take(segments, |n| self.area_tag(n).is_some()).ok_or_else(|| not_found(name))?;
+        let (area, _) = self.area_tag(&tag).ok_or_else(|| not_found(name))?;
+        let rid = AREAS
+            .iter()
+            .find(|(a, _)| *a == area)
+            .map(|(_, rid)| *rid)
+            .ok_or_else(|| not_found(name))?;
+        let walk = Walk::new(area, ids::CONTROLLER_AREA_VALUE_ACTUAL);
+        Ok((walk, rid, segments))
+    }
+
+    /// Walks `steps` member by member, starting in type `rid`.
+    fn walk_members(
+        &self,
+        name: &str,
+        mut walk: Walk,
+        rid: u32,
+        steps: &[Segment],
+    ) -> Result<Address, TagError> {
+        let mut current = Some(rid);
         let mut leaf: Option<(Member, bool)> = None;
         let mut i = 0;
         while i < steps.len() {
@@ -592,53 +690,44 @@ impl SymbolTree {
             i += k;
             let m = t.member(&member).ok_or_else(|| not_found(name))?;
             walk.enter(m);
-            current = None;
-            let mut element = false;
-            if let Some(index) = index {
-                if !m.layout.is_array() {
-                    return Err(bad_name(name, "index on a member that is not an array"));
+            current = match index {
+                Some(index) => {
+                    let linear = linear(name, m, index)?;
+                    walk.element(m, linear, i < steps.len())
                 }
-                // The flat order of a multi-dimensional array (which dimension varies fastest, and the
-                // padding of BOOL runs) is not verified on a CPU (spec 11.6), and an element address carries
-                // CRC 0, so a wrong guess would read or write another element without an error. Refused until
-                // a bench read settles it; the whole array reads and writes.
-                if m.layout.counts.len() > 1 {
-                    return Err(bad_name(
-                        name,
-                        "elements of multi-dimensional arrays are not supported: read or write the whole array",
-                    ));
-                }
-                let linear = linear_index(&m.layout, index).ok_or_else(|| not_found(name))?;
-                walk.lids.push(linear);
-                walk.indexed = true;
-                element = true;
-                if m.layout.is_struct_array() {
-                    // members of an element follow the literal LID 1 (spec 11.6); a whole element of a system
-                    // type (DTL, IEC_TIMER) is addressed without it, as tag_list lists it (unverified)
-                    if !is_system(m.layout.relation) || i < steps.len() {
-                        walk.lids.push(1);
-                    }
-                    current = m.layout.relation;
-                }
-            } else if m.layout.is_struct() {
-                current = m.layout.relation;
-            }
-            leaf = Some((m.clone(), element));
+                None if m.layout.is_struct() => m.layout.relation,
+                None => None,
+            };
+            leaf = Some((m.clone(), index.is_some()));
         }
         let (leaf, element) = leaf.ok_or_else(|| not_found(name))?;
-        Ok(Address {
-            item: ItemAddress {
-                crc: walk.crc(&leaf),
-                area,
-                sub_area,
-                lids: walk.lids.clone(),
-            },
-            leaf,
-            element,
-            hmi_visible: walk.visible,
-            hmi_accessible: walk.accessible,
-            hmi_read_only: walk.read_only,
-        })
+        Ok(walk.address(leaf, element))
+    }
+
+    /// The address of element `linear` of the whole one-dimensional array `a` names.
+    pub fn element_of(&self, a: &Address, linear: u32) -> Address {
+        let mut walk = Walk::of(a);
+        walk.element(&a.leaf, linear, false);
+        walk.address(a.leaf.clone(), true)
+    }
+
+    /// The members of the structure or FB instance `a` names, each with its address; None if `a` names
+    /// something else or its type is unknown.
+    pub fn members_of(&self, a: &Address) -> Option<Vec<(String, Address)>> {
+        if !a.leaf.layout.is_struct() || a.element {
+            return None;
+        }
+        let t = self.types.get(&a.leaf.layout.relation?)?;
+        Some(
+            t.members
+                .iter()
+                .map(|m| {
+                    let mut walk = Walk::of(a);
+                    walk.enter(m);
+                    (m.name.clone(), walk.address(m.clone(), false))
+                })
+                .collect(),
+        )
     }
 
     /// The name of a structure type.
@@ -657,7 +746,7 @@ impl SymbolTree {
             Some(rid) if m.layout.is_struct() || m.layout.is_struct_array() => {
                 match self.types.get(&rid) {
                     Some(t) if !t.name.is_empty() => t.name.clone(),
-                    _ if !matches!(m.softdatatype, 17 | 21 | 0) => {
+                    _ if !matches!(m.softdatatype, sdt::STRUCT | sdt::FB_INSTANCE | sdt::NONE) => {
                         softdatatype_name(m.softdatatype)
                     }
                     _ => self.type_name_of(rid),
@@ -699,6 +788,7 @@ impl SymbolTree {
             hmi_visible: m.hmi_visible(),
             hmi_accessible: m.hmi_accessible(),
             hmi_read_only: m.hmi_read_only(),
+            description: None,
         }
     }
 
@@ -712,7 +802,7 @@ impl SymbolTree {
                     name: db.name.clone(),
                     type_name: self.type_name_of(db.type_rid),
                     kind: S7Kind::DataBlock,
-                    softdatatype: 0,
+                    softdatatype: sdt::NONE,
                     dims: Vec::new(),
                     lower_bounds: Vec::new(),
                     string_length: None,
@@ -721,6 +811,7 @@ impl SymbolTree {
                     hmi_visible: true,
                     hmi_accessible: true,
                     hmi_read_only: false,
+                    description: None,
                 },
             );
         }
@@ -797,28 +888,19 @@ impl SymbolTree {
     pub fn symbols(&self) -> Vec<S7Symbol> {
         let mut out = Vec::new();
         for db in &self.dbs {
-            let area = ids::DB_AREA_BASE + db.number;
-            self.expand(db.type_rid, &db.name, area, &mut Walk::new(), &mut out, 0);
+            let walk = Walk::new(ids::DB_AREA_BASE + db.number, ids::DB_VALUE_ACTUAL);
+            self.expand(db.type_rid, &db.name, &walk, &mut out, 0);
         }
         for (area, rid) in AREAS {
-            if let Some(t) = self.types.get(&rid) {
-                for m in &t.members {
-                    self.expand_member(m, "", area, &mut Walk::new(), &mut out, 0);
-                }
+            let walk = Walk::new(area, ids::CONTROLLER_AREA_VALUE_ACTUAL);
+            for m in self.types.get(&rid).map_or(&[][..], |t| &t.members) {
+                self.expand_member(m, "", &walk, &mut out, 0);
             }
         }
         out
     }
 
-    fn expand(
-        &self,
-        rid: u32,
-        prefix: &str,
-        area: u32,
-        walk: &mut Walk,
-        out: &mut Vec<S7Symbol>,
-        depth: usize,
-    ) {
+    fn expand(&self, rid: u32, prefix: &str, walk: &Walk, out: &mut Vec<S7Symbol>, depth: usize) {
         let Some(t) = self.types.get(&rid) else {
             log::debug!("S7comm-plus type 0x{rid:08X} has no type information");
             return;
@@ -827,7 +909,7 @@ impl SymbolTree {
             return;
         }
         for m in &t.members {
-            self.expand_member(m, prefix, area, walk, out, depth);
+            self.expand_member(m, prefix, walk, out, depth);
         }
     }
 
@@ -835,62 +917,41 @@ impl SymbolTree {
         &self,
         m: &Member,
         prefix: &str,
-        area: u32,
-        walk: &mut Walk,
+        parent: &Walk,
         out: &mut Vec<S7Symbol>,
         depth: usize,
     ) {
-        let saved = (walk.lids.len(), walk.crcs.len(), walk.indexed);
-        let flags = (walk.visible, walk.accessible, walk.read_only);
         let name = if prefix.is_empty() {
             m.name.clone()
         } else {
             format!("{prefix}.{}", m.name)
         };
+        let mut walk = parent.clone();
         walk.enter(m);
-        if m.layout.is_struct() && !is_system(m.layout.relation) && m.layout.relation.is_some() {
-            if let Some(rid) = m.layout.relation {
-                self.expand(rid, &name, area, walk, out, depth + 1);
+        match m.layout.relation {
+            Some(rid) if m.layout.is_struct() && !is_system(Some(rid)) => {
+                self.expand(rid, &name, &walk, out, depth + 1);
             }
-        } else if m.layout.is_struct_array()
-            && m.layout.relation.is_some()
-            && m.layout.counts.len() == 1
-        {
             // multi-dimensional arrays of structures are listed once: their elements are not addressable yet
-            let total = m.layout.total().min(u64::from(u32::MAX)) as u32;
-            for i in 0..total {
-                let label = index_label(&m.layout, i);
-                let element = format!("{name}[{label}]");
-                let before = (walk.lids.len(), walk.indexed);
-                walk.lids.push(i);
-                walk.indexed = true;
-                if is_system(m.layout.relation) {
-                    out.push(self.listed(&element, m, area, walk, true));
-                } else {
-                    walk.lids.push(1);
-                    if let Some(rid) = m.layout.relation {
-                        self.expand(rid, &element, area, walk, out, depth + 1);
+            Some(rid) if m.layout.is_struct_array() && m.layout.counts.len() == 1 => {
+                let total = m.layout.total().min(u64::from(u32::MAX)) as u32;
+                for i in 0..total {
+                    let label = format!("{name}[{}]", index_label(&m.layout, i));
+                    let mut element = walk.clone();
+                    element.element(m, i, false);
+                    if is_system(Some(rid)) {
+                        out.push(self.listed(&label, m, &element, true));
+                    } else {
+                        self.expand(rid, &label, &element, out, depth + 1);
                     }
                 }
-                walk.lids.truncate(before.0);
-                walk.indexed = before.1;
             }
-        } else {
-            out.push(self.listed(&name, m, area, walk, false));
+            _ => out.push(self.listed(&name, m, &walk, false)),
         }
-        walk.lids.truncate(saved.0);
-        walk.crcs.truncate(saved.1);
-        walk.indexed = saved.2;
-        (walk.visible, walk.accessible, walk.read_only) = flags;
     }
 
-    fn listed(&self, name: &str, m: &Member, area: u32, walk: &Walk, element: bool) -> S7Symbol {
-        let item = ItemAddress {
-            crc: walk.crc(m),
-            area,
-            sub_area: 0,
-            lids: walk.lids.clone(),
-        };
+    fn listed(&self, name: &str, m: &Member, walk: &Walk, element: bool) -> S7Symbol {
+        let item = walk.item(m);
         S7Symbol {
             name: name.to_string(),
             type_name: self.member_type_name(m),

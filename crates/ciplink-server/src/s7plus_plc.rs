@@ -18,10 +18,7 @@ pub struct S7PlusPlc {
 impl S7PlusPlc {
     /// The driver of a configured PLC, not yet opened.
     pub fn new(cfg: &PlcConfig) -> Result<Self, String> {
-        let options = S7PlusOptions {
-            tls_fingerprint: cfg.tls_fingerprint.clone(),
-            ..S7PlusOptions::default()
-        };
+        let options = S7PlusOptions::default().with_tls_fingerprint(cfg.tls_fingerprint.clone());
         // the worker reconnects, as for Logix; keep-alive stays on so a link lost while idle is found
         let session = SessionOptions {
             reconnect: false,

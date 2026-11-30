@@ -30,9 +30,14 @@ const DEFAULT_LIMIT: usize = 100;
 const MAX_WRITE_BYTES: usize = 60_000;
 /// At most one browse caused by item errors per this long (a browse of a mid-size program takes seconds).
 const ERROR_BROWSE_INTERVAL: Duration = Duration::from_secs(60);
+/// Resolved names kept at most; the cache starts over when full (a program has about 20,000 symbols, but indexed
+/// names are unbounded).
+const RESOLVED_CAP: usize = 10_000;
 
-/// Options of an [`S7PlusDriver`].
+/// Options of an [`S7PlusDriver`]: start from [`S7PlusOptions::default`] and change what differs, with the
+/// `with_*` builders or by setting the fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct S7PlusOptions {
     /// Timeout of the TCP connect and of each socket read and write; None blocks forever. Default 10 s (a large
     /// browse reply arrives over several seconds, but never 10 s without a byte).
@@ -56,6 +61,24 @@ impl Default for S7PlusOptions {
 }
 
 impl S7PlusOptions {
+    /// With this socket timeout (None blocks forever).
+    pub fn with_socket_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.socket_timeout = timeout;
+        self
+    }
+
+    /// Browsing on `open` on or off.
+    pub fn with_init_tags(mut self, init_tags: bool) -> Self {
+        self.init_tags = init_tags;
+        self
+    }
+
+    /// With this certificate pin (None accepts any certificate).
+    pub fn with_tls_fingerprint(mut self, fingerprint: Option<String>) -> Self {
+        self.tls_fingerprint = fingerprint;
+        self
+    }
+
     /// The session options an S7 driver uses by default: [`SessionOptions::default`] with a 15 s keep-alive
     /// (the PLC's idle timeout is unknown; spec 10.7 suggests 10 to 20 s).
     pub fn default_session() -> SessionOptions {
@@ -175,7 +198,8 @@ pub(crate) struct S7Plus {
     /// A write saw a CRC / LID error: browse before the next request.
     stale: bool,
     last_error_browse: Option<Instant>,
-    resolved: HashMap<String, std::result::Result<Address, TagError>>,
+    /// Names resolved with the current tree (misses are not kept), at most `RESOLVED_CAP`.
+    resolved: HashMap<String, Address>,
     max_read: usize,
     max_write: usize,
     info: CpuInfo,
@@ -310,9 +334,8 @@ impl S7Plus {
         for chunk in items.chunks(self.max_read.max(1)) {
             let reply = self.io(|l| l.get_multi(chunk))?;
             for (n, v) in reply.values {
-                if let (Some(item), Some(Scalar::Rid(rid))) =
-                    (chunk.get(n as usize - 1), v.as_scalar())
-                {
+                let item = &chunk[self.reply_index(chunk.len(), n)?];
+                if let Some(Scalar::Rid(rid)) = v.as_scalar() {
                     db_types.insert(item.area - ids::DB_AREA_BASE, *rid);
                 }
             }
@@ -357,11 +380,28 @@ impl S7Plus {
 
     fn resolve(&mut self, tree: &SymbolTree, name: &str) -> std::result::Result<Address, TagError> {
         if let Some(cached) = self.resolved.get(name) {
-            return cached.clone();
+            return Ok(cached.clone());
         }
-        let resolved = tree.resolve(name);
+        let resolved = tree.resolve(name)?;
+        if self.resolved.len() >= RESOLVED_CAP {
+            self.resolved.clear();
+        }
         self.resolved.insert(name.to_string(), resolved.clone());
-        resolved
+        Ok(resolved)
+    }
+
+    /// Position of item number `n` (1-based) in a request of `len` items. The link checks that each item number
+    /// appears once; a reply that still names another item is fatal here too.
+    fn reply_index(&mut self, len: usize, n: u32) -> Result<usize> {
+        match (n as usize).checked_sub(1).filter(|&i| i < len) {
+            Some(i) => Ok(i),
+            None => {
+                self.set_link(None);
+                Err(Error::comm(format!(
+                    "S7comm-plus reply names item {n} of a request of {len} items"
+                )))
+            }
+        }
     }
 
     /// Reads resolved items in requests of at most `max_read`; results go to `out` by position. Returns the
@@ -378,7 +418,7 @@ impl S7Plus {
             let addresses: Vec<ItemAddress> = chunk.iter().map(|(_, a)| a.item.clone()).collect();
             let reply = self.io(|l| l.get_multi(&addresses))?;
             for (n, v) in reply.values {
-                let (pos, address) = &chunk[n as usize - 1];
+                let (pos, address) = &chunk[self.reply_index(chunk.len(), n)?];
                 let (value, data_type) = values::decode(tree, address, &v);
                 out[*pos] = Some(TagResult {
                     tag: tags[*pos].to_string(),
@@ -388,7 +428,7 @@ impl S7Plus {
                 });
             }
             for (n, code) in reply.errors {
-                let (pos, address) = &chunk[n as usize - 1];
+                let (pos, address) = &chunk[self.reply_index(chunk.len(), n)?];
                 if program_changed(code) {
                     changed.push(*pos);
                 }
@@ -501,7 +541,7 @@ impl S7Plus {
                 .collect();
             let reply = self.io(|l| l.set_multi(&request))?;
             for (n, code) in reply.errors {
-                let pos = chunk[n as usize - 1].0;
+                let pos = chunk[self.reply_index(chunk.len(), n)?].0;
                 if program_changed(code) {
                     self.stale = true;
                 }

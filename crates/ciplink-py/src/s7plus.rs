@@ -101,11 +101,10 @@ impl PyS7PlusDriver {
         reconnect: bool,
         keep_alive: Option<f64>,
     ) -> PyResult<Self> {
-        let options = S7PlusOptions {
-            socket_timeout: timeout(socket_timeout)?,
-            init_tags,
-            tls_fingerprint,
-        };
+        let options = S7PlusOptions::default()
+            .with_socket_timeout(timeout(socket_timeout)?)
+            .with_init_tags(init_tags)
+            .with_tls_fingerprint(tls_fingerprint);
         let session = session::session_options(reconnect, keep_alive)?;
         Ok(PyS7PlusDriver {
             inner: S7PlusDriver::with_session(path, options, session).py()?,

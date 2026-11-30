@@ -29,11 +29,10 @@ fn options(o: &Map<String, Json>) -> FfiResult<S7PlusOptions> {
             ));
         }
     };
-    Ok(S7PlusOptions {
-        socket_timeout,
-        init_tags: get_bool(o, "init_tags", d.init_tags)?,
-        tls_fingerprint,
-    })
+    let init_tags = get_bool(o, "init_tags", d.init_tags)?;
+    Ok(d.with_socket_timeout(socket_timeout)
+        .with_init_tags(init_tags)
+        .with_tls_fingerprint(tls_fingerprint))
 }
 
 /// Creates an S7comm-plus driver for a Siemens S7-1500 / S7-1200 CPU with secure PG/HMI communication (TLS,

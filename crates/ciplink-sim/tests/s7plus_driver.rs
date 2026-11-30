@@ -75,11 +75,9 @@ fn start(config: &str) -> (S7PlusSimulator, S7PlusServer) {
 }
 
 fn options(pin: Option<String>) -> S7PlusOptions {
-    S7PlusOptions {
-        socket_timeout: Some(Duration::from_secs(5)),
-        init_tags: true,
-        tls_fingerprint: pin,
-    }
+    S7PlusOptions::default()
+        .with_socket_timeout(Some(Duration::from_secs(5)))
+        .with_tls_fingerprint(pin)
 }
 
 fn driver(server: &S7PlusServer, session: SessionOptions) -> S7PlusDriver {
@@ -788,10 +786,7 @@ fn a_lost_reply_times_out_and_reconnects() {
     let (sim, server) = start(CONFIG);
     let d = S7PlusDriver::with_session(
         &format!("127.0.0.1:{}", server.port()),
-        S7PlusOptions {
-            socket_timeout: Some(Duration::from_millis(300)),
-            ..options(None)
-        },
+        options(None).with_socket_timeout(Some(Duration::from_millis(300))),
         SessionOptions {
             keep_alive: None,
             ..S7PlusOptions::default_session()
