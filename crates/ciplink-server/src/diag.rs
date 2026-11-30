@@ -216,7 +216,11 @@ pub fn metrics(shared: &Shared) -> String {
             "ciplink_plc_connected",
             "gauge",
             "1 while the PLC is connected, else 0.",
-            |w, _| Some(f64::from(u8::from(w.state() == "connected"))),
+            |w, _| {
+                Some(f64::from(u8::from(
+                    w.state() == crate::kinds::PlcState::Connected,
+                )))
+            },
         ),
         (
             "ciplink_plc_state_seconds",

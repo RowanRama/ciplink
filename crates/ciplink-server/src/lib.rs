@@ -9,6 +9,7 @@ pub mod codegen;
 pub mod config;
 pub mod diag;
 pub mod hub;
+pub mod kinds;
 pub mod logging;
 pub mod mock;
 pub mod modbus;

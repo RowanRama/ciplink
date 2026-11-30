@@ -13,6 +13,7 @@ use ciplink::session::{ConnectionState, SessionStats};
 use serde_json::{Value as Json, json};
 
 use crate::config::load_config;
+use crate::kinds::PlcState;
 use crate::server::ServerHandle;
 use crate::testing::{
     Closed, Make, TempDir, Ws, atomic, audit_lines, other, plant, st, strct, string, udt, vq,
@@ -1702,7 +1703,7 @@ async fn example_config_in_mock_mode() {
     let addr = handle.addr();
     let shared = Arc::clone(handle.shared());
     let end = Instant::now() + Duration::from_secs(5);
-    while shared.workers["PLC1"].state() != "connected" {
+    while shared.workers["PLC1"].state() != PlcState::Connected {
         assert!(Instant::now() < end, "mock PLC did not connect");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -1790,7 +1791,7 @@ async fn bench() -> (ServerHandle, Arc<crate::mock::MockState>, TempDir) {
     let (factory, states) = crate::mock::factory();
     let handle = ServerHandle::start(config, factory).unwrap();
     let end = Instant::now() + Duration::from_secs(10);
-    while handle.shared().workers["PLC1"].state() != "connected" {
+    while handle.shared().workers["PLC1"].state() != PlcState::Connected {
         assert!(Instant::now() < end, "mock PLC did not connect");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

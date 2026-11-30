@@ -389,7 +389,7 @@ async fn health(State(state): State<AppState>) -> Response {
         .shared
         .workers
         .values()
-        .all(|w| w.state() == "connected");
+        .all(|w| w.state() == crate::kinds::PlcState::Connected);
     let status = if up {
         StatusCode::OK
     } else {

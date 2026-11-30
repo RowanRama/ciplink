@@ -8,6 +8,7 @@ use serde_json::json;
 
 use super::*;
 use crate::config::parse_config;
+use crate::kinds::PlcState;
 use crate::testing::{Fake, TempDir, atomic, audit_lines, wait_for};
 use crate::values::Entry;
 
@@ -259,9 +260,9 @@ fn result(ack: &Json) -> Json {
 fn entry(value: Json, t: i64) -> Entry {
     Entry {
         value,
-        quality: "good",
+        quality: crate::kinds::Quality::Good,
         t,
-        error: Json::Null,
+        error: None,
     }
 }
 
@@ -577,7 +578,8 @@ async fn info_sent_again_on_meta_connect_and_descriptions() {
     h.subscribe(s, 1, json!(["Speed", "Word.EStop"]), 1);
     control(&so);
     h.types(&[("Speed", "REAL", &[])]);
-    h.hub.worker_event(Event::Status("P".into(), "connected"));
+    h.hub
+        .worker_event(Event::Status("P".into(), PlcState::Connected));
     let messages = control(&so);
     assert_eq!(
         messages[0],
@@ -585,7 +587,7 @@ async fn info_sent_again_on_meta_connect_and_descriptions() {
     );
     assert_eq!(messages[1]["d"]["Speed"]["type"], "REAL");
     h.hub
-        .worker_event(Event::Status("P".into(), "disconnected"));
+        .worker_event(Event::Status("P".into(), PlcState::Disconnected));
     let ops: Vec<Json> = control(&so).iter().map(|m| m["op"].clone()).collect();
     assert_eq!(ops, [json!("status")]);
     h.hub.worker_event(Event::Meta("P".into()));
@@ -651,7 +653,7 @@ async fn a_release_lost_to_comm_is_sent_again_on_connect() {
     let (id, outbox) = h.session("op");
     let s = (id, &*outbox);
     h.momentary(s, "StartPB", "press").await;
-    h.worker().set_state("disconnected"); // writes are refused
+    h.worker().set_state(PlcState::Disconnected); // writes are refused
     h.sleep(200).await; // the watchdog's release is refused
     let owed: Vec<(String, Json, &str)> = h
         .hub
@@ -669,8 +671,9 @@ async fn a_release_lost_to_comm_is_sent_again_on_connect() {
     h.sleep(200).await; // not retried while disconnected
     assert_eq!(h.fake.lock().attempts.len(), 1);
     assert_eq!(h.audit(2).len(), 2);
-    h.worker().set_state("connected");
-    h.hub.worker_event(Event::Status("P".into(), "connected"));
+    h.worker().set_state(PlcState::Connected);
+    h.hub
+        .worker_event(Event::Status("P".into(), PlcState::Connected));
     assert!(h.hub.owed.is_empty());
     h.drop_session(id);
     h.pump();
@@ -702,10 +705,10 @@ async fn shutdown_still_writes_and_audits_the_release_of_a_pressed_button() {
                         "plc": {"P": {"path": "x", "rule": [{"match": "StartPB", "writable": true}]}},
                         "token": {"op": {"secret": "s", "write": ["P/StartPB"]}}});
     let mut h = hub_with(config, TempDir::new());
-    h.worker().set_state("connecting");
+    h.worker().set_state(PlcState::Connecting);
     h.worker().start();
     let worker = Arc::clone(h.worker());
-    tokio::task::block_in_place(|| wait_for(|| worker.state() == "connected"));
+    tokio::task::block_in_place(|| wait_for(|| worker.state() == PlcState::Connected));
     let (id, outbox) = h.session("op");
     let msg = json!({"op": "momentary", "id": 1, "tag": "StartPB", "action": "press"});
     h.hub.handle(id, &msg.to_string());
@@ -768,12 +771,13 @@ async fn audit_off_and_the_audit_thread_survives_any_error() {
 async fn info_is_sent_again_for_a_name_subscribed_again() {
     let mut h = hub();
     let (s, so) = h.session("op");
-    h.worker().set_state("disconnected");
+    h.worker().set_state(PlcState::Disconnected);
     h.subscribe(s, 1, json!(["Speed"]), 1);
     assert_eq!(control(&so)[0]["d"]["Speed"]["type"], Json::Null);
     h.hub.unsubscribe(s, &json!(1));
     h.types(&[("Speed", "REAL", &[])]);
-    h.hub.worker_event(Event::Status("P".into(), "connected"));
+    h.hub
+        .worker_event(Event::Status("P".into(), PlcState::Connected));
     control(&so);
     h.subscribe(s, 2, json!(["Speed"]), 1);
     assert_eq!(control(&so)[0]["d"]["Speed"]["type"], "REAL");
@@ -876,7 +880,8 @@ async fn status_resend_skips_a_release_no_longer_owed() {
         .owed
         .insert("P/StartPB".into(), (token, id, json!("StartPB"), "release"));
     h.hub.resend("P/StartX"); // popped meanwhile: nothing to send
-    h.hub.worker_event(Event::Status("P".into(), "connected"));
+    h.hub
+        .worker_event(Event::Status("P".into(), PlcState::Connected));
     h.pump();
     assert_eq!(h.fake.lock().attempts.len(), 1);
     assert!(h.hub.owed.is_empty());

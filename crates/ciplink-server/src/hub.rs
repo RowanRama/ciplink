@@ -12,6 +12,7 @@ use serde_json::{Map, Value as Json, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::config::{Config, TokenConfig, py_repr};
+use crate::kinds::{Kind, PlcState};
 use crate::rules::{Rules, glob_match, truthy};
 use crate::tagpath::{canonical, split_bit};
 use crate::values::from_json;
@@ -22,16 +23,7 @@ pub const PROTOCOL: u64 = 1;
 /// What `welcome` says the server supports.
 pub const FEATURES: [&str; 4] = ["info", "momentary", "readback", "errors"];
 const RELEASES: [&str; 3] = ["release", "timeout", "disconnect"];
-/// Kinds a retry never fixes; a release failing any other way (refused, comm, table_changed, ...) is owed.
-const FINAL: [&str; 7] = [
-    "bad_request",
-    "not_allowed",
-    "not_writable",
-    "out_of_range",
-    "not_found",
-    "access",
-    "bad_value",
-];
+const BAD_REQUEST: ciplink::ErrorKind = ciplink::ErrorKind::BadRequest;
 /// Page learning is saved at most this often.
 #[cfg(not(test))]
 const SAVE_DELAY: Duration = Duration::from_secs(2);
@@ -534,7 +526,7 @@ impl Hub {
             }
             Event::Status(plc, state) => {
                 self.broadcast(&json!({"op": "status", "plcs": self.shared.states()}));
-                if state == "connected" {
+                if state == PlcState::Connected {
                     // types are known now
                     self.update_always(&plc);
                     self.requalify(&plc);
@@ -1112,7 +1104,7 @@ impl Hub {
 
     // ------------------------------------------------------------------------------------------ writes
 
-    fn reject(&self, error: &str, kind: &str) -> WriteResult {
+    fn reject(&self, error: &str, kind: impl Into<Kind>) -> WriteResult {
         self.shared.write_rejects.fetch_add(1, Ordering::Relaxed);
         WriteResult::failed(error, kind)
     }
@@ -1137,7 +1129,7 @@ impl Hub {
             && !release
             && self.sessions.get(&session).is_some_and(|s| s.writes >= max)
         {
-            checked = Err(self.reject("too many writes queued", "busy"));
+            checked = Err(self.reject("too many writes queued", Kind::Busy));
         }
         let queued = checked.is_ok();
         if queued && let Some(s) = self.sessions.get_mut(&session) {
@@ -1158,7 +1150,7 @@ impl Hub {
             name: name.clone(),
             momentary,
             queued,
-            result: WriteResult::failed("", ""),
+            result: WriteResult::failed("", Kind::Busy),
         };
         let done = move |result: WriteResult| {
             if let Some((audit_tx, mut line)) = audit {
@@ -1183,7 +1175,7 @@ impl Hub {
                 let (plc, tag) = qname.split_once('/').unwrap_or_default();
                 match self.worker(plc) {
                     Some(worker) => worker.write(tag, converted, Box::new(done)),
-                    None => done(WriteResult::failed("unknown PLC", "bad_request")),
+                    None => done(WriteResult::failed("unknown PLC", BAD_REQUEST)),
                 }
                 (qname, true)
             }
@@ -1203,7 +1195,7 @@ impl Hub {
                 return (
                     py_str(name),
                     Json::Null,
-                    Err(self.reject(&err, "bad_request")),
+                    Err(self.reject(&err, BAD_REQUEST)),
                 );
             }
         };
@@ -1212,7 +1204,7 @@ impl Hub {
             return (
                 qname,
                 Json::Null,
-                Err(self.reject("missing value", "bad_request")),
+                Err(self.reject("missing value", BAD_REQUEST)),
             );
         }
         if sent.contains('{') {
@@ -1220,7 +1212,7 @@ impl Hub {
             return (
                 qname,
                 Json::Null,
-                Err(self.reject("element counts are not allowed in writes", "bad_request")),
+                Err(self.reject("element counts are not allowed in writes", BAD_REQUEST)),
             );
         }
         let worker = self.worker(&plc);
@@ -1233,26 +1225,38 @@ impl Hub {
             return (
                 qname,
                 old,
-                Err(self.reject("write an element of the array", "bad_request")),
+                Err(self.reject("write an element of the array", BAD_REQUEST)),
             );
         }
         if momentary && type_info.type_.as_deref().is_some_and(|t| t != "BOOL") {
             return (
                 qname,
                 old,
-                Err(self.reject("momentary needs a BOOL tag or a bit", "bad_request")),
+                Err(self.reject("momentary needs a BOOL tag or a bit", BAD_REQUEST)),
             );
         }
         if !Self::allowed(token, &[&format!("{plc}/{sent}"), &qname]) {
-            return (qname, old, Err(self.reject("not allowed", "not_allowed")));
+            return (
+                qname,
+                old,
+                Err(self.reject("not allowed", Kind::NotAllowed)),
+            );
         }
         let rule = self.shared.rules.effective(&plc, &tag);
         if !truthy(rule.get("writable")) {
-            return (qname, old, Err(self.reject("not writable", "not_writable")));
+            return (
+                qname,
+                old,
+                Err(self.reject("not writable", Kind::NotWritable)),
+            );
         }
         let bound = |key: &str| rule.get(key).and_then(Json::as_f64);
         if !in_range(value, bound("min"), bound("max")) {
-            return (qname, old, Err(self.reject("out of range", "out_of_range")));
+            return (
+                qname,
+                old,
+                Err(self.reject("out of range", Kind::OutOfRange)),
+            );
         }
         match from_json(value) {
             Some(converted) => (qname, old, Ok(converted)),
@@ -1260,7 +1264,7 @@ impl Hub {
             None => (
                 qname,
                 old,
-                Err(self.reject("null is not a value", "bad_value")),
+                Err(self.reject("null is not a value", ciplink::ErrorKind::BadValue)),
             ),
         }
     }
@@ -1304,12 +1308,15 @@ impl Hub {
         }
         if let Some(m) = momentary.filter(|m| RELEASES.contains(m)) {
             // a release the PLC never got is sent again
-            if result.ok || result.kind.as_deref().is_some_and(|k| FINAL.contains(&k)) {
+            if result.ok || result.kind.is_some_and(Kind::is_final) {
                 self.owed.remove(&qname);
             } else {
                 self.owed.insert(qname.clone(), (token, session, name, m));
                 let plc = qname.split_once('/').map_or("", |(p, _)| p);
-                if self.worker(plc).is_some_and(|w| w.state() == "connected") {
+                if self
+                    .worker(plc)
+                    .is_some_and(|w| w.state() == PlcState::Connected)
+                {
                     // refused while connected (ciplink's reload backoff): no connect comes to resend it
                     self.later(RETRY_DELAY, Msg::Resend(qname.clone()));
                 }
@@ -1326,7 +1333,10 @@ impl Hub {
     /// the tag was pressed again meanwhile.
     fn resend(&mut self, qname: &str) {
         let plc = qname.split_once('/').map_or("", |(p, _)| p);
-        if self.worker(plc).is_none_or(|w| w.state() != "connected") {
+        if self
+            .worker(plc)
+            .is_none_or(|w| w.state() != PlcState::Connected)
+        {
             return;
         }
         let Some((token, session, name, momentary)) = self.owed.remove(qname) else {
