@@ -133,6 +133,12 @@ internal static partial class Native
     internal static partial int ciplink_connection_state(DriverHandle handle);
 
     [LibraryImport(Lib)]
+    internal static partial int ciplink_stats(DriverHandle handle, out IntPtr json);
+
+    [LibraryImport(Lib)]
+    internal static partial int ciplink_reset_stats(DriverHandle handle);
+
+    [LibraryImport(Lib)]
     internal static partial int ciplink_tags(DriverHandle handle, out IntPtr json);
 
     [LibraryImport(Lib)]

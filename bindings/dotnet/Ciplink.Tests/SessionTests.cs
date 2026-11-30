@@ -239,6 +239,40 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public void Stats_count_requests_a_timeout_and_a_reconnect()
+    {
+        using var plc = OpenPlc(new LogixOptions
+        {
+            SocketTimeout = TimeSpan.FromMilliseconds(300),
+            ReconnectMin = TimeSpan.FromMilliseconds(20),
+            HexDump = true,
+        });
+        Assert.True(plc.Read("uint1").IsOk);
+        SessionStats s = plc.Stats();
+        Assert.Equal(ConnectionState.Connected, s.State);
+        Assert.True(s.Requests > 0 && s.Replies == s.Requests && s.BytesSent > 0, s.ToString());
+        Assert.True(s.RttAvg <= s.RttMax);
+        Assert.Equal((0L, 0L), (s.Errors, s.Reconnects));
+        Assert.Null(s.LastError);
+        Assert.Null(s.OldestQueued);
+
+        // the dropped reply times out, fails the read and loses the link, which reconnects
+        _sim.Command("{\"cmd\": \"fault\", \"fault\": {\"drop_replies\": 1}}");
+        var e = Assert.Throws<CiplinkException>(() => plc.Read("uint1"));
+        s = plc.Stats();
+        Assert.Equal((1L, 1L), (s.Errors, s.Timeouts));
+        Assert.Equal(e.Message, s.LastError);
+        Assert.NotNull(s.LastErrorTime);
+        Assert.NotNull(s.LastReconnectCause);
+        WaitFor(() => plc.Stats().Reconnects == 1, "the reconnect");
+
+        plc.ResetStats();
+        Assert.Equal((0L, 0L), (plc.Stats().Requests, plc.Stats().Reconnects));
+        using var cip = new CipDriver(_sim.LogixPath);
+        Assert.Equal(CiplinkStatus.Unsupported, Assert.Throws<CiplinkException>(() => cip.Stats()).Status);
+    }
+
+    [Fact]
     public void MaxQueue_fails_a_request_beyond_it_at_once()
     {
         using var plc = new LogixDriver(_sim.LogixPath, new LogixOptions { MaxQueue = 0 });

@@ -84,6 +84,17 @@ public abstract class Driver : IDisposable
         _handle.IsClosed ? ConnectionState.Closed : (ConnectionState)Native.ciplink_connection_state(_handle);
 
     /// <summary>
+    /// The connection diagnostics: request, reply, error and timeout counts, reconnects, round trips, the queue and
+    /// the last error. Never waits for I/O.
+    /// </summary>
+    /// <exception cref="CiplinkException">A <see cref="CipDriver"/> (<see cref="CiplinkStatus.Unsupported"/>).</exception>
+    public SessionStats Stats() =>
+        SessionStats.Parse(Native.CallJson((out IntPtr j) => Native.ciplink_stats(_handle, out j)));
+
+    /// <summary>Zeroes the counters of <see cref="Stats"/> and forgets the last error and reconnect cause.</summary>
+    public void ResetStats() => Native.Check(Native.ciplink_reset_stats(_handle));
+
+    /// <summary>
     /// Raised when the link changes: "connected" (<see cref="Open"/> or a reconnect succeeded), "disconnected"
     /// (an open link was lost, with the error) and "reconnecting" (before each attempt, with its number and
     /// wait). <see cref="Close"/> and a failed <see cref="Open"/> raise nothing. Raised on the driver's callback
