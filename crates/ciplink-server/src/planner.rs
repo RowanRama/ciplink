@@ -138,11 +138,9 @@ fn request_size(name: &str, catalog: &Catalog) -> usize {
         Some(i) if i >= 65536 => 6,
         _ => 4,
     };
-    if base
-        .get(..8)
-        .is_some_and(|h| h.eq_ignore_ascii_case("program:"))
-    {
-        size += padded(base.split('.').next().unwrap_or_default());
+    let (prefix, _) = tagpath::program_split(base);
+    if !prefix.is_empty() {
+        size += padded(prefix.trim_end_matches('.'));
     }
     for token in &tokens[1..] {
         size += match &token.key {
