@@ -320,11 +320,12 @@ def test_request_deadline_fails_a_request_that_waited_too_long(sim):
     with pytest.raises(ValueError):
         LogixDriver(sim.address, request_deadline=0)
     with LogixDriver(sim.address, request_deadline=0.05) as plc:
+        value = plc.read("dint_ary[4]").value  # written back unchanged: other tests read it
         sim.cmd("fault", fault={"delay_ms": 300})
         try:
             async def main():
                 # the write runs alone for at least 300 ms; the read queued behind it waits that long
-                write = asyncio.ensure_future(plc.write_async("dint_ary[4]", 4))
+                write = asyncio.ensure_future(plc.write_async("dint_ary[4]", value))
                 read = asyncio.ensure_future(plc.read_async("dint1"))
                 return await asyncio.gather(write, read, return_exceptions=True)
 
