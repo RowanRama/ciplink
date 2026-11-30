@@ -61,8 +61,11 @@ the protocol and the HTTP endpoints) is the [Tag server page of the ciplink wiki
 - Writes are off unless a token has `write` patterns and the tag's settings make it writable.
 - Every write attempt, allowed or not, goes to the audit log.
 - Momentary buttons are released by the server when the client stops holding them.
-- The server binds to `127.0.0.1` by default. Put it behind a TLS proxy before opening it to a network: tokens
-  travel in clear text over plain `ws://` and `http://`.
+- The server binds to `127.0.0.1` by default. Give it a certificate (`tls_cert` and `tls_key` in `[server]`) or
+  put it behind a TLS proxy before opening it to a network: tokens travel in clear text over plain `ws://` and
+  `http://`.
+- One client cannot take the server over: hello, idle and send timeouts, message size, connection,
+  subscription and queued-write caps.
 
 ## Embed it
 
