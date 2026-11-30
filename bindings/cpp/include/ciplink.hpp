@@ -445,6 +445,77 @@ struct ConnectionEvent {
     }
 };
 
+/// A driver's connection diagnostics (Driver::stats). Times are in seconds; an optional is empty when there is
+/// nothing to report yet. Frame counters count what went over the wire (the driver's own Register Session, Forward
+/// Open and keep-alive frames included); `errors` counts requests that failed as a whole.
+struct SessionStats {
+    /// Where the link is now, and for how long it has been there.
+    ConnectionState state = ConnectionState::Closed;
+    double state_seconds = 0;
+    /// Request frames sent and reply frames received.
+    uint64_t requests = 0, replies = 0;
+    /// Requests that failed as a whole (an error returned, a failed keep-alive or open); per-tag errors do not count.
+    /// Modbus: a request that failed on the wire comes back as per-tag errors and shows in timeouts, crc_errors and
+    /// bad_frames, not here or in last_error.
+    uint64_t errors = 0;
+    /// Request frames that got no reply within the socket timeout.
+    uint64_t timeouts = 0;
+    /// Requests failed without being sent: queue full, past their deadline, made while reconnecting or closing, or made on the session thread.
+    uint64_t rejected = 0;
+    /// Background reconnects that succeeded, and why the link was last lost.
+    uint64_t reconnects = 0;
+    std::optional<std::string> last_reconnect_cause;
+    /// The last error a request failed with, and when (seconds since 1970 UTC).
+    std::optional<std::string> last_error;
+    std::optional<double> last_error_time;
+    /// Round trip of a request frame (sent to reply received): the last one, the mean and the longest.
+    std::optional<double> rtt_last, rtt_avg, rtt_max;
+    /// Requests waiting in the queue now, and how long the oldest has waited.
+    uint64_t queue_depth = 0;
+    std::optional<double> oldest_queued;
+    /// Bytes of the frames sent and received (S7comm-plus: the PDUs inside TLS).
+    uint64_t bytes_sent = 0, bytes_received = 0;
+    /// Modbus: RTU replies with a bad CRC, and malformed, short or unexpected replies (0 for other drivers).
+    uint64_t crc_errors = 0, bad_frames = 0;
+
+    /// The stats from the C library's JSON (see ciplink_stats).
+    static SessionStats from_json(const std::string& json) {
+        SessionStats s;
+        Value parsed = parse_json(json);
+        auto text = [](const Value& v) { return v.is_null() ? std::nullopt : std::optional<std::string>(v.as_string()); };
+        auto secs = [](const Value& v) { return v.is_null() ? std::nullopt : std::optional<double>(v.as_double()); };
+        for (auto& kv : parsed.as_struct()) {
+            const std::string& k = kv.first;
+            const Value& v = kv.second;
+            if (k == "state") {
+                const std::string& name = v.as_string();
+                s.state = name == "connected"      ? ConnectionState::Connected
+                          : name == "reconnecting" ? ConnectionState::Reconnecting
+                                                   : ConnectionState::Closed;
+            } else if (k == "state_seconds") s.state_seconds = v.as_double();
+            else if (k == "requests") s.requests = v.as_uint();
+            else if (k == "replies") s.replies = v.as_uint();
+            else if (k == "errors") s.errors = v.as_uint();
+            else if (k == "timeouts") s.timeouts = v.as_uint();
+            else if (k == "rejected") s.rejected = v.as_uint();
+            else if (k == "reconnects") s.reconnects = v.as_uint();
+            else if (k == "last_reconnect_cause") s.last_reconnect_cause = text(v);
+            else if (k == "last_error") s.last_error = text(v);
+            else if (k == "last_error_time") s.last_error_time = secs(v);
+            else if (k == "rtt_last") s.rtt_last = secs(v);
+            else if (k == "rtt_avg") s.rtt_avg = secs(v);
+            else if (k == "rtt_max") s.rtt_max = secs(v);
+            else if (k == "queue_depth") s.queue_depth = v.as_uint();
+            else if (k == "oldest_queued") s.oldest_queued = secs(v);
+            else if (k == "bytes_sent") s.bytes_sent = v.as_uint();
+            else if (k == "bytes_received") s.bytes_received = v.as_uint();
+            else if (k == "crc_errors") s.crc_errors = v.as_uint();
+            else if (k == "bad_frames") s.bad_frames = v.as_uint();
+        }
+        return s;
+    }
+};
+
 /// A running subscription from Logix::subscribe or Slc::subscribe (movable, not copyable). Destroying it or close()
 /// unsubscribes; once that returns its function is not running and will not run again (unless it is done from the
 /// subscription's own callback).
@@ -491,7 +562,8 @@ private:
 /// queued together go out as one read, and after a lost link the driver reconnects in the background (options
 /// "reconnect", "reconnect_min", "reconnect_max", "keep_alive"; see ciplink_logix_new). While it reconnects, reads
 /// and writes fail at once with a Comm error. Options "max_queue" (most requests waiting) and "request_deadline"
-/// (seconds a request may wait in the queue) bound the queue; both are off by default.
+/// (seconds a request may wait in the queue) bound the queue; both are off by default. stats() reports the
+/// connection's counters; option "hex_dump" logs every frame as hex through the Rust log facade.
 class Driver {
 public:
     Driver(Driver&&) noexcept = default;
@@ -517,6 +589,14 @@ public:
             default: return ConnectionState::Closed;
         }
     }
+
+    /// The connection diagnostics (counts, round trips, queue, last error). Never waits for I/O. Throws
+    /// (Unsupported) for a plain Cip driver.
+    SessionStats stats() const {
+        return SessionStats::from_json(json_call([&](char** o) { return ciplink_stats(h(), o); }));
+    }
+    /// Zeroes the counters of stats() and forgets the last error and reconnect cause.
+    void reset_stats() { detail::check(ciplink_reset_stats(h())); }
 
     /// Calls `f` with each change of the link (connected, disconnected, reconnecting) on the driver's callback
     /// thread; an empty `f` removes it. Once this returns the old function is not running and is destroyed.

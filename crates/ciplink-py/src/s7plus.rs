@@ -93,7 +93,8 @@ impl Drop for PyS7PlusDriver {
 impl PyS7PlusDriver {
     #[new]
     #[pyo3(signature = (path, socket_timeout=Some(10.0), init_tags=true, tls_fingerprint=None,
-                        reconnect=true, keep_alive=Some(15.0), max_queue=None, request_deadline=None))]
+                        reconnect=true, keep_alive=Some(15.0), max_queue=None, request_deadline=None,
+                        hex_dump=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         path: &str,
@@ -104,6 +105,7 @@ impl PyS7PlusDriver {
         keep_alive: Option<f64>,
         max_queue: Option<usize>,
         request_deadline: Option<f64>,
+        hex_dump: bool,
     ) -> PyResult<Self> {
         let options = S7PlusOptions::default()
             .with_socket_timeout(timeout(socket_timeout)?)
@@ -113,6 +115,7 @@ impl PyS7PlusDriver {
             session::session_options(reconnect, keep_alive)?,
             max_queue,
             request_deadline,
+            hex_dump,
         )?;
         Ok(PyS7PlusDriver {
             inner: S7PlusDriver::with_session(path, options, session).py()?,
@@ -136,8 +139,19 @@ impl PyS7PlusDriver {
 
     /// 'closed', 'connected' or 'reconnecting'.
     #[getter]
-    fn connection_state(&self) -> &'static str {
-        session::state_name(self.inner.connection_state())
+    fn connection_state(&self, py: Python<'_>) -> &'static str {
+        session::state_name(py.detach(|| self.inner.connection_state()))
+    }
+
+    /// The connection diagnostics as a dict (see `ciplink.subscription._Session.stats`). Never waits for I/O.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let stats = py.detach(|| self.inner.stats());
+        session::stats_dict(py, &stats)
+    }
+
+    /// Zeroes the counters of `stats` and forgets the last error and reconnect cause.
+    fn reset_stats(&self, py: Python<'_>) {
+        py.detach(|| self.inner.reset_stats());
     }
 
     /// Sets (or with None removes) `callback(event, error, attempt, delay)`, called on connection changes.

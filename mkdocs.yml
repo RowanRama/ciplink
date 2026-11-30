@@ -39,6 +39,7 @@ nav:
   - Guides:
       - Reading and writing tags: reading-writing.md
       - Async, subscriptions and reconnect: sessions.md
+      - Connection diagnostics: diagnostics.md
       - Tag list and controller info: tag-list.md
       - Tag descriptions: descriptions.md
       - SLC 500 and MicroLogix: slc.md

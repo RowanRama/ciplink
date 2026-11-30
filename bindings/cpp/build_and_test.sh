@@ -55,10 +55,14 @@ fi
 # start the simulators in this shell (so they can be killed on exit), then read their ports from their logs
 pids=()
 trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
-for sim in logix:example_controller.json slc:example_slc.json; do
-    "$target/ciplink-sim$exe" --config "$repo/tools/sim/${sim#*:}" --port 0 >"$out/sim_${sim%%:*}.log" 2>&1 &
-    pids+=($!)
-done
+# the Logix simulator takes commands (faults) from a file the tests append to; tail exits with this script
+export CIPLINK_TEST_LOGIX_COMMANDS="$out/sim_logix.commands"
+: >"$CIPLINK_TEST_LOGIX_COMMANDS"
+tail -f --pid=$$ "$CIPLINK_TEST_LOGIX_COMMANDS" |
+    "$target/ciplink-sim$exe" --config "$repo/tools/sim/example_controller.json" --port 0 >"$out/sim_logix.log" 2>&1 &
+pids+=($!)
+"$target/ciplink-sim$exe" --config "$repo/tools/sim/example_slc.json" --port 0 >"$out/sim_slc.log" 2>&1 &
+pids+=($!)
 for framing in mbap rtu; do
     "$target/ciplink-sim$exe" --config "$repo/tools/sim/example_modbus.json" --port 0 --framing "$framing" \
         >"$out/sim_modbus_$framing.log" 2>&1 &

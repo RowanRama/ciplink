@@ -35,8 +35,8 @@ use crate::packets::{
 };
 use crate::reader::Reader;
 use crate::session::{
-    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions,
-    SubscribeOptions, Subscription,
+    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions, SessionStats,
+    SubscribeOptions, Subscription, Traffic,
 };
 use crate::status;
 use crate::transport::{Connector, tcp_connector};
@@ -2392,6 +2392,10 @@ impl Protocol for Logix {
     fn keep_alive(&mut self) -> Result<()> {
         self.conn.keep_alive()
     }
+
+    fn attach_traffic(&mut self, traffic: Arc<Traffic>) {
+        self.conn.set_traffic(traffic);
+    }
 }
 
 impl LogixDriver {
@@ -2468,6 +2472,17 @@ impl LogixDriver {
     /// Where the link is: closed, connected, or reconnecting in the background. Never blocks on I/O.
     pub fn connection_state(&self) -> ConnectionState {
         self.session.state()
+    }
+
+    /// The connection diagnostics: request, reply, error and timeout counts, reconnects, round trips, the queue
+    /// and the last error (see [`SessionStats`]). Never waits for I/O.
+    pub fn stats(&self) -> SessionStats {
+        self.session.stats()
+    }
+
+    /// Zeroes the counters of [`stats`](Self::stats) and forgets the last error and reconnect cause.
+    pub fn reset_stats(&self) {
+        self.session.reset_stats();
     }
 
     /// Sets (or with None removes) the callback told of connection changes (connected, disconnected,

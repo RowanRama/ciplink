@@ -8,11 +8,11 @@
 
 use super::*;
 use ciplink_core::session::{
-    ConnectionCallback, ConnectionEvent, ConnectionState, Handle, SessionOptions, SubscribeOptions,
-    Subscription,
+    ConnectionCallback, ConnectionEvent, ConnectionState, Handle, SessionOptions, SessionStats,
+    SubscribeOptions, Subscription,
 };
 use std::sync::{Arc, Condvar};
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 /// Where a driver's link is ([`ciplink_connection_state`]).
 #[repr(C)]
@@ -80,7 +80,7 @@ fn seconds(j: &Json, key: &str) -> FfiResult<Duration> {
 
 /// The session keys of a Logix, SLC, Modbus or S7comm-plus options object: `reconnect`, `reconnect_min`,
 /// `reconnect_max`, `keep_alive`, `max_queue` (most requests waiting, null for no limit), `request_deadline`
-/// (seconds a request may wait in the queue, null for no limit).
+/// (seconds a request may wait in the queue, null for no limit), `hex_dump` (log every frame as hex, false).
 pub(crate) fn session_options(o: &Map<String, Json>) -> FfiResult<SessionOptions> {
     session_options_with(o, SessionOptions::default())
 }
@@ -92,6 +92,7 @@ pub(crate) fn session_options_with(
 ) -> FfiResult<SessionOptions> {
     let mut s = SessionOptions {
         reconnect: get_bool(o, "reconnect", true)?,
+        hex_dump: get_bool(o, "hex_dump", false)?,
         ..base
     };
     if let Some(j) = o.get("reconnect_min") {
@@ -511,6 +512,95 @@ pub unsafe extern "C" fn ciplink_connection_state(
         ConnectionState::Connected => CiplinkConnectionState::Connected,
         ConnectionState::Reconnecting => CiplinkConnectionState::Reconnecting,
     }
+}
+
+fn state_name(state: ConnectionState) -> &'static str {
+    match state {
+        ConnectionState::Closed => "closed",
+        ConnectionState::Connected => "connected",
+        ConnectionState::Reconnecting => "reconnecting",
+    }
+}
+
+/// The JSON of [`ciplink_stats`].
+pub(crate) fn stats_json(s: &SessionStats) -> String {
+    let secs = |d: Option<Duration>| d.map(|d| d.as_secs_f64());
+    serde_json::json!({
+        "state": state_name(s.state),
+        "state_seconds": s.state_duration.as_secs_f64(),
+        "requests": s.requests,
+        "replies": s.replies,
+        "errors": s.errors,
+        "timeouts": s.timeouts,
+        "rejected": s.rejected,
+        "reconnects": s.reconnects,
+        "last_reconnect_cause": s.last_reconnect_cause,
+        "last_error": s.last_error,
+        "last_error_time": s
+            .last_error_time
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64()),
+        "rtt_last": secs(s.rtt_last),
+        "rtt_avg": secs(s.rtt_avg),
+        "rtt_max": secs(s.rtt_max),
+        "queue_depth": s.queue_depth,
+        "oldest_queued": secs(s.oldest_queued),
+        "bytes_sent": s.bytes_sent,
+        "bytes_received": s.bytes_received,
+        "crc_errors": s.crc_errors,
+        "bad_frames": s.bad_frames,
+    })
+    .to_string()
+}
+
+/// The driver's connection diagnostics as a JSON object; never waits for I/O. Keys: `state` (`"closed"`,
+/// `"connected"`, `"reconnecting"`), `state_seconds` (time in that state), `requests` and `replies` (frames
+/// sent and received), `errors` (requests that failed as a whole; a Modbus request that failed on the wire comes
+/// back as per-tag errors instead), `timeouts` (frames without a reply in time), `rejected` (requests failed
+/// unsent: queue full, deadline, reconnecting or closing, made on the session thread), `reconnects` (background
+/// reconnects that succeeded), `last_reconnect_cause` (why the link was last lost, or null), `last_error` and
+/// `last_error_time` (seconds since 1970 UTC, or null), `rtt_last`, `rtt_avg`, `rtt_max` (round trip of a request
+/// frame in seconds, null before the first reply), `queue_depth` and `oldest_queued` (seconds the oldest queued
+/// request has waited, or null), `bytes_sent`, `bytes_received`, and for Modbus `crc_errors` and `bad_frames`.
+/// Unsupported for a plain CIP driver.
+///
+/// # Safety
+/// `handle` is NULL or a live handle; `out_json` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ciplink_stats(
+    handle: *const CiplinkDriver,
+    out_json: *mut *mut c_char,
+) -> CiplinkStatus {
+    with_handle(handle, |h| {
+        check_out(out_json)?;
+        let stats = match &h.driver {
+            Driver::Logix(d) => d.stats(),
+            Driver::Slc(d) => d.stats(),
+            Driver::Cip(_) => return Err(FfiError::Unsupported("stats")),
+            Driver::Modbus(d) => d.stats(),
+            Driver::S7Plus(d) => d.stats(),
+        };
+        put_string(out_json, stats_json(&stats))
+    })
+}
+
+/// Zeroes the counters of [`ciplink_stats`] and forgets the last error and reconnect cause. Unsupported for a
+/// plain CIP driver.
+///
+/// # Safety
+/// `handle` is NULL or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ciplink_reset_stats(handle: *const CiplinkDriver) -> CiplinkStatus {
+    with_handle(handle, |h| {
+        match &h.driver {
+            Driver::Logix(d) => d.reset_stats(),
+            Driver::Slc(d) => d.reset_stats(),
+            Driver::Cip(_) => return Err(FfiError::Unsupported("reset_stats")),
+            Driver::Modbus(d) => d.reset_stats(),
+            Driver::S7Plus(d) => d.reset_stats(),
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

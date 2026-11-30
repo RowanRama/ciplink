@@ -657,6 +657,46 @@ int main(int argc, char** argv) {
         expect_error(CIPLINK_STATUS_INVALID_ARGUMENT, [] { ciplink::Logix bad(logix_path, "{\"request_deadline\": 0}"); });
     });
 
+    run("stats_count_requests_a_timeout_and_a_reconnect", [] {
+        // the Logix simulator reads its commands from this file (build_and_test.sh)
+        const char* commands = std::getenv("CIPLINK_TEST_LOGIX_COMMANDS");
+        ciplink::Logix plc(logix_path, "{\"socket_timeout\": 0.3, \"reconnect_min\": 0.02}");
+        plc.open();
+        CHECK(plc.read_tag("dint1"));
+        ciplink::SessionStats s = plc.stats();
+        CHECK(s.state == ciplink::ConnectionState::Connected);
+        CHECK(s.requests > 0 && s.replies == s.requests && s.bytes_sent > 0);
+        CHECK(s.rtt_avg && s.rtt_max && *s.rtt_avg <= *s.rtt_max);
+        CHECK(s.errors == 0 && s.reconnects == 0 && !s.last_error && !s.oldest_queued);
+        if (!commands) {
+            std::cerr << "CIPLINK_TEST_LOGIX_COMMANDS not set: fault part skipped\n";
+            return;
+        }
+        std::ofstream(commands, std::ios::app) << "{\"cmd\": \"fault\", \"fault\": {\"drop_replies\": 1}}\n";
+        // reads succeed until the simulator takes the command; the next one times out and the link reconnects
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (plc.stats().errors == 0 && std::chrono::steady_clock::now() < deadline) {
+            try {
+                plc.read_tag("dint1");
+            } catch (const ciplink::Error&) {
+            }
+        }
+        s = plc.stats();
+        CHECK(s.errors == 1 && s.timeouts == 1 && s.last_error && s.last_error_time && s.last_reconnect_cause);
+        while (plc.stats().reconnects == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(plc.stats().reconnects == 1);
+        plc.reset_stats();
+        CHECK(plc.stats().requests == 0 && plc.stats().reconnects == 0);
+        ciplink::Cip cip(logix_path);
+        expect_error(CIPLINK_STATUS_UNSUPPORTED, [&] { cip.stats(); });
+        auto parsed = ciplink::SessionStats::from_json(
+            "{\"state\":\"reconnecting\",\"crc_errors\":2,\"rtt_last\":null,\"last_error\":\"x\"}");
+        CHECK(parsed.state == ciplink::ConnectionState::Reconnecting && parsed.crc_errors == 2);
+        CHECK(!parsed.rtt_last && parsed.last_error == std::string("x"));
+    });
+
     run("close_and_destroy_settle_pending_futures", [] {
         std::vector<std::future<std::vector<ciplink::Tag>>> pending;
         {

@@ -44,17 +44,19 @@ class ModbusDriver(_Session):
         none for ``rtu://``
     :param max_queue: most requests waiting in the driver's queue (one more fails at once), None for no limit
     :param request_deadline: seconds a request may wait in the queue (later it fails unsent), None for no limit
+    :param hex_dump: log every request and reply frame as hex at DEBUG level (logger ``ciplink.traffic``)
     """
 
     def __init__(self, path: str, map_file: Optional[str] = None, *, socket_timeout: float = 1.0,
                  max_registers: int = 125, max_bits: int = 2000, max_gap: int = 8, word_order: str = "ABCD",
                  write_multiple: bool = False, keep_alive_address: Optional[str] = None,
                  reconnect: bool = True, keep_alive: Union[float, None, str] = "auto",
-                 max_queue: Optional[int] = None, request_deadline: Optional[float] = None):
+                 max_queue: Optional[int] = None, request_deadline: Optional[float] = None,
+                 hex_dump: bool = False):
         self._init_session()
         self._core = _core.ModbusDriver(path, map_file, socket_timeout, max_registers, max_bits, max_gap,
                                         word_order, write_multiple, keep_alive_address, reconnect, keep_alive,
-                                        max_queue, request_deadline)
+                                        max_queue, request_deadline, bool(hex_dump))
 
     def __enter__(self):
         self.open()

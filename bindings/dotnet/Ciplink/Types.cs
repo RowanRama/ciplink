@@ -101,6 +101,13 @@ public class DriverOptions
     /// </summary>
     public TimeSpan? RequestDeadline { get; init; }
 
+    /// <summary>
+    /// Log every request and reply frame as hex at debug level, naming the endpoint. The native library logs through
+    /// the Rust <c>log</c> facade, which has no logger in a .NET process, so this only matters when the library is
+    /// built into a program that installs one. Default false.
+    /// </summary>
+    public bool HexDump { get; init; }
+
     internal virtual void AddTo(IDictionary<string, object?> json)
     {
         json["socket_timeout"] = SocketTimeout == System.Threading.Timeout.InfiniteTimeSpan ? null : SocketTimeout.TotalSeconds;
@@ -114,6 +121,7 @@ public class DriverOptions
         json["keep_alive"] = KeepAlive?.TotalSeconds;
         json["max_queue"] = MaxQueue;
         json["request_deadline"] = RequestDeadline?.TotalSeconds;
+        json["hex_dump"] = HexDump;
     }
 
     internal string ToJson()

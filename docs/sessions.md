@@ -31,7 +31,9 @@ change, the tag list uploaded before is kept, so a reconnect uploads nothing.
   and `reconnecting` with the attempt number, the wait before it and the error that keeps the link down (the loss
   for attempt 1, then the previous attempt's failure, e.g. `reconnect refused by the target`). A failed `open()`
   and `close()` send none.
-- `connection_state` is closed, connected or reconnecting, and never waits.
+- `connection_state` is closed, connected or reconnecting, and never waits. `stats()` adds the counters: requests,
+  replies, errors, timeouts, reconnects and their last cause, round trips and the queue. See
+  [Connection diagnostics](diagnostics.md).
 - The log says which driver: the session thread is named `ciplink-session <host:port>` and its log lines start
   with `ciplink session <host:port>:`; the callback thread is `ciplink-callbacks <host:port>`. A lost link and each
   failed or refused reconnect attempt are logged at warning level.

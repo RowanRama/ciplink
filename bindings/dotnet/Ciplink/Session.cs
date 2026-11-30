@@ -67,6 +67,92 @@ public sealed class ConnectionEventArgs : EventArgs
 }
 
 /// <summary>
+/// A driver's connection diagnostics (<see cref="Driver.Stats"/>). Frame counters count what went over the wire (the
+/// driver's own Register Session, Forward Open and keep-alive frames included); <see cref="Errors"/> counts requests
+/// that failed as a whole.
+/// </summary>
+public sealed record SessionStats
+{
+    /// <summary>Where the link is now.</summary>
+    public ConnectionState State { get; init; }
+    /// <summary>How long the link has been in <see cref="State"/>.</summary>
+    public TimeSpan StateDuration { get; init; }
+    /// <summary>Request frames sent.</summary>
+    public long Requests { get; init; }
+    /// <summary>Reply frames received.</summary>
+    public long Replies { get; init; }
+    /// <summary>Requests that failed as a whole (an error returned, a failed keep-alive or open); per-tag errors do not count.
+    /// Modbus: a request that failed on the wire comes back as per-tag errors and shows in Timeouts, CrcErrors and
+    /// BadFrames, not here or in LastError.</summary>
+    public long Errors { get; init; }
+    /// <summary>Request frames that got no reply within the socket timeout.</summary>
+    public long Timeouts { get; init; }
+    /// <summary>Requests failed without being sent: queue full, past their deadline, made while reconnecting or closing, or made on the session thread.</summary>
+    public long Rejected { get; init; }
+    /// <summary>Background reconnects that succeeded.</summary>
+    public long Reconnects { get; init; }
+    /// <summary>Why the link was last lost; null if it never was.</summary>
+    public string? LastReconnectCause { get; init; }
+    /// <summary>The last error a request failed with; null if none did.</summary>
+    public string? LastError { get; init; }
+    /// <summary>When <see cref="LastError"/> happened.</summary>
+    public DateTimeOffset? LastErrorTime { get; init; }
+    /// <summary>Round trip of the last request frame (sent to reply received); null before the first reply.</summary>
+    public TimeSpan? RttLast { get; init; }
+    /// <summary>Mean round trip of the request frames.</summary>
+    public TimeSpan? RttAvg { get; init; }
+    /// <summary>Longest round trip of a request frame.</summary>
+    public TimeSpan? RttMax { get; init; }
+    /// <summary>Requests waiting in the queue now (not counting the one in flight).</summary>
+    public long QueueDepth { get; init; }
+    /// <summary>How long the oldest queued request has waited; null with an empty queue.</summary>
+    public TimeSpan? OldestQueued { get; init; }
+    /// <summary>Bytes of the request frames sent (S7comm-plus: the PDUs inside TLS).</summary>
+    public long BytesSent { get; init; }
+    /// <summary>Bytes of the reply frames received.</summary>
+    public long BytesReceived { get; init; }
+    /// <summary>Modbus RTU replies with a bad CRC (0 for other drivers).</summary>
+    public long CrcErrors { get; init; }
+    /// <summary>Modbus replies that were malformed, short, from the wrong unit or not an answer (0 for other drivers).</summary>
+    public long BadFrames { get; init; }
+
+    internal static SessionStats Parse(string json)
+    {
+        JsonNode n = JsonNode.Parse(json)!;
+        static TimeSpan? Seconds(JsonNode? v) => (double?)v is double s ? TimeSpan.FromSeconds(s) : null;
+        double? errorTime = (double?)n["last_error_time"];
+        return new SessionStats
+        {
+            State = (string?)n["state"] switch
+            {
+                "connected" => ConnectionState.Connected,
+                "reconnecting" => ConnectionState.Reconnecting,
+                _ => ConnectionState.Closed,
+            },
+            StateDuration = Seconds(n["state_seconds"]) ?? TimeSpan.Zero,
+            Requests = (long)n["requests"]!,
+            Replies = (long)n["replies"]!,
+            Errors = (long)n["errors"]!,
+            Timeouts = (long)n["timeouts"]!,
+            Rejected = (long)n["rejected"]!,
+            Reconnects = (long)n["reconnects"]!,
+            LastReconnectCause = (string?)n["last_reconnect_cause"],
+            LastError = (string?)n["last_error"],
+            LastErrorTime = errorTime is double t ? DateTimeOffset.FromUnixTimeMilliseconds((long)(t * 1000)) : null,
+            RttLast = Seconds(n["rtt_last"]),
+            RttAvg = Seconds(n["rtt_avg"]),
+            RttMax = Seconds(n["rtt_max"]),
+            QueueDepth = (long)n["queue_depth"]!,
+            OldestQueued = Seconds(n["oldest_queued"]),
+            BytesSent = (long)n["bytes_sent"]!,
+            BytesReceived = (long)n["bytes_received"]!,
+            CrcErrors = (long)n["crc_errors"]!,
+            BadFrames = (long)n["bad_frames"]!,
+        };
+    }
+}
+
+/// <summary>
 /// A running subscription from <see cref="Driver.Subscribe"/>: its tags are read every interval, in the driver's
 /// request queue (packed with other callers' reads), and the tags whose value or error changed are delivered
 /// through <see cref="Changed"/> and the async enumerator. The first delivery has every tag. A failed read or a lost

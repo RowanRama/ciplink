@@ -30,6 +30,8 @@ struct Device {
     drop_next: u32,
     /// RTU: the next reply has a bad CRC.
     bad_crc_next: bool,
+    /// The next reply is cut to this many bytes, then silence.
+    cut_next: Option<usize>,
     /// MBAP: a reply with an older transaction id goes out before the next reply.
     stale_next: bool,
     /// RTU: a late reply to an earlier request sits in the input.
@@ -59,6 +61,7 @@ impl Device {
             requests: Vec::new(),
             drop_next: 0,
             bad_crc_next: false,
+            cut_next: None,
             stale_next: false,
             garbage_next: false,
             late_next: None,
@@ -117,13 +120,20 @@ impl Device {
                     let n = out.len();
                     out[n - 1] ^= 0xFF;
                 }
+                if let Some(n) = self.cut_next.take() {
+                    out.truncate(n);
+                }
                 self.output.extend(out);
             } else {
                 if std::mem::take(&mut self.stale_next) {
                     self.output
                         .extend(mbap_frame(tid.wrapping_sub(1), unit, &[3, 2, 0xAA, 0xBB]));
                 }
-                self.output.extend(mbap_frame(tid, unit, &reply));
+                let mut out = mbap_frame(tid, unit, &reply);
+                if let Some(n) = self.cut_next.take() {
+                    out.truncate(n);
+                }
+                self.output.extend(out);
             }
         }
     }
@@ -663,6 +673,9 @@ fn rtu_bad_crc_is_a_comm_result_and_the_next_read_is_good() {
     );
     assert!(d.connected());
     assert!(d.read(&["hr0"]).expect("read")[0].is_ok());
+    let s = d.stats();
+    assert_eq!((s.crc_errors, s.bad_frames, s.errors), (1, 0, 0), "{s:?}");
+    assert_eq!((s.requests, s.replies), (2, 2), "the bad frame is a reply");
 }
 
 #[test]
@@ -683,6 +696,8 @@ fn rtu_late_reply_is_drained() {
     let r = d.read(&["co0"]).expect("read");
     assert_eq!(kind(&r[0]), Some(ErrorKind::Comm));
     assert!(d.read(&["co0"]).expect("read")[0].is_ok());
+    let s = d.stats();
+    assert_eq!((s.timeouts, s.bad_frames, s.crc_errors), (1, 1, 0), "{s:?}");
 }
 
 #[test]
@@ -715,6 +730,11 @@ fn rtu_rejected_reply_drains_and_later_replies_are_good() {
     assert_eq!(
         r[0].error.as_ref().map(|e| e.message.as_str()),
         Some("bad reply from unit 1")
+    );
+    assert_eq!(
+        d.stats().bad_frames,
+        1,
+        "a reply that does not answer the request"
     );
     for _ in 0..3 {
         assert_eq!(value(&d.read(&["hr200"]).expect("read"), 0), Value::UInt(2));
@@ -846,6 +866,32 @@ fn tcp_late_reply_with_old_transaction_id_is_skipped() {
     fake.dev().stale_next = true;
     let r = d.read(&["hr0"]).expect("read");
     assert_eq!(value(&r, 0), Value::UInt(5));
+    let s = d.stats();
+    assert_eq!(
+        (s.requests, s.replies, s.bad_frames),
+        (1, 1, 1),
+        "the stale reply is a bad frame, not a reply: {s:?}"
+    );
+}
+
+#[test]
+fn rtu_short_reply_is_a_bad_frame_and_a_timeout() {
+    let (d, fake) = driver_with("rtu+tcp://h", ModbusOptions::default());
+    fake.dev().cut_next = Some(4);
+    let r = d.read(&["hr0"]).expect("read");
+    assert_eq!(kind(&r[0]), Some(ErrorKind::Comm));
+    assert!(d.read(&["hr0"]).expect("read")[0].is_ok());
+    let s = d.stats();
+    assert_eq!((s.bad_frames, s.timeouts, s.crc_errors), (1, 1, 0), "{s:?}");
+}
+
+#[test]
+fn tcp_short_reply_is_a_bad_frame_and_a_timeout() {
+    let (d, fake) = driver_with("tcp://h", ModbusOptions::default());
+    fake.dev().cut_next = Some(9);
+    assert!(matches!(d.read(&["hr0"]), Err(Error::Comm(_))));
+    let s = d.stats();
+    assert_eq!((s.bad_frames, s.timeouts), (1, 1), "{s:?}");
 }
 
 #[test]

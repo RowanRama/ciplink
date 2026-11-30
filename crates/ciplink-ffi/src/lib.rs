@@ -584,7 +584,8 @@ fn create(
 /// each failed one, 0.1), `reconnect_max` (longest wait between attempts, 10), `keep_alive` (seconds without
 /// traffic before a keep-alive request, null for never, 30), `max_queue` (most requests waiting in the queue: one
 /// more fails at once with a Comm error, null for no limit, the default), `request_deadline` (seconds a request may
-/// wait in the queue: one taken later fails with a Comm error without being sent, null for no limit, the default).
+/// wait in the queue: one taken later fails with a Comm error without being sent, null for no limit, the default),
+/// `hex_dump` (log every request and reply frame as hex at debug level through the Rust `log` facade, false).
 ///
 /// # Safety
 /// `path` and `options_json` are NULL or NUL-terminated strings; `out` is NULL or writable.
@@ -605,7 +606,7 @@ pub unsafe extern "C" fn ciplink_logix_new(
 }
 
 /// Creates an SLC 500 / MicroLogix driver. Options: `socket_timeout` (default 5), `connection_size` (500), and
-/// `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline` as
+/// `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline`, `hex_dump` as
 /// [`ciplink_logix_new`].
 ///
 /// # Safety

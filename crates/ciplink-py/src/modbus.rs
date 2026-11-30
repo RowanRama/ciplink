@@ -76,7 +76,7 @@ impl PyModbusDriver {
     #[new]
     #[pyo3(signature = (path, map_file=None, socket_timeout=1.0, max_registers=125, max_bits=2000, max_gap=8,
                         word_order="ABCD", write_multiple=false, keep_alive_address=None, reconnect=true,
-                        keep_alive=None, max_queue=None, request_deadline=None))]
+                        keep_alive=None, max_queue=None, request_deadline=None, hex_dump=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         path: &str,
@@ -92,6 +92,7 @@ impl PyModbusDriver {
         keep_alive: Option<&Bound<'_, PyAny>>,
         max_queue: Option<usize>,
         request_deadline: Option<f64>,
+        hex_dump: bool,
     ) -> PyResult<Self> {
         let map = map_file.map(TagMap::load).transpose().py()?;
         let word_order = WordOrder::parse(word_order).ok_or_else(|| {
@@ -118,7 +119,7 @@ impl PyModbusDriver {
             Some(k) if !k.is_none() => session::session_options(reconnect, Some(k.extract()?))?,
             _ => session::session_options(reconnect, None)?,
         };
-        let session = session::with_limits(session, max_queue, request_deadline)?;
+        let session = session::with_limits(session, max_queue, request_deadline, hex_dump)?;
         Ok(PyModbusDriver {
             inner: ModbusDriver::with_session(path, options, session, modbus_connector()).py()?,
         })
@@ -141,8 +142,19 @@ impl PyModbusDriver {
 
     /// 'closed', 'connected' or 'reconnecting'.
     #[getter]
-    fn connection_state(&self) -> &'static str {
-        session::state_name(self.inner.connection_state())
+    fn connection_state(&self, py: Python<'_>) -> &'static str {
+        session::state_name(py.detach(|| self.inner.connection_state()))
+    }
+
+    /// The connection diagnostics as a dict (see `ciplink.subscription._Session.stats`). Never waits for I/O.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let stats = py.detach(|| self.inner.stats());
+        session::stats_dict(py, &stats)
+    }
+
+    /// Zeroes the counters of `stats` and forgets the last error and reconnect cause.
+    fn reset_stats(&self, py: Python<'_>) {
+        py.detach(|| self.inner.reset_stats());
     }
 
     fn read<'py>(&self, py: Python<'py>, tags: Vec<String>) -> PyResult<Bound<'py, PyList>> {

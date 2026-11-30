@@ -20,9 +20,12 @@
 mod batch;
 mod dispatch;
 mod handle;
+mod stats;
 mod subscribe;
 
 pub use handle::Handle;
+pub use stats::SessionStats;
+pub(crate) use stats::Traffic;
 pub use subscribe::{Changes, SubscribeOptions, Subscription};
 
 use std::collections::VecDeque;
@@ -34,6 +37,7 @@ use std::time::{Duration, Instant};
 use batch::{Job, merge_reads, split_reads, take_batch};
 use dispatch::{Dispatcher, panic_message};
 use handle::{Completer, Panic, mark_session_thread, own_thread_error};
+use stats::Calls;
 use subscribe::{SubShared, next_due, random_phase};
 
 use crate::cip::TagResult;
@@ -59,6 +63,9 @@ pub struct SessionOptions {
     /// `CommError("request waited longer than its deadline of S s in the queue")` without being sent. A request
     /// already sent is bounded by the socket timeout instead. None (the default) has no limit.
     pub request_deadline: Option<Duration>,
+    /// Log every request and reply frame as hex at debug level (log target `ciplink::traffic`), naming the
+    /// endpoint. Default false.
+    pub hex_dump: bool,
 }
 
 impl Default for SessionOptions {
@@ -70,6 +77,7 @@ impl Default for SessionOptions {
             keep_alive: Some(Duration::from_secs(30)),
             max_queue: None,
             request_deadline: None,
+            hex_dump: false,
         }
     }
 }
@@ -86,9 +94,10 @@ impl SessionOptions {
 }
 
 /// Where the link is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConnectionState {
     /// Never opened, closed by the user, or lost with reconnect off. Requests run as before (and fail as before).
+    #[default]
     Closed,
     /// Opened, and not lost since.
     Connected,
@@ -155,6 +164,8 @@ pub(crate) trait Protocol: Send + 'static {
     fn write(&mut self, items: &[(&str, Value)]) -> Result<Vec<TagResult>>;
     /// The cheap request sent when the link has been idle for `SessionOptions::keep_alive`.
     fn keep_alive(&mut self) -> Result<()>;
+    /// Gives the link layer the session's wire counters (called once, by `Session::new`).
+    fn attach_traffic(&mut self, _traffic: Arc<Traffic>) {}
 }
 
 // ------------------------------------------------------------------------------------------------ session
@@ -168,6 +179,14 @@ fn closed_error() -> Error {
 fn reconnecting_error(cause: Option<&Error>) -> Error {
     let cause = cause.map_or_else(String::new, Error::to_string);
     Error::comm(format!("not connected, reconnecting: {cause}"))
+}
+
+/// Moves `q` to `state`, restarting the time in state if it changed.
+fn set_state<P>(q: &mut Queue<P>, state: ConnectionState) {
+    if q.state != state {
+        q.state = state;
+        q.since = Instant::now();
+    }
 }
 
 /// The error of a request beyond `SessionOptions::max_queue`.
@@ -257,6 +276,10 @@ struct Queue<P> {
     jobs: VecDeque<Queued<P>>,
     subs: Vec<SubEntry>,
     state: ConnectionState,
+    /// When `state` began.
+    since: Instant,
+    /// The call counters of [`SessionStats`].
+    calls: Calls,
     /// The Disconnected error, while Reconnecting.
     cause: Option<Error>,
     attempt: u32,
@@ -283,6 +306,8 @@ struct Shared<P: Protocol> {
     dispatcher: Dispatcher,
     events: Arc<Events>,
     close_lock: Mutex<()>,
+    /// The wire counters, shared with the protocol's link layer.
+    traffic: Arc<Traffic>,
 }
 
 /// A protocol state run by a session thread. Dropping it stops the thread (see [`Session::stop`]).
@@ -345,9 +370,11 @@ impl<P: Protocol> Shared<P> {
 }
 
 impl<P: Protocol> Session<P> {
-    pub(crate) fn new(protocol: P, options: SessionOptions) -> Self {
-        let facts = Arc::new(protocol.facts(None));
+    pub(crate) fn new(mut protocol: P, options: SessionOptions) -> Self {
         let endpoint = protocol.endpoint();
+        let traffic = Arc::new(Traffic::new(endpoint.clone(), options.hex_dump));
+        protocol.attach_traffic(Arc::clone(&traffic));
+        let facts = Arc::new(protocol.facts(None));
         let dispatcher = Dispatcher::new(&endpoint);
         Session {
             shared: Arc::new(Shared {
@@ -358,6 +385,8 @@ impl<P: Protocol> Session<P> {
                     jobs: VecDeque::new(),
                     subs: Vec::new(),
                     state: ConnectionState::Closed,
+                    since: Instant::now(),
+                    calls: Calls::default(),
                     cause: None,
                     attempt: 0,
                     retry_at: None,
@@ -372,6 +401,7 @@ impl<P: Protocol> Session<P> {
                 dispatcher,
                 events: Arc::new(Events::default()),
                 close_lock: Mutex::new(()),
+                traffic,
             }),
         }
     }
@@ -412,6 +442,44 @@ impl<P: Protocol> Session<P> {
         self.shared.lock_queue().state
     }
 
+    /// The connection diagnostics; never blocks on I/O.
+    pub(crate) fn stats(&self) -> SessionStats {
+        let now = Instant::now();
+        let mut stats = {
+            let q = self.shared.lock_queue();
+            let mut stats = SessionStats {
+                state: q.state,
+                ..SessionStats::default()
+            };
+            stats.state_duration = now.saturating_duration_since(q.since);
+            stats.queue_depth = q.jobs.len();
+            stats.oldest_queued = q
+                .jobs
+                .iter()
+                .map(|queued| queued.at)
+                .min()
+                .map(|at| now.saturating_duration_since(at));
+            stats.errors = q.calls.errors;
+            stats.rejected = q.calls.rejected;
+            stats.reconnects = q.calls.reconnects;
+            stats.last_reconnect_cause = q.calls.last_reconnect_cause.clone();
+            if let Some((error, at)) = &q.calls.last_error {
+                stats.last_error = Some(error.clone());
+                stats.last_error_time = Some(*at);
+            }
+            stats
+        };
+        self.shared.traffic.fill(&mut stats);
+        stats
+    }
+
+    /// Zeroes the counters of [`stats`](Self::stats) and forgets the last error and reconnect cause; the
+    /// connection state and the queue are left as they are.
+    pub(crate) fn reset_stats(&self) {
+        self.shared.lock_queue().calls = Calls::default();
+        self.shared.traffic.reset();
+    }
+
     fn handle<T: Send + 'static>(&self) -> (Handle<T>, Completer<T>) {
         Handle::new(self.shared.dispatcher.clone())
     }
@@ -441,6 +509,7 @@ impl<P: Protocol> Session<P> {
 
     fn submit(&self, job: Job<P>) {
         let mut q = self.shared.lock_queue();
+        let mut queue_full = false;
         let reject = if q.thread_id == Some(std::thread::current().id()) {
             Some(own_thread_error())
         } else if q.stopping.is_some() {
@@ -454,16 +523,18 @@ impl<P: Protocol> Session<P> {
             .map(|max| (max, Self::waiting_requests(&q)))
             .and_then(|(max, waiting)| (waiting >= max).then_some(waiting))
         {
-            log::warn!(
-                "ciplink session {}: request queue full ({waiting} waiting)",
-                self.shared.endpoint
-            );
+            queue_full = true;
             Some(queue_full_error(waiting))
         } else {
             None
         };
         if let Some(error) = reject {
+            q.calls.rejected += 1;
             drop(q);
+            // logged without the queue lock: a logger may wait for a lock a stats() caller holds (the GIL)
+            if queue_full {
+                log::warn!("ciplink session {}: {error}", self.shared.endpoint);
+            }
             job.fail(error);
             return;
         }
@@ -608,7 +679,7 @@ impl<P: Protocol> Session<P> {
         let mut q = self.shared.lock_queue();
         let (jobs, subs) = Self::take_all(&mut q);
         if q.thread_id.is_none() {
-            q.state = ConnectionState::Closed;
+            set_state(&mut q, ConnectionState::Closed);
             drop(q);
             Self::fail_all(jobs, subs);
             return self.update(P::close);
@@ -761,6 +832,7 @@ fn next_work<P: Protocol>(shared: &Shared<P>) -> Work<P> {
             for queued in batch.into_iter().rev() {
                 q.jobs.push_front(queued);
             }
+            q.calls.rejected += late.len() as u64;
             drop(guard);
             let deadline = deadline.unwrap_or_default();
             log::warn!(
@@ -826,7 +898,7 @@ fn stop_here<P: Protocol>(shared: &Shared<P>, mode: StopMode, done: Option<Compl
     });
     let mut q = shared.lock_queue();
     if mode == StopMode::Close || q.state == ConnectionState::Reconnecting {
-        q.state = ConnectionState::Closed;
+        set_state(&mut q, ConnectionState::Closed);
     }
     q.cause = None;
     q.attempt = 0;
@@ -960,9 +1032,12 @@ fn after_work<P: Protocol>(shared: &Shared<P>, outcome: Outcome) {
     let mut q = shared.lock_queue();
     let now = Instant::now();
     q.last_activity = now;
+    if let Some(error) = &outcome.error {
+        q.calls.failed(error);
+    }
     if outcome.opened {
         let was = q.state;
-        q.state = ConnectionState::Connected;
+        set_state(&mut q, ConnectionState::Connected);
         q.cause = None;
         q.attempt = 0;
         q.retry_at = None;
@@ -981,6 +1056,7 @@ fn after_work<P: Protocol>(shared: &Shared<P>, outcome: Outcome) {
         Some(error @ Error::Comm(_)) => error,
         _ => Error::comm("connection lost"),
     };
+    q.calls.last_reconnect_cause = Some(cause.to_string());
     let reconnect = shared.options.reconnect;
     let fail_with = if reconnect {
         reconnecting_error(Some(&cause))
@@ -991,13 +1067,14 @@ fn after_work<P: Protocol>(shared: &Shared<P>, outcome: Outcome) {
         .into_iter()
         .partition(|queued| queued.job.needs_link());
     q.jobs = kept;
+    q.calls.rejected += failed.len() as u64;
     let subs: Vec<_> = q.subs.iter().map(|e| Arc::clone(&e.sub)).collect();
     let mut events = vec![ConnectionEvent::Disconnected {
         error: cause.clone(),
     }];
     if reconnect {
         let delay = shared.options.reconnect_min;
-        q.state = ConnectionState::Reconnecting;
+        set_state(&mut q, ConnectionState::Reconnecting);
         q.attempt = 1;
         q.retry_at = Some(now.checked_add(delay).unwrap_or(now));
         q.cause = Some(cause.clone());
@@ -1007,7 +1084,7 @@ fn after_work<P: Protocol>(shared: &Shared<P>, outcome: Outcome) {
             cause: cause.clone(),
         });
     } else {
-        q.state = ConnectionState::Closed;
+        set_state(&mut q, ConnectionState::Closed);
     }
     drop(q);
     log::warn!(
@@ -1055,9 +1132,11 @@ fn reconnect<P: Protocol>(shared: &Shared<P>) {
         return;
     }
     let now = Instant::now();
+    let mut failed_attempt = None;
     let event = match reopened {
         Ok(()) => {
-            q.state = ConnectionState::Connected;
+            set_state(&mut q, ConnectionState::Connected);
+            q.calls.reconnects += 1;
             q.attempt = 0;
             q.cause = None;
             q.retry_at = None;
@@ -1066,11 +1145,7 @@ fn reconnect<P: Protocol>(shared: &Shared<P>) {
             ConnectionEvent::Connected
         }
         Err(cause) => {
-            log::warn!(
-                "ciplink session {}: reconnect attempt {} failed: {cause}",
-                shared.endpoint,
-                q.attempt
-            );
+            failed_attempt = Some((q.attempt, cause.clone()));
             q.attempt = q.attempt.saturating_add(1);
             let delay = backoff(
                 shared.options.reconnect_min,
@@ -1086,6 +1161,13 @@ fn reconnect<P: Protocol>(shared: &Shared<P>) {
         }
     };
     drop(q);
+    // logged without the queue lock: a logger may wait for a lock a stats() caller holds (the GIL)
+    if let Some((attempt, cause)) = failed_attempt {
+        log::warn!(
+            "ciplink session {}: reconnect attempt {attempt} failed: {cause}",
+            shared.endpoint
+        );
+    }
     shared.emit(vec![event]);
 }
 

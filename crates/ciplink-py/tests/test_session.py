@@ -5,6 +5,7 @@ connection events and reconnect, closing with work pending, and the callback and
 
 import asyncio
 import gc
+import logging
 import os
 import sys
 import threading
@@ -305,6 +306,97 @@ def test_bad_session_options_are_value_errors(sim):
     with LogixDriver(sim.address) as plc:
         with pytest.raises(ValueError):
             plc.subscribe("dint1", interval=0)
+
+
+# ---- diagnostics
+
+
+STATS_KEYS = {"state", "state_seconds", "requests", "replies", "errors", "timeouts", "rejected", "reconnects",
+              "last_reconnect_cause", "last_error", "last_error_time", "rtt_last", "rtt_avg", "rtt_max",
+              "queue_depth", "oldest_queued", "bytes_sent", "bytes_received", "crc_errors", "bad_frames"}
+
+
+def test_stats_count_requests_a_timeout_and_a_reconnect(sim, caplog):
+    caplog.set_level(logging.DEBUG, logger="ciplink")
+    plc = LogixDriver(sim.address, socket_timeout=0.3, keep_alive=None, hex_dump=True)
+    try:
+        assert plc.open()
+        assert plc.read("dint1").error is None
+        s = plc.stats()
+        assert set(s) == STATS_KEYS
+        assert s["state"] == "connected" and s["requests"] > 0 and s["replies"] == s["requests"]
+        assert s["bytes_sent"] > 0 and 0 < s["rtt_avg"] <= s["rtt_max"]
+        assert (s["errors"], s["timeouts"], s["reconnects"], s["last_error"]) == (0, 0, 0, None)
+        dump = [r.getMessage() for r in caplog.records if r.name == "ciplink.traffic"]
+        assert any(" >>> " in m for m in dump) and any(" <<< " in m for m in dump)
+        assert all(m.startswith(sim.address) for m in dump), dump[:1]
+
+        # the dropped reply times out, fails the read and loses the link, which reconnects
+        sim.cmd("fault", fault={"drop_replies": 1})
+        with pytest.raises(CommError) as failed:
+            plc.read("dint1")
+        s = plc.stats()
+        assert (s["errors"], s["timeouts"]) == (1, 1)
+        assert s["last_error"] == str(failed.value)
+        assert abs(s["last_error_time"] - time.time()) < 60 and s["last_reconnect_cause"]
+        assert wait_for(lambda: plc.stats()["reconnects"] == 1, timeout=10), plc.stats()
+
+        plc.reset_stats()
+        s = plc.stats()
+        assert (s["requests"], s["reconnects"], s["last_error"]) == (0, 0, None)
+    finally:
+        plc.close()
+
+
+_STATS_WHILE_RECONNECTING = """
+import socket, sys, threading, time
+from ciplink import ModbusDriver
+
+listener = socket.create_server(("127.0.0.1", 0))
+port = listener.getsockname()[1]
+accepted = []
+threading.Thread(target=lambda: accepted.append(listener.accept()[0]), daemon=True).start()
+plc = ModbusDriver(f"tcp://127.0.0.1:{port}", keep_alive=None, socket_timeout=1.0)
+events = []
+plc.on_connection(events.append)
+assert plc.open()
+while not accepted:
+    time.sleep(0.01)
+accepted[0].close()
+listener.close()  # every reconnect attempt is refused, and each one logs a warning
+try:
+    plc.read("hr0")
+except Exception:
+    pass
+deadline = time.monotonic() + 30
+while sum(e.event == "reconnecting" for e in events) < 4:  # stats() with the GIL held, as a health check would
+    plc.stats()
+    assert time.monotonic() < deadline, events
+plc.close()
+print("ok")
+"""
+
+
+def test_stats_while_reconnect_attempts_fail_does_not_deadlock():
+    # stats() polled while failed reconnect attempts log warnings (which take the GIL) must not hang
+    import subprocess
+
+    try:
+        done = subprocess.run([sys.executable, "-c", _STATS_WHILE_RECONNECTING], capture_output=True, text=True,
+                              timeout=60)
+    except subprocess.TimeoutExpired:
+        pytest.fail("stats() deadlocked against a failed reconnect attempt")
+    assert done.returncode == 0 and done.stdout.strip() == "ok", done.stderr[-2000:]
+
+
+def test_stats_of_every_session_driver_have_the_same_keys(sim):
+    from ciplink import ModbusDriver, S7PlusDriver
+
+    with SLCDriver(sim.address) as slc:
+        assert set(slc.stats()) == STATS_KEYS and slc.stats()["requests"] > 0
+    for driver in (ModbusDriver("tcp://127.0.0.1:1"), S7PlusDriver("127.0.0.1:1")):
+        s = driver.stats()
+        assert set(s) == STATS_KEYS and s["state"] == "closed" and s["requests"] == 0
 
 
 def test_max_queue_fails_a_request_beyond_it_at_once(sim):
