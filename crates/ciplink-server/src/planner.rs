@@ -270,6 +270,17 @@ struct Run<'a> {
     index: HashMap<&'a str, usize>,
 }
 
+impl Run<'_> {
+    /// (first index, element count) of the run's read that serves `members`.
+    fn span(&self, members: &[String]) -> (usize, usize) {
+        let indexes = members
+            .iter()
+            .filter_map(|t| self.index.get(t.as_str()).copied());
+        let start = indexes.clone().min().unwrap_or(0);
+        (start, indexes.max().unwrap_or(start) - start + 1)
+    }
+}
+
 /// A merge of the reads under one key.
 struct Merged {
     reads: Vec<Pending>,
@@ -278,180 +289,207 @@ struct Merged {
     name: String,
 }
 
-/// The reads for `tags` in packet order. `catalog` holds the tag definitions; names in `no_group` (lowercase)
-/// are not read whole; `budget` is bytes per packet; `together(struct path)` is true if the requested tags under
-/// that struct are always read in one read.
-pub fn plan(
-    tags: &[String],
-    catalog: &Catalog,
-    whole_max_bytes: u64,
-    no_group: &HashSet<String>,
-    budget: usize,
-    together: Option<&dyn Fn(&str) -> bool>,
-) -> Vec<Read> {
-    let mut parsed: HashMap<&str, Vec<Token>> = HashMap::new();
-    let mut ancestors: Vec<(&str, Vec<String>)> = Vec::new(); // structs above a tag that read whole, deepest first
-    let mut depth: HashMap<&str, HashMap<String, usize>> = HashMap::new(); // tag -> key -> tokens of that struct
-    let mut names: HashMap<String, String> = HashMap::new(); // struct key -> read name
-    let mut sizes: IndexMap<String, u64> = IndexMap::new(); // struct key -> structure size
-    let mut levels: HashMap<String, usize> = HashMap::new(); // struct key -> number of tokens
-    let mut whole: HashMap<String, &str> = HashMap::new(); // key -> requested tag that is itself that struct
-    let mut elements: IndexMap<String, Vec<(usize, &str)>> = IndexMap::new(); // array key -> requested elements
-    let mut arrays: HashMap<String, (String, usize)> = HashMap::new(); // array key -> (name, element size)
-    let mut seen = HashSet::new();
-    for tag in tags {
-        let Some(tokens) = tokenize(tag) else {
-            continue;
+/// The requested elements of the 1-D atomic arrays, by lowercase array path.
+#[derive(Default)]
+struct Elements<'a> {
+    /// array key -> (index, tag) of the requested elements
+    requested: IndexMap<String, Vec<(usize, &'a str)>>,
+    /// array key -> (array path, element size)
+    arrays: HashMap<String, (String, usize)>,
+}
+
+/// What [`plan`] knows of the requested tags: the structs above them that can be read whole and the runs of array
+/// elements, each under a key (a lowercase struct path; a run's key also holds a `{`, which no struct key does).
+struct Groups<'a> {
+    catalog: &'a Catalog,
+    /// tag -> its tokens
+    parsed: HashMap<&'a str, Vec<Token>>,
+    /// tag -> struct key -> tokens of that struct
+    depth: HashMap<&'a str, HashMap<String, usize>>,
+    /// struct key -> read name
+    names: HashMap<String, String>,
+    /// struct key -> structure size, in the order found
+    sizes: IndexMap<String, u64>,
+    /// struct key -> number of tokens
+    levels: HashMap<String, usize>,
+    /// struct keys that are themselves a requested tag
+    whole: HashSet<String>,
+    /// key -> the requested tags its read can serve
+    under: HashMap<String, HashSet<&'a str>>,
+    /// run key -> the run
+    runs: HashMap<String, Run<'a>>,
+}
+
+impl<'a> Groups<'a> {
+    /// Step 1: the structs above each tag (and the tag itself) that can be read whole, deepest first, and the
+    /// requested elements of atomic arrays.
+    fn find(
+        catalog: &'a Catalog,
+        tags: &'a [String],
+        no_group: &HashSet<String>,
+    ) -> (Self, Elements<'a>) {
+        let mut groups = Groups {
+            catalog,
+            parsed: HashMap::new(),
+            depth: HashMap::new(),
+            names: HashMap::new(),
+            sizes: IndexMap::new(),
+            levels: HashMap::new(),
+            whole: HashSet::new(),
+            under: HashMap::new(),
+            runs: HashMap::new(),
         };
-        if !seen.insert(tag.to_lowercase()) {
-            continue;
-        }
-        let n = tokens.len();
-        let last = &tokens[n - 1].key;
-        let Some(info) = catalog.info(tag) else {
-            continue;
-        };
-        if !info.dims.is_empty() && matches!(last, Tok::Name(_)) {
-            continue; // an array read without an index (its first element only)
-        }
-        if let (true, Tok::Index(i)) = (n > 1, last) {
-            let array = join(&tokens[..n - 1]);
-            let akey = array.to_lowercase();
-            if let Some(size) = element_size(catalog.info(&array))
-                && !no_group.contains(&akey)
-            {
-                elements
-                    .entry(akey.clone())
-                    .or_default()
-                    .push((*i, tag.as_str()));
-                arrays.insert(akey, (array, size));
-            }
-        }
-        let mut found = Vec::new();
-        for k in (1..=n).rev() {
-            if k < n {
-                // the slice gains token k: a name, or an index of an array that is not BOOLs
-                match &tokens[k].key {
-                    Tok::Multi(_) => break,
-                    Tok::Index(_) => {
-                        if !catalog.info(&join(&tokens[..k])).is_some_and(|a| !bools(a)) {
-                            break;
-                        }
-                    }
-                    Tok::Name(_) => {}
-                }
-            }
-            let prefix = join(&tokens[..k]);
-            let key = prefix.to_lowercase();
-            if no_group.contains(&key) {
-                continue;
-            }
-            let Some(size) = struct_size(catalog, catalog.info(&prefix), &tokens[k - 1].key) else {
+        let mut elements = Elements::default();
+        let mut seen = HashSet::new();
+        for tag in tags {
+            let Some(tokens) = tokenize(tag) else {
                 continue;
             };
-            depth
-                .entry(tag.as_str())
-                .or_default()
-                .insert(key.clone(), k);
-            names.entry(key.clone()).or_insert(prefix);
-            sizes.insert(key.clone(), size);
-            levels.insert(key.clone(), k);
-            if k == n {
-                whole.insert(key, tag.as_str());
-            } else {
-                found.push(key);
+            if !seen.insert(tag.to_lowercase()) {
+                continue;
             }
+            let n = tokens.len();
+            let last = &tokens[n - 1].key;
+            let Some(info) = catalog.info(tag) else {
+                continue;
+            };
+            if !info.dims.is_empty() && matches!(last, Tok::Name(_)) {
+                continue; // an array read without an index (its first element only)
+            }
+            if let (true, Tok::Index(i)) = (n > 1, last) {
+                let array = join(&tokens[..n - 1]);
+                let akey = array.to_lowercase();
+                if let Some(size) = element_size(catalog.info(&array))
+                    && !no_group.contains(&akey)
+                {
+                    elements
+                        .requested
+                        .entry(akey.clone())
+                        .or_default()
+                        .push((*i, tag.as_str()));
+                    elements.arrays.insert(akey, (array, size));
+                }
+            }
+            for k in (1..=n).rev() {
+                if k < n {
+                    // the slice gains token k: a name, or an index of an array that is not BOOLs
+                    match &tokens[k].key {
+                        Tok::Multi(_) => break,
+                        Tok::Index(_) => {
+                            if !catalog.info(&join(&tokens[..k])).is_some_and(|a| !bools(a)) {
+                                break;
+                            }
+                        }
+                        Tok::Name(_) => {}
+                    }
+                }
+                let prefix = join(&tokens[..k]);
+                let key = prefix.to_lowercase();
+                if no_group.contains(&key) {
+                    continue;
+                }
+                let Some(size) = struct_size(catalog, catalog.info(&prefix), &tokens[k - 1].key)
+                else {
+                    continue;
+                };
+                groups
+                    .depth
+                    .entry(tag.as_str())
+                    .or_default()
+                    .insert(key.clone(), k);
+                groups.names.entry(key.clone()).or_insert(prefix);
+                groups.sizes.insert(key.clone(), size);
+                groups.levels.insert(key.clone(), k);
+                if k == n {
+                    groups.whole.insert(key.clone());
+                }
+                groups.under.entry(key).or_default().insert(tag.as_str());
+            }
+            groups.parsed.insert(tag.as_str(), tokens);
         }
-        ancestors.push((tag.as_str(), found));
-        parsed.insert(tag.as_str(), tokens);
+        (groups, elements)
     }
 
-    let mut under: HashMap<String, HashSet<&str>> = HashMap::new(); // key -> the tags it can serve
-    for (tag, found) in &ancestors {
-        for key in found {
-            under.entry(key.clone()).or_default().insert(tag);
-        }
-    }
-    for (key, tag) in &whole {
-        under.entry(key.clone()).or_default().insert(tag);
-    }
-    let mut candidates: BTreeSet<String> = under
-        .iter()
-        .filter(|(key, served)| {
-            served.len() >= 2
-                && (whole.contains_key(*key)
-                    || sizes.get(*key).is_some_and(|s| *s <= whole_max_bytes))
-        })
-        .map(|(key, _)| key.clone())
-        .collect();
-
-    // array runs: the requested elements, split where bridging the gap alone would break the cost rule
-    let mut runs: HashMap<String, Run> = HashMap::new();
-    for (akey, items) in &mut elements {
-        items.sort_unstable();
-        let (array, size) = &arrays[akey];
-        let mut clusters: Vec<Vec<(usize, &str)>> = Vec::new();
-        for &(index, tag) in items.iter() {
-            let gap = clusters.last().and_then(|c| c.last()).map(|&(prev, _)| {
-                index
-                    .saturating_sub(prev)
-                    .saturating_sub(1)
-                    .saturating_mul(*size)
-            });
-            if gap.is_none_or(|g| g as u64 > BYTES_PER_READ) {
-                clusters.push(Vec::new());
-            }
-            if let Some(c) = clusters.last_mut() {
-                c.push((index, tag));
-            }
-        }
-        for (c, cluster) in clusters.iter().enumerate() {
-            if cluster.len() >= 2 {
-                let key = format!("{akey}{{{c}"); // a "{" is never in a struct key
-                under.insert(key.clone(), cluster.iter().map(|&(_, t)| t).collect());
-                runs.insert(
-                    key.clone(),
-                    Run {
-                        array: array.clone(),
-                        size: *size,
-                        index: cluster.iter().map(|&(i, t)| (t, i)).collect(),
-                    },
-                );
-                candidates.insert(key);
-            }
-        }
-    }
-
-    let start_of = |run: &Run, members: &[String]| -> (usize, usize) {
-        let indexes = members
+    /// Step 2: the struct keys worth trying: those serving two tags or more that are a requested tag themselves or
+    /// at most `whole_max_bytes`.
+    fn candidates(&self, whole_max_bytes: u64) -> BTreeSet<String> {
+        self.under
             .iter()
-            .filter_map(|t| run.index.get(t.as_str()).copied());
-        let start = indexes.clone().min().unwrap_or(0);
-        (start, indexes.max().unwrap_or(start) - start + 1)
-    };
-    // the read name and sizes of the read of `key` that serves `members`
-    let group = |key: &str, members: &[String]| -> (String, (usize, usize)) {
-        match runs.get(key) {
+            .filter(|(key, served)| {
+                served.len() >= 2
+                    && (self.whole.contains(*key)
+                        || self.sizes.get(*key).is_some_and(|s| *s <= whole_max_bytes))
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Step 3: the runs of requested elements, split where bridging the gap alone would break the cost rule;
+    /// returns their keys.
+    fn add_runs(&mut self, mut elements: Elements<'a>) -> Vec<String> {
+        let mut keys = Vec::new();
+        for (akey, items) in &mut elements.requested {
+            items.sort_unstable();
+            let (array, size) = &elements.arrays[akey];
+            let mut clusters: Vec<Vec<(usize, &str)>> = Vec::new();
+            for &(index, tag) in items.iter() {
+                let gap = clusters.last().and_then(|c| c.last()).map(|&(prev, _)| {
+                    index
+                        .saturating_sub(prev)
+                        .saturating_sub(1)
+                        .saturating_mul(*size)
+                });
+                if gap.is_none_or(|g| g as u64 > BYTES_PER_READ) {
+                    clusters.push(Vec::new());
+                }
+                if let Some(c) = clusters.last_mut() {
+                    c.push((index, tag));
+                }
+            }
+            for (c, cluster) in clusters.iter().enumerate() {
+                if cluster.len() >= 2 {
+                    let key = format!("{akey}{{{c}"); // a "{" is never in a struct key
+                    self.under
+                        .insert(key.clone(), cluster.iter().map(|&(_, t)| t).collect());
+                    self.runs.insert(
+                        key.clone(),
+                        Run {
+                            array: array.clone(),
+                            size: *size,
+                            index: cluster.iter().map(|&(i, t)| (t, i)).collect(),
+                        },
+                    );
+                    keys.push(key);
+                }
+            }
+        }
+        keys
+    }
+
+    /// The read name and sizes of the read of `key` that serves `members`.
+    fn group(&self, key: &str, members: &[String]) -> (String, (usize, usize)) {
+        match self.runs.get(key) {
             None => {
-                let name = names.get(key).cloned().unwrap_or_default();
-                let reply = to_usize(sizes.get(key).copied().unwrap_or(0)).saturating_add(10);
-                let request = request_size(&name, catalog);
+                let name = self.names.get(key).cloned().unwrap_or_default();
+                let reply = to_usize(self.sizes.get(key).copied().unwrap_or(0)).saturating_add(10);
+                let request = request_size(&name, self.catalog);
                 (name, (request, reply))
             }
             Some(run) => {
-                let (start, count) = start_of(run, members);
+                let (start, count) = run.span(members);
                 let element = format!("{}[{start}]", run.array);
                 let reply = count.saturating_mul(run.size).saturating_add(8);
                 (
                     format!("{element}{{{count}}}"),
-                    (request_size(&element, catalog), reply),
+                    (request_size(&element, self.catalog), reply),
                 )
             }
         }
-    };
-    // the reads with the ones all under `key` merged at the first one's place, None if fewer than two
-    let merge = |key: &str, reads: &[Pending]| -> Option<Merged> {
-        let served = under.get(key)?;
+    }
+
+    /// The reads with the ones all under `key` merged at the first one's place, None if fewer than two.
+    fn merge(&self, key: &str, reads: &[Pending]) -> Option<Merged> {
+        let served = self.under.get(key)?;
         let covered: Vec<usize> = (0..reads.len())
             .filter(|&i| reads[i].members.iter().all(|t| served.contains(t.as_str())))
             .collect();
@@ -462,7 +500,7 @@ pub fn plan(
             .iter()
             .flat_map(|&i| reads[i].members.iter().cloned())
             .collect();
-        let (name, size) = group(key, &members);
+        let (name, size) = self.group(key, &members);
         let before: usize = covered.iter().map(|&i| reads[i].size.1).sum();
         let extra = size.1 as i128 - before as i128;
         let mut new = Vec::with_capacity(reads.len() + 1 - covered.len());
@@ -484,120 +522,168 @@ pub fn plan(
             extra,
             name,
         })
-    };
-    let sizes_of =
-        |reads: &[Pending]| -> Vec<(usize, usize)> { reads.iter().map(|r| r.size).collect() };
+    }
 
-    // start plain, sized as chunks() sizes them
-    let mut reads: Vec<Pending> = tags
-        .iter()
+    /// Step 5: the `together` structs read whole, outermost first, ignoring whole_max_bytes and the cost rule but
+    /// fitting one packet; they are candidates no more.
+    fn merge_together(
+        &self,
+        reads: &mut Vec<Pending>,
+        candidates: &mut BTreeSet<String>,
+        together: &dyn Fn(&str) -> bool,
+        budget: usize,
+    ) {
+        let fits = budget.saturating_sub(8 + VERSION_REPLY);
+        let mut keys: Vec<&String> = self
+            .sizes
+            .iter()
+            .filter(|(k, s)| {
+                self.under.get(*k).is_some_and(|u| u.len() >= 2)
+                    && to_usize(**s).saturating_add(10) <= fits
+            })
+            .map(|(k, _)| k)
+            .collect();
+        keys.sort_by_key(|k| self.levels.get(*k).copied().unwrap_or(0)); // stable: upload order within a level
+        for key in keys {
+            if together(self.names.get(key).map_or("", String::as_str)) {
+                if let Some(merged) = self.merge(key, reads) {
+                    *reads = merged.reads;
+                }
+                candidates.remove(key);
+            }
+        }
+    }
+
+    /// Step 6: the best candidate merged, again and again: lowest extra bytes per read saved, then most reads
+    /// saved, then key; each only within the cost rule and never adding a packet over the plain reads.
+    fn merge_best(
+        &self,
+        reads: &mut Vec<Pending>,
+        mut candidates: BTreeSet<String>,
+        no_group: &HashSet<String>,
+        budget: usize,
+    ) {
+        let limit = packets(&sizes_of(reads), budget);
+        loop {
+            let mut best: Option<(String, Merged)> = None;
+            for key in &candidates {
+                let Some(merged) = self.merge(key, reads) else {
+                    continue;
+                };
+                if merged.extra > i128::from(BYTES_PER_READ) * merged.saved as i128
+                    || no_group.contains(&merged.name.to_lowercase())
+                    || packets(&sizes_of(&merged.reads), budget) > limit
+                {
+                    continue;
+                }
+                let better = best.as_ref().is_none_or(|(_, b)| {
+                    (merged.extra * b.saved as i128)
+                        .cmp(&(b.extra * merged.saved as i128))
+                        .then(b.saved.cmp(&merged.saved))
+                        == Ordering::Less
+                });
+                if better {
+                    best = Some((key.clone(), merged));
+                }
+            }
+            let Some((key, merged)) = best else { break };
+            *reads = merged.reads;
+            candidates.remove(&key);
+        }
+    }
+
+    /// Step 7: each read with the paths that slice its tags out of the value read.
+    fn finish(&self, reads: Vec<Pending>) -> Vec<Read> {
+        reads
+            .into_iter()
+            .map(|r| {
+                let members = match &r.key {
+                    None => vec![(r.name.clone(), None)],
+                    Some(key) => match self.runs.get(key) {
+                        Some(run) => {
+                            let (start, _) = run.span(&r.members);
+                            r.members
+                                .iter()
+                                .map(|t| {
+                                    let i = run.index.get(t.as_str()).copied().unwrap_or(start);
+                                    (t.clone(), Some(vec![Key::Index(i - start)]))
+                                })
+                                .collect()
+                        }
+                        None => r
+                            .members
+                            .iter()
+                            .map(|t| (t.clone(), self.path(t, key)))
+                            .collect(),
+                    },
+                };
+                Read {
+                    name: r.name,
+                    members,
+                }
+            })
+            .collect()
+    }
+
+    /// The keys that slice `tag` out of the read of struct `key`, None when the read is the tag itself.
+    fn path(&self, tag: &str, key: &str) -> Option<Vec<Key>> {
+        let tokens = self.parsed.get(tag).map_or(&[][..], Vec::as_slice);
+        let k = self
+            .depth
+            .get(tag)
+            .and_then(|d| d.get(key))
+            .copied()
+            .unwrap_or(tokens.len());
+        (k < tokens.len()).then(|| {
+            tokens[k..]
+                .iter()
+                .map(|tok| match &tok.key {
+                    Tok::Name(n) => Key::Member(n.clone()),
+                    Tok::Index(i) => Key::Index(*i),
+                    // never in a path: find() stops slicing at a multi-dimensional index
+                    Tok::Multi(v) => Key::Index(v.first().copied().unwrap_or(0)),
+                })
+                .collect()
+        })
+    }
+}
+
+fn sizes_of(reads: &[Pending]) -> Vec<(usize, usize)> {
+    reads.iter().map(|r| r.size).collect()
+}
+
+/// Step 4: one plain read per tag, sized as [`chunks`] sizes them.
+fn plain_reads(tags: &[String], catalog: &Catalog) -> Vec<Pending> {
+    tags.iter()
         .map(|tag| Pending {
             key: None,
             members: vec![tag.clone()],
             size: read_size(tag, catalog),
             name: tag.clone(),
         })
-        .collect();
-    if let Some(together) = together {
-        // outermost first; ignores whole_max_bytes and the cost rule, but must fit one packet
-        let fits = budget.saturating_sub(8 + VERSION_REPLY);
-        let mut keys: Vec<&String> = sizes
-            .iter()
-            .filter(|(k, s)| {
-                under.get(*k).is_some_and(|u| u.len() >= 2)
-                    && to_usize(**s).saturating_add(10) <= fits
-            })
-            .map(|(k, _)| k)
-            .collect();
-        keys.sort_by_key(|k| levels.get(*k).copied().unwrap_or(0)); // stable: upload order within a level
-        for key in keys {
-            if together(names.get(key).map_or("", String::as_str)) {
-                if let Some(merged) = merge(key, &reads) {
-                    reads = merged.reads;
-                }
-                candidates.remove(key);
-            }
-        }
-    }
-    let limit = packets(&sizes_of(&reads), budget);
-    loop {
-        // best: lowest extra bytes per read saved, then most reads saved, then key
-        let mut best: Option<(String, Merged)> = None;
-        for key in &candidates {
-            let Some(merged) = merge(key, &reads) else {
-                continue;
-            };
-            if merged.extra > i128::from(BYTES_PER_READ) * merged.saved as i128
-                || no_group.contains(&merged.name.to_lowercase())
-                || packets(&sizes_of(&merged.reads), budget) > limit
-            {
-                continue;
-            }
-            let better = best.as_ref().is_none_or(|(_, b)| {
-                (merged.extra * b.saved as i128)
-                    .cmp(&(b.extra * merged.saved as i128))
-                    .then(b.saved.cmp(&merged.saved))
-                    == Ordering::Less
-            });
-            if better {
-                best = Some((key.clone(), merged));
-            }
-        }
-        let Some((key, merged)) = best else { break };
-        reads = merged.reads;
-        candidates.remove(&key);
-    }
-
-    reads
-        .into_iter()
-        .map(|r| {
-            let members = match &r.key {
-                None => vec![(r.name.clone(), None)],
-                Some(key) => match runs.get(key) {
-                    Some(run) => {
-                        let (start, _) = start_of(run, &r.members);
-                        r.members
-                            .iter()
-                            .map(|t| {
-                                let i = run.index.get(t.as_str()).copied().unwrap_or(start);
-                                (t.clone(), Some(vec![Key::Index(i - start)]))
-                            })
-                            .collect()
-                    }
-                    None => r
-                        .members
-                        .iter()
-                        .map(|t| {
-                            let tokens = parsed.get(t.as_str()).map_or(&[][..], Vec::as_slice);
-                            let k = depth
-                                .get(t.as_str())
-                                .and_then(|d| d.get(key))
-                                .copied()
-                                .unwrap_or(tokens.len());
-                            let path = (k < tokens.len()).then(|| {
-                                tokens[k..]
-                                    .iter()
-                                    .map(|tok| match &tok.key {
-                                        Tok::Name(n) => Key::Member(n.clone()),
-                                        Tok::Index(i) => Key::Index(*i),
-                                        // never in a path: plan() stops slicing at a multi-dimensional index
-                                        Tok::Multi(v) => {
-                                            Key::Index(v.first().copied().unwrap_or(0))
-                                        }
-                                    })
-                                    .collect()
-                            });
-                            (t.clone(), path)
-                        })
-                        .collect(),
-                },
-            };
-            Read {
-                name: r.name,
-                members,
-            }
-        })
         .collect()
+}
+
+/// The reads for `tags` in packet order. `catalog` holds the tag definitions; names in `no_group` (lowercase)
+/// are not read whole; `budget` is bytes per packet; `together(struct path)` is true if the requested tags under
+/// that struct are always read in one read.
+pub fn plan(
+    tags: &[String],
+    catalog: &Catalog,
+    whole_max_bytes: u64,
+    no_group: &HashSet<String>,
+    budget: usize,
+    together: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<Read> {
+    let (mut groups, elements) = Groups::find(catalog, tags, no_group);
+    let mut candidates = groups.candidates(whole_max_bytes);
+    candidates.extend(groups.add_runs(elements));
+    let mut reads = plain_reads(tags, catalog);
+    if let Some(together) = together {
+        groups.merge_together(&mut reads, &mut candidates, together, budget);
+    }
+    groups.merge_best(&mut reads, candidates, no_group, budget);
+    groups.finish(reads)
 }
 
 /// `reads` (a plan) split into lists of about one packet each, packed as [`packets`] counts them.
