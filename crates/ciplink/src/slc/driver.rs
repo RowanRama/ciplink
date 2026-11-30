@@ -85,7 +85,8 @@ impl SlcDriver {
     ///
     /// Calls through it bypass the session queue: they serialize on the connection's lock against the
     /// session thread, are not packed and do not reconnect; prefer this driver's own methods. Do not call
-    /// `SlcDriver` methods while holding its [`lock`](CipDriver::lock) guard, or the call deadlocks.
+    /// `SlcDriver` methods while holding its [`lock`](CipDriver::lock) guard, or the call deadlocks. A setting
+    /// changed through it shows in this driver's accessors after the next request.
     pub fn cip(&self) -> &CipDriver {
         &self.cip
     }
@@ -135,24 +136,26 @@ impl SlcDriver {
         self.session.set_connection_callback(callback);
     }
 
-    /// Maximum connected message size.
+    /// Maximum connected message size, as of the latest request or setter. Never waits for I/O.
     pub fn connection_size(&self) -> u16 {
-        self.cip.connection_size()
+        self.session.facts().connection_size
     }
 
     /// Sets the connection size used by the next Forward Open.
     pub fn set_connection_size(&self, size: u16) -> Result<()> {
-        self.cip.set_connection_size(size)
+        self.session
+            .update(|state| state.cip.set_connection_size(size))
     }
 
-    /// The socket timeout.
+    /// The socket timeout, as of the latest request or setter. Never waits for I/O.
     pub fn socket_timeout(&self) -> Option<Duration> {
-        self.cip.socket_timeout()
+        self.session.facts().socket_timeout
     }
 
     /// Sets the socket timeout.
     pub fn set_socket_timeout(&self, timeout: Option<Duration>) -> Result<()> {
-        self.cip.set_socket_timeout(timeout)
+        self.session
+            .update(|state| state.cip.set_socket_timeout(timeout))
     }
 
     /// Identifies the target at `path` (SLC path rules) with ListIdentity over a session of its own.
@@ -293,10 +296,22 @@ pub(crate) struct Slc {
     vsn: Arc<Mutex<[u8; 4]>>,
 }
 
-impl Protocol for Slc {
-    type Facts = ();
+/// What [`SlcDriver`]'s accessors read without waiting for the request in flight.
+pub(crate) struct SlcFacts {
+    connection_size: u16,
+    socket_timeout: Option<Duration>,
+}
 
-    fn facts(&self, _: Option<&()>) {}
+impl Protocol for Slc {
+    type Facts = SlcFacts;
+
+    fn facts(&self, _: Option<&SlcFacts>) -> SlcFacts {
+        let conn = self.cip.lock();
+        SlcFacts {
+            connection_size: conn.connection_size(),
+            socket_timeout: conn.socket_timeout(),
+        }
+    }
 
     fn endpoint(&self) -> String {
         let conn = self.cip.lock();
@@ -305,6 +320,11 @@ impl Protocol for Slc {
 
     fn open(&mut self) -> Result<bool> {
         self.cip.open() // a session only, as before sessions
+    }
+
+    /// As `open`, failing with the cause (the OS error of a failed connect) for the reconnect events.
+    fn reopen(&mut self) -> Result<bool> {
+        self.cip.lock().open_with_cause()
     }
 
     fn close(&mut self) -> Result<()> {

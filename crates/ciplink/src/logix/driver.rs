@@ -1632,7 +1632,7 @@ impl Logix {
         for (dt, probe) in applied {
             self.aoi_applied.set(&dt, probe);
         }
-        self.aoi_applied.prune();
+        self.prune_probes();
         self.definitions_changed();
         Ok(())
     }
@@ -1883,9 +1883,7 @@ impl Logix {
 
     /// A tag's dict, its data types with their AOI probes.
     pub(crate) fn tag_py(&self, tag: &TagDef) -> PyObj {
-        let mut obj = tag.to_py();
-        add_aoi_under(&mut obj, &tag.data_type, &self.aoi_applied);
-        obj
+        tag_py(tag, &self.aoi_applied)
     }
 
     /// A member's dict, its data types with their AOI probes.
@@ -1895,27 +1893,55 @@ impl Logix {
         obj
     }
 
-    fn tags_py(&self) -> PyObj {
-        PyObj::Dict(
-            self.tags
-                .iter()
-                .map(|(name, tag)| (PyObj::Str(name.clone()), self.tag_py(tag)))
-                .collect(),
-        )
+    /// Forgets the AOI probes of data types no longer reachable from the tags, the data types or the template
+    /// cache (a data type parsed again is a new object, with no probe until probed).
+    fn prune_probes(&mut self) {
+        let mut reachable = BTreeSet::new();
+        let roots = self
+            .tags
+            .values()
+            .filter_map(|tag| match &tag.data_type {
+                TypeRef::Struct(dt) => Some(dt),
+                TypeRef::Atomic(_) => None,
+            })
+            .chain(self.data_types.values())
+            .chain(self.cache.udts.values());
+        for dt in roots {
+            AppliedProbes::mark_reachable(dt, &mut reachable);
+        }
+        self.aoi_applied.retain(&reachable);
     }
+}
 
-    fn data_types_py(&self) -> PyObj {
-        PyObj::Dict(
-            self.data_types
-                .iter()
-                .map(|(name, dt)| {
-                    let mut obj = dt.to_py();
-                    add_aoi(&mut obj, dt, &self.aoi_applied);
-                    (name.clone().map_or(PyObj::None, PyObj::Str), obj)
-                })
-                .collect(),
-        )
-    }
+/// A tag's dict, its data types with their AOI probes.
+fn tag_py(tag: &TagDef, applied: &AppliedProbes) -> PyObj {
+    let mut obj = tag.to_py();
+    add_aoi_under(&mut obj, &tag.data_type, applied);
+    obj
+}
+
+fn tags_py(tags: &IndexMap<String, TagDef>, applied: &AppliedProbes) -> PyObj {
+    PyObj::Dict(
+        tags.iter()
+            .map(|(name, tag)| (PyObj::Str(name.clone()), tag_py(tag, applied)))
+            .collect(),
+    )
+}
+
+fn data_types_py(
+    data_types: &IndexMap<Option<String>, Arc<DataType>>,
+    applied: &AppliedProbes,
+) -> PyObj {
+    PyObj::Dict(
+        data_types
+            .iter()
+            .map(|(name, dt)| {
+                let mut obj = dt.to_py();
+                add_aoi(&mut obj, dt, applied);
+                (name.clone().map_or(PyObj::None, PyObj::Str), obj)
+            })
+            .collect(),
+    )
 }
 
 /// The identity entries of `info`, as Python's `ModuleIdentityObject` dict plus the keyswitch.
@@ -2053,9 +2079,30 @@ impl AppliedProbes {
         self.0.clear();
     }
 
-    /// Forgets the probes of data types nothing else refers to any more.
-    fn prune(&mut self) {
-        self.0.retain(|_, (dt, _)| Arc::strong_count(dt) > 1);
+    /// Adds the keys of `data_type` and of the structures nested in it to `reachable`.
+    fn mark_reachable(data_type: &DataType, reachable: &mut BTreeSet<usize>) {
+        if !reachable.insert(Self::key(data_type)) {
+            return;
+        }
+        for member in data_type.internal_tags.values() {
+            if let TypeRef::Struct(dt) = &member.data_type {
+                Self::mark_reachable(dt, reachable);
+            }
+        }
+    }
+
+    /// Keeps only the probes of the data types in `reachable`, keys of live data types from
+    /// [`mark_reachable`](Self::mark_reachable) (an entry holds its `Arc`, so a live data type at its key is its own).
+    fn retain(&mut self, reachable: &BTreeSet<usize>) {
+        self.0.retain(|key, _| reachable.contains(key));
+    }
+
+    /// The applied probes, each with its data type.
+    fn entries(&self) -> Vec<(Arc<DataType>, AoiProbe)> {
+        self.0
+            .values()
+            .map(|(dt, probe)| (Arc::clone(dt), probe.clone()))
+            .collect()
     }
 
     /// The probes of `data_type` and of the structures nested in it, from `self` into `out`.
@@ -2256,7 +2303,7 @@ pub(crate) struct LogixFacts {
     tags_generation: u64,
     tags: Arc<IndexMap<String, TagDef>>,
     data_types: Arc<IndexMap<Option<String>, Arc<DataType>>>,
-    probes: Arc<Vec<(Arc<DataType>, AoiProbe)>>,
+    probes: Arc<AppliedProbes>,
 }
 
 impl Protocol for Logix {
@@ -2278,13 +2325,7 @@ impl Protocol for Logix {
             _ => (
                 Arc::new(self.tags.clone()),
                 Arc::new(self.data_types.clone()),
-                Arc::new(
-                    self.aoi_applied
-                        .0
-                        .values()
-                        .map(|(dt, probe)| (Arc::clone(dt), probe.clone()))
-                        .collect(),
-                ),
+                Arc::new(self.aoi_applied.clone()),
             ),
         };
         LogixFacts {
@@ -2315,7 +2356,7 @@ impl Protocol for Logix {
         if self.conn.connected() {
             return Ok(true);
         }
-        if !self.conn.open()? {
+        if !self.conn.open_with_cause()? {
             return Ok(false);
         }
         if let Err(err) = self.initialize_driver(true) {
@@ -2765,20 +2806,21 @@ impl LogixDriver {
             return;
         }
         let (tags, probes) = {
-            let from = other.lock();
+            // as of the other's latest request, without waiting for its request in flight
+            let from = other.session.facts();
             let mut probes = AppliedProbes::default();
             let mut seen = BTreeSet::new();
             for tag in from.tags.values() {
-                from.aoi_applied
+                from.probes
                     .copy_reachable(&tag.data_type, &mut probes, &mut seen);
             }
-            (from.tags.clone(), probes)
+            (IndexMap::clone(&from.tags), probes)
         };
         self.session.update(|state| {
             state.tags = tags;
             state.tags_generation += 1;
             state.aoi_applied.0.extend(probes.0);
-            state.aoi_applied.prune();
+            state.prune_probes();
             state.definitions_changed();
         });
     }
@@ -2818,7 +2860,7 @@ impl LogixDriver {
             tags_from: from,
             tags,
             data_types: IndexMap::clone(&facts.data_types),
-            probes: Vec::clone(&facts.probes),
+            probes: facts.probes.entries(),
         }
     }
 
@@ -2827,27 +2869,33 @@ impl LogixDriver {
         IndexMap::clone(&self.session.facts().data_types)
     }
 
-    /// The AOI probe of a data type, None if it is not an AOI or was not probed.
+    /// The AOI probe of a data type, None if it is not an AOI or was not probed. As of the latest request:
+    /// never waits for I/O.
     pub fn aoi_probe(&self, data_type_name: &str) -> Option<AoiProbe> {
-        let state = self.lock();
-        let data_type = state.data_types.get(&Some(data_type_name.to_owned()))?;
-        state.aoi_applied.get(data_type).cloned()
+        let facts = self.session.facts();
+        let data_type = facts.data_types.get(&Some(data_type_name.to_owned()))?;
+        facts.probes.get(data_type).cloned()
     }
 
-    /// `tags` (and `tags_json`) as the Python driver's dict, without type classes, AOI probes included.
+    /// `tags` (and `tags_json`) as the Python driver's dict, without type classes, AOI probes included. As of
+    /// the latest request: never waits for I/O.
     pub fn tags_py(&self) -> PyObj {
-        self.lock().tags_py()
+        let facts = self.session.facts();
+        tags_py(&facts.tags, &facts.probes)
     }
 
-    /// `data_types` as the Python driver's dict, without type classes, AOI probes included.
+    /// `data_types` as the Python driver's dict, without type classes, AOI probes included. As of the latest
+    /// request: never waits for I/O.
     pub fn data_types_py(&self) -> PyObj {
-        self.lock().data_types_py()
+        let facts = self.session.facts();
+        data_types_py(&facts.data_types, &facts.probes)
     }
 
-    /// A tag list (from [`get_tag_list`](Self::get_tag_list)) as the Python driver's list of dicts.
+    /// A tag list (from [`get_tag_list`](Self::get_tag_list)) as the Python driver's list of dicts, with the AOI
+    /// probes as of the latest request. Never waits for I/O.
     pub fn tag_list_py(&self, tags: &[TagDef]) -> PyObj {
-        let state = self.lock();
-        PyObj::List(tags.iter().map(|tag| state.tag_py(tag)).collect())
+        let facts = self.session.facts();
+        PyObj::List(tags.iter().map(|tag| tag_py(tag, &facts.probes)).collect())
     }
 
     /// `info` as the Python driver's dict (`status` as a list of its two bytes). Never waits for I/O.
@@ -2922,6 +2970,46 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    fn data_type(name: &str) -> Arc<DataType> {
+        Arc::new(DataType {
+            name: Some(name.to_owned()),
+            internal_tags: IndexMap::new(),
+            attributes: Vec::new(),
+            template: TemplateMakeup {
+                object_definition_size: 0,
+                structure_size: 0,
+                member_count: 0,
+                structure_handle: 0,
+            },
+            string: None,
+            members: Vec::new(),
+            bit_members: IndexMap::new(),
+            private_members: indexmap::IndexSet::new(),
+        })
+    }
+
+    #[test]
+    fn probes_of_data_types_parsed_again_are_pruned_though_a_snapshot_holds_them() {
+        let mut l = logix(500);
+        let old = data_type("Valve");
+        l.data_types.insert(Some("Valve".into()), Arc::clone(&old));
+        l.aoi_applied.set(&old, AoiProbe::default());
+        let snapshot = l.facts(None);
+        // the next upload parses the type again: a new object, and only the snapshot keeps the old one
+        let new = data_type("Valve");
+        l.data_types.insert(Some("Valve".into()), Arc::clone(&new));
+        l.aoi_applied.set(&new, AoiProbe::default());
+        drop(old);
+        l.prune_probes();
+        assert_eq!(l.aoi_applied.0.len(), 1);
+        assert!(l.aoi_applied.get(&new).is_some());
+        assert_eq!(
+            snapshot.probes.0.len(),
+            1,
+            "the snapshot keeps its own copy"
+        );
     }
 
     #[test]

@@ -81,6 +81,20 @@ fn hold_next(sim: &Simulator) -> (Sender<()>, Receiver<()>) {
     (release, started)
 }
 
+/// Runs `f` on another thread while `release` holds a request in the simulator: its result, or an error if it did
+/// not answer within WAIT (it waited for the request in flight). The request is released either way.
+fn while_held<R: Send>(release: &Sender<()>, f: impl FnOnce() -> R + Send) -> Result<R, String> {
+    let (tx, rx) = channel();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let _ = tx.send(f());
+        });
+        let answered = rx.recv_timeout(WAIT).map_err(|e| e.to_string());
+        release.send(()).unwrap();
+        answered
+    })
+}
+
 /// The CIP message of a SendUnitData or SendRRData frame.
 fn message(frame: &[u8]) -> Option<&[u8]> {
     match frame.get(..2)? {
@@ -281,6 +295,13 @@ fn logix_reconnects_after_close_connections() {
                 cause,
             } => {
                 assert_eq!(attempt as usize, delays.len() + 1);
+                if attempt > 1 {
+                    // the connect's own error, not open()'s `failed to open a connection`
+                    assert_eq!(
+                        cause,
+                        Error::comm("Failed to open socket to 192.0.2.1:44818")
+                    );
+                }
                 assert!(matches!(cause, Error::Comm(_)), "{cause:?}");
                 delays.push(delay);
             }
@@ -559,6 +580,33 @@ fn close_with_queued_requests_fails_them() {
     sim.clear_hook();
 }
 
+#[test]
+fn logix_accessors_answer_while_a_request_is_in_flight() {
+    let sim = sim();
+    let plc = logix(&sim, off());
+    let snapshot = |plc: &LogixDriver| {
+        (
+            plc.connection_size(),
+            plc.socket_timeout(),
+            plc.name(),
+            plc.tags().len(),
+            plc.tags_py(),
+            plc.data_types_py(),
+            plc.definitions().tags.len(),
+            plc.to_string(),
+        )
+    };
+    let before = snapshot(&plc);
+    assert!(before.3 > 0, "tags uploaded on open");
+    let (release, held) = hold_next(&sim);
+    let first = plc.read_async(&["bool1"]);
+    held.recv_timeout(WAIT).unwrap();
+    let during = while_held(&release, || snapshot(&plc));
+    first.wait().unwrap();
+    sim.clear_hook();
+    assert_eq!(during.unwrap(), before);
+}
+
 // ------------------------------------------------------------------------------------------------ SLC
 
 fn slc_sim() -> Simulator {
@@ -582,6 +630,38 @@ fn slc(sim: &Simulator, session: SessionOptions) -> SlcDriver {
     .unwrap();
     assert!(d.open().unwrap());
     d
+}
+
+#[test]
+fn slc_accessors_answer_while_a_request_is_in_flight() {
+    let sim = slc_sim();
+    let d = slc(&sim, off());
+    d.set_socket_timeout(Some(Duration::from_millis(700)))
+        .unwrap();
+    // the connection's lock held here: the session thread waits for it inside the read
+    let (release, gate) = channel::<()>();
+    let (locked_tx, locked) = channel();
+    let (during, first) = std::thread::scope(|s| {
+        let d = &d;
+        let holder = s.spawn(move || {
+            let _conn = d.cip().lock();
+            let first = d.read_async(&["N7:0"]);
+            locked_tx.send(()).unwrap();
+            let _ = gate.recv();
+            first
+        });
+        locked.recv_timeout(WAIT).unwrap();
+        let during = while_held(&release, || (d.connection_size(), d.socket_timeout()));
+        (during, holder.join().unwrap())
+    });
+    first.wait().unwrap();
+    assert_eq!(
+        during.unwrap(),
+        (
+            SlcDriver::default_options().connection_size,
+            Some(Duration::from_millis(700))
+        )
+    );
 }
 
 #[test]
@@ -627,6 +707,32 @@ fn slc_bad_address_fails_only_its_caller() {
     let err = bad.wait().unwrap_err();
     assert!(matches!(err, Error::Request { .. }), "{err:?}");
     assert_eq!(value(&other.wait().unwrap(), 0), Value::Int(20));
+}
+
+#[test]
+fn slc_reconnecting_events_carry_the_connect_error() {
+    let sim = slc_sim();
+    let d = slc(&sim, reconnecting(5, 5));
+    d.read(&["N7:0"]).unwrap();
+    let rx = events(|cb| d.set_connection_callback(Some(cb)));
+    sim.inject(Fault::RefuseConnections);
+    sim.inject(Fault::CloseConnections);
+    assert!(d.read(&["N7:0"]).is_err());
+    let cause = loop {
+        if let ConnectionEvent::Reconnecting {
+            attempt: 2, cause, ..
+        } = rx.recv_timeout(WAIT).unwrap()
+        {
+            break cause;
+        }
+    };
+    // the connect's own error, not open()'s `failed to open a connection`
+    assert_eq!(
+        cause,
+        Error::comm("Failed to open socket to 192.0.2.1:44818")
+    );
+    sim.clear_faults();
+    assert!(reconnected(&rx));
 }
 
 #[test]

@@ -5,20 +5,26 @@
 - :bug: a successful Forward Open reply too short to hold the target connection ID now fails the open with a
   `ResponseError` instead of opening with a truncated ID.
 - :bug: a TCP connect that fails keeps the OS error: `Failed to open socket to host:port: <reason>` (refused,
-  timed out, no route, name not found) for Modbus and S7comm-plus, and in the Logix/SLC debug log.
+  timed out, no route, name not found) for Modbus and S7comm-plus. Logix and SLC keep the reference driver's
+  `failed to open a connection` for `open()`, log the cause at warning level, and give it as the `reconnecting`
+  event's error.
 - :sparkles: `reconnecting` connection events carry the error that keeps the link down (the loss for attempt 1,
   then the previous attempt's failure, `reconnect refused by the target` for a refusal) in every binding: the
   `error` of Python's `ConnectionEvent`, the C JSON and C++ `ConnectionEvent`, `ConnectionEventArgs.Error` in C#.
   A lost link and failed or refused reconnects are logged at warning level, naming the endpoint.
 - :sparkles: optional `max_queue` (a request beyond it fails at once) and `request_deadline` (a request that waited
   longer in the queue fails without being sent) on every session driver, in every binding; both off by default.
+  Subscription polls take no place in the queue limit.
   See [Async, subscriptions and reconnect](sessions.md#queue-limit-and-request-deadline).
 - :zap: accessors that do no I/O (`tags`, `data_types`, `name`, `info`, `socket_timeout`, `connection_size`,
   `tags_version`, the driver's text) read a snapshot the session updates after every request, so they no longer
-  wait behind a reconnect, a browse or a tag upload.
-- :loud_sound: each session thread is named `ciplink-session <host:port>`, and its log lines name the endpoint.
+  wait behind a reconnect, a browse or a tag upload: Logix (the C, C++ and C# `tags` and `data_types` included),
+  SLC, Modbus and S7comm-plus.
+- :loud_sound: each session thread is named `ciplink-session <host:port>` and each callback thread
+  `ciplink-callbacks <host:port>`, and their log lines name the endpoint.
 - :lock: the adapter serves at most 64 TCP sessions at once (`max_sessions`) and closes a TCP session silent for
-  120 s (`idle_timeout`), in every binding; before, every client got a thread and a silent one held it forever.
+  120 s (`idle_timeout`) once it has no live class 3 connection, or one that reads no reply that long, in every
+  binding; before, every client got a thread and a silent one held it forever.
   See [Adapter](adapter.md#network-notes).
 
 ## ciplink 0.3.7

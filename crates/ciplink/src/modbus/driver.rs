@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::address::{Area, Target, WordOrder, resolve};
@@ -165,18 +165,12 @@ pub(crate) struct Modbus {
     last_io: Instant,
     /// RTU: drain stale input before the next request.
     drain: bool,
-    /// The reply timeout in nanoseconds, shared with the driver so its accessors never wait for I/O.
-    timeout: Arc<AtomicU64>,
-}
-
-fn nanos(d: Duration) -> u64 {
-    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl Modbus {
     /// The reply timeout (`ModbusDriver::set_socket_timeout` changes it between requests).
     fn socket_timeout(&self) -> Duration {
-        Duration::from_nanos(self.timeout.load(Ordering::Relaxed))
+        self.options.socket_timeout
     }
 
     fn set_link(&mut self, link: Option<Box<dyn Link>>) {
@@ -695,9 +689,12 @@ fn gather(data: &[(Block, Data)], k: usize, target: &Target) -> Option<Value> {
 }
 
 impl Protocol for Modbus {
-    type Facts = ();
+    /// The reply timeout.
+    type Facts = Duration;
 
-    fn facts(&self, _: Option<&()>) {}
+    fn facts(&self, _: Option<&Duration>) -> Duration {
+        self.options.socket_timeout
+    }
 
     fn endpoint(&self) -> String {
         self.endpoint.to_string()
@@ -786,8 +783,6 @@ pub struct ModbusDriver {
     session: Session<Modbus>,
     map: Arc<TagMap>,
     opened: Arc<AtomicBool>,
-    /// The reply timeout in nanoseconds, shared with the session's state.
-    timeout: Arc<AtomicU64>,
     name: String,
 }
 
@@ -842,7 +837,6 @@ impl ModbusDriver {
                 .map_err(|e| Error::request(format!("keep_alive_address: {}", e.message)))?;
         }
         let opened = Arc::new(AtomicBool::new(false));
-        let timeout = Arc::new(AtomicU64::new(nanos(options.socket_timeout)));
         let name = match &endpoint {
             Endpoint::Rtu { .. } => format!("{endpoint}&unit={unit}"),
             _ => format!("{endpoint}?unit={unit}"),
@@ -858,13 +852,11 @@ impl ModbusDriver {
             transaction: 0,
             last_io: Instant::now(),
             drain: false,
-            timeout: Arc::clone(&timeout),
         };
         Ok(ModbusDriver {
             session: Session::new(state, session),
             map,
             opened,
-            timeout,
             name,
         })
     }
@@ -944,15 +936,16 @@ impl ModbusDriver {
 
     /// The reply timeout. Never waits for I/O.
     pub fn socket_timeout(&self) -> Duration {
-        Duration::from_nanos(self.timeout.load(Ordering::Relaxed))
+        *self.session.facts()
     }
 
-    /// Sets the reply timeout (more than zero) of the next requests. Never waits for I/O.
+    /// Sets the reply timeout (more than zero) of the next requests, after the request in flight.
     pub fn set_socket_timeout(&self, timeout: Duration) -> Result<()> {
         if timeout.is_zero() {
             return Err(Error::request("socket_timeout must be more than zero"));
         }
-        self.timeout.store(nanos(timeout), Ordering::Relaxed);
+        self.session
+            .update(|state| state.options.socket_timeout = timeout);
         Ok(())
     }
 

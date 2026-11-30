@@ -372,8 +372,16 @@ impl CipConnection {
     }
 
     /// Opens the transport and registers a session; Ok(false) if the target refused the session. A
-    /// CommError if the connection could not be made. Does nothing if a session is registered.
+    /// CommError `failed to open a connection` (the reference driver's message; the cause is logged) if the
+    /// connection could not be made. Does nothing if a session is registered.
     pub fn open(&mut self) -> Result<bool> {
+        self.open_with_cause()
+            .map_err(|_| Error::comm("failed to open a connection"))
+    }
+
+    /// [`open`](Self::open), failing with the cause instead (e.g. `Failed to open socket to host:port: <the OS
+    /// error>`): what a background reconnect reports.
+    pub fn open_with_cause(&mut self) -> Result<bool> {
         if self.link.opened() {
             return Ok(true);
         }
@@ -385,9 +393,13 @@ impl CipConnection {
                 Ok(false)
             }
             Err(err) => {
-                log::debug!("open failed: {err}");
+                log::warn!(
+                    "Failed to open a connection to {}:{}: {err}",
+                    self.host,
+                    self.port
+                );
                 self.drop_connection();
-                Err(Error::comm("failed to open a connection"))
+                Err(err)
             }
         }
     }
@@ -1277,6 +1289,12 @@ mod tests {
     fn open_connect_failure_is_a_comm_error_and_leaves_it_closed() {
         let mut c = conn();
         assert_eq!(c.open(), Err(Error::comm("failed to open a connection")));
+        assert!(!c.connected());
+        // a background reconnect keeps the cause
+        assert_eq!(
+            c.open_with_cause(),
+            Err(Error::comm("no network in unit tests"))
+        );
         assert!(!c.connected());
     }
 }

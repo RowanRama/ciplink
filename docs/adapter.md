@@ -231,10 +231,11 @@ adapter on its own PC or VM avoids the question.
   connection uses multicast T→O.
 - The adapter accepts RPIs from 2 ms to 3200 ms by default (`rpi_min` and `rpi_max`).
 - At most 64 TCP sessions are served at once (`max_sessions`); a client beyond that is disconnected at once and
-  a warning is logged. A TCP session that sends nothing for 120 s (`idle_timeout`, the CIP encapsulation
-  inactivity timeout's default; `None`/`null`/0 for never) is closed. Class 1 I/O runs over UDP and is not
-  affected: a scanner whose TCP session closes keeps its I/O connection. A client that keeps a class 3 connection
-  open but idle longer than that must send something (ciplink drivers send a keep-alive every 30 s).
+  a warning is logged. A TCP session without class 3 connections that sends nothing for 120 s (`idle_timeout`,
+  the CIP encapsulation inactivity timeout's default; `None`/`null`/0 for never) is closed, and so is one that
+  reads none of its replies for that long. A session with a class 3 connection open may stay quiet until that
+  connection times out (its RPI times its timeout multiplier). Class 1 I/O runs over UDP and is not affected: a
+  scanner whose TCP session closes keeps its I/O connection.
 
 | Python | C, C++ | C# | Rust (`AdapterConfig`) |
 |---|---|---|---|

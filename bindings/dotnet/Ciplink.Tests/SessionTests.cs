@@ -250,10 +250,10 @@ public sealed class SessionTests
     [Fact]
     public async Task RequestDeadline_fails_a_request_that_waited_too_long_unsent()
     {
-        using var plc = OpenPlc(new LogixOptions { RequestDeadline = TimeSpan.FromMilliseconds(50) });
-        await WithDelay(300, async () =>
+        using var plc = OpenPlc(new LogixOptions { RequestDeadline = TimeSpan.FromMilliseconds(200) });
+        await WithDelay(1000, async () =>
         {
-            // the write runs alone for at least 300 ms; the read queued behind it waits that long
+            // the write runs alone for at least 1 s; the read queued behind it waits that long
             Task<IReadOnlyList<Tag>> write = plc.WriteAsync(("uint1", 5));
             Task<IReadOnlyList<Tag>> read = plc.ReadAsync("uint1");
             Assert.True((await write)[0].IsOk);

@@ -195,8 +195,10 @@ pub struct AdapterConfig {
     pub mac: [u8; 6],
     /// Most TCP sessions served at once; a client beyond it is disconnected at once. Default 64.
     pub max_sessions: usize,
-    /// A TCP session that sends nothing for this long is closed (the encapsulation inactivity timeout, 120 s by
-    /// default as in the TCP/IP object); None never closes one. Class 1 I/O runs over UDP and is not affected.
+    /// A TCP session that sends nothing for this long is closed once it has no class 3 connection left that has
+    /// not timed out (the encapsulation inactivity timeout, 120 s by default as in the TCP/IP object), and one
+    /// that reads no reply for this long; None or zero never closes one. Class 1 I/O runs over UDP and is not
+    /// affected.
     pub idle_timeout: Option<Duration>,
 }
 

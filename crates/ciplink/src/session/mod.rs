@@ -52,7 +52,7 @@ pub struct SessionOptions {
     pub reconnect_max: Duration,
     /// Send the keep-alive request after this long without traffic; None never sends it. Default Some(30 s).
     pub keep_alive: Option<Duration>,
-    /// Most requests that may wait in the queue: one more fails at once with
+    /// Most requests that may wait in the queue (subscription polls do not count): one more fails at once with
     /// `CommError("request queue full: N requests waiting")`. None (the default) has no limit.
     pub max_queue: Option<usize>,
     /// Longest a request may wait in the queue: one the session thread takes later fails with
@@ -348,6 +348,7 @@ impl<P: Protocol> Session<P> {
     pub(crate) fn new(protocol: P, options: SessionOptions) -> Self {
         let facts = Arc::new(protocol.facts(None));
         let endpoint = protocol.endpoint();
+        let dispatcher = Dispatcher::new(&endpoint);
         Session {
             shared: Arc::new(Shared {
                 state: Mutex::new(protocol),
@@ -368,7 +369,7 @@ impl<P: Protocol> Session<P> {
                 }),
                 wake: Condvar::new(),
                 options,
-                dispatcher: Dispatcher::default(),
+                dispatcher,
                 events: Arc::new(Events::default()),
                 close_lock: Mutex::new(()),
             }),
@@ -430,6 +431,14 @@ impl<P: Protocol> Session<P> {
         Ok(())
     }
 
+    /// The queued requests, not counting subscription polls (`SessionOptions::max_queue`).
+    fn waiting_requests(q: &Queue<P>) -> usize {
+        q.jobs
+            .iter()
+            .filter(|queued| !matches!(queued.job, Job::Poll { .. }))
+            .count()
+    }
+
     fn submit(&self, job: Job<P>) {
         let mut q = self.shared.lock_queue();
         let reject = if q.thread_id == Some(std::thread::current().id()) {
@@ -438,13 +447,13 @@ impl<P: Protocol> Session<P> {
             Some(closed_error())
         } else if q.state == ConnectionState::Reconnecting && job.needs_link() {
             Some(reconnecting_error(q.cause.as_ref()))
-        } else if self
+        } else if let Some(waiting) = self
             .shared
             .options
             .max_queue
-            .is_some_and(|max| q.jobs.len() >= max)
+            .map(|max| (max, Self::waiting_requests(&q)))
+            .and_then(|(max, waiting)| (waiting >= max).then_some(waiting))
         {
-            let waiting = q.jobs.len();
             log::warn!(
                 "ciplink session {}: request queue full ({waiting} waiting)",
                 self.shared.endpoint

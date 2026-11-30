@@ -539,6 +539,30 @@ fn tcp_sessions_are_capped_and_idle_ones_closed() {
     );
 }
 
+#[test]
+fn an_idle_tcp_session_with_a_class_3_connection_stays_open() {
+    let _one_at_a_time = one_at_a_time();
+    let adapter = Adapter::start(AdapterConfig {
+        assemblies: vec![Assembly::input(100, 4)],
+        bind: Ipv4Addr::LOCALHOST,
+        port: 0,
+        io_port: 0,
+        idle_timeout: Some(Duration::from_millis(300)),
+        ..AdapterConfig::default()
+    })
+    .unwrap();
+    let with_class3 = driver(&adapter);
+    assert!(with_class3.lock().forward_open().unwrap());
+    // a session idle since after the Forward Open: once it is closed, the other one has been idle longer
+    let mut plain = TcpStream::connect(adapter.addr()).unwrap();
+    assert!(register(&mut plain));
+    assert!(
+        closed_by_adapter(&mut plain),
+        "silent past the idle timeout"
+    );
+    assert!(with_class3.identity_at("").is_ok(), "still served");
+}
+
 /// Production timing at 2 ms and 20 ms over 3 s each, printed; run on demand on the machine in question with
 /// `cargo test --release -p ciplink-sim --test adapter timing -- --ignored --nocapture`.
 #[test]

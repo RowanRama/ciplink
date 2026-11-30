@@ -1010,6 +1010,8 @@ fn a_full_queue_fails_new_requests_at_once() {
         },
     );
     let (release, held) = hold(&s);
+    // its first poll is queued too, but polls take no request's place
+    let sub = s.subscribe(&["p"], every(60_000)).unwrap();
     let a = s.read(&["a"]);
     let w = s.write(&[("w", Value::DInt(1))]);
     assert_eq!(
@@ -1020,15 +1022,15 @@ fn a_full_queue_fails_new_requests_at_once() {
     held.wait().unwrap();
     a.wait().unwrap();
     w.wait().unwrap();
-    assert_eq!(fake.log(), ["read a", "write w"]);
+    assert!(sub.recv_timeout(WAIT).is_some());
+    assert_eq!(fake.log(), ["read p,a", "write w"]);
     assert!(s.read(&["c"]).wait().is_ok(), "room again");
 }
 
 #[test]
 fn a_request_past_its_deadline_fails_without_being_sent() {
     let fake = Fake::new();
-    // long enough for the session thread to start and take the hold
-    let deadline = Duration::from_millis(200);
+    let deadline = Duration::from_secs(10);
     let s = session(
         &fake,
         SessionOptions {
@@ -1039,14 +1041,13 @@ fn a_request_past_its_deadline_fails_without_being_sent() {
     let (release, held) = hold(&s);
     let late_read = s.read(&["a"]);
     let late_write = s.write(&[("w", Value::DInt(1))]);
-    // both were queued before `queued`: once it is older than the deadline, so are they
-    let queued = Instant::now();
-    while queued.elapsed() <= deadline {
-        std::thread::sleep(Duration::from_millis(5));
+    // both have waited past the deadline as far as the session thread can tell
+    for queued in &mut s.shared.lock_queue().jobs {
+        queued.at = queued.at.checked_sub(deadline * 2).unwrap();
     }
     release.send(()).unwrap();
     held.wait().unwrap();
-    let want = Error::comm("request waited longer than its deadline of 0.2 s in the queue");
+    let want = Error::comm("request waited longer than its deadline of 10 s in the queue");
     assert_eq!(late_read.wait(), Err(want.clone()));
     assert_eq!(late_write.wait(), Err(want));
     assert!(s.read(&["fresh"]).wait().is_ok(), "a fresh request runs");
