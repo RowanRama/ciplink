@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- :sparkles: `stats()` and `reset_stats()` on every session driver (Logix, SLC, Modbus, S7comm-plus) in every
+  binding: requests and replies sent and received, errors, timeouts, rejected requests, reconnects and the last
+  reconnect cause, the last error and its time, round trip last / mean / max per request frame, queue depth and the
+  age of the oldest queued request, bytes, and Modbus CRC errors and bad frames. Never waits for I/O. Python
+  `stats()` (a dict), C `ciplink_stats` (JSON), C++ `ciplink::SessionStats`, C# `SessionStats`.
+  See [Connection diagnostics](diagnostics.md).
+- :loud_sound: opt-in `hex_dump` session option (off by default): every request and reply frame as hex at debug
+  level, naming the endpoint, on the `ciplink::traffic` log target (Python logger `ciplink.traffic`).
 - :bug: a successful Forward Open reply too short to hold the target connection ID now fails the open with a
   `ResponseError` instead of opening with a truncated ID.
 - :bug: a TCP connect that fails keeps the OS error: `Failed to open socket to host:port: <reason>` (refused,

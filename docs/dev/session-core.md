@@ -1071,6 +1071,24 @@ What the code does differently from the first draft of this page, and why:
 - Python's `Drop` releasing the GIL (rule 6) is already in, because sessions put the send hook and log records on
   the session thread that drop joins.
 
+## Diagnostics (added later)
+
+`session/stats.rs`. `Session::stats()` builds a `SessionStats` from two places, so no lock is added on the request
+path:
+
+- **Call counters** (`errors`, `rejected`, `reconnects`, the last error and reconnect cause, the state and when it
+  began) live in `Queue` and change under the queue lock the session thread already takes in `submit`,
+  `next_work` (deadline failures), `after_work` and `reconnect`.
+- **Wire counters** live in `Traffic`, an `Arc` of relaxed atomics that `Session::new` hands to the protocol through
+  `Protocol::attach_traffic` (default no-op). Each link layer bumps it where frames cross: `CipConnection::transact`
+  (Logix, SLC), `Modbus::tcp_transact` / `rtu_transact` (plus CRC and bad frames), and S7comm-plus `exchange_on`.
+  A timeout is a receive error whose text says `timed out` (`TcpTransport`, the simulator transport and the S7
+  reader say so); Modbus counts its own `LinkError::Timeout`.
+
+`SessionOptions::hex_dump` sets a flag in `Traffic`; the same calls then log each frame at debug level on target
+`ciplink::traffic`, formatting only when that level is enabled. The plain `CipDriver` has no session: its connection
+counts into a `Traffic` nobody reads.
+
 ## Out of scope for phase 1
 
 Several requests in flight at once, parallel connections, the Siemens, Modbus and OPC UA codecs, moving

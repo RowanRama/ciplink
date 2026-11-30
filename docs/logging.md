@@ -51,3 +51,6 @@ a bug report.
 
 Every binding sends the same requests in the same order, so a log taken from Python shows what a C# or C program
 sends too.
+
+For the frames of one driver as hex, with its endpoint, without turning on the verbose level for everything, use
+the `hex_dump` option: see [Connection diagnostics](diagnostics.md#traffic-hex-dump).

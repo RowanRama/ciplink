@@ -77,6 +77,7 @@ this up:
 | `keep_alive` | `30` | seconds without traffic before a keep-alive request; `null` for never |
 | `max_queue` | `null` | most requests waiting in the queue; one more fails at once (`request queue full`); `null` for no limit |
 | `request_deadline` | `null` | seconds a request may wait in the queue; one taken later fails unsent; `null` for no limit |
+| `hex_dump` | `false` | log every request and reply frame as hex at debug level (Rust `log` facade; see [Connection diagnostics](diagnostics.md#traffic-hex-dump)) |
 
 | C | C++ | What it does |
 |---|---|---|
@@ -85,6 +86,7 @@ this up:
 | `ciplink_subscribe`, `ciplink_subscription_free` | `subscribe({tags}, on_changes, interval_s, deadband)` returning a `ciplink::Subscription` | read tags every interval and pass the ones that changed |
 | `ciplink_set_connection_callback` | `on_connection(f)` | be told `connected`, `disconnected` (with the error) and `reconnecting` (attempt, delay, and the error keeping the link down) |
 | `ciplink_connection_state` | `connection_state()` | closed, connected or reconnecting; never blocks |
+| `ciplink_stats`, `ciplink_reset_stats` | `stats()` returning a `ciplink::SessionStats`, `reset_stats()` | the [connection diagnostics](diagnostics.md) (JSON in C); never blocks |
 
 **Where callbacks run.** Every callback of a driver (`done`, `on_changes`, the connection callback, and the C++
 functions behind them) runs on that driver's own callback thread. They run one at a time, in order, never on the
@@ -148,6 +150,7 @@ The C# driver works the same way as the C one. Reconnecting and the keep-alive a
 | `KeepAlive` | 30 s, `null` for never | `keep_alive` |
 | `MaxQueue` | `null` (no limit) | `max_queue` |
 | `RequestDeadline` | `null` (no limit) | `request_deadline` |
+| `HexDump` | `false` | `hex_dump` |
 
 | C# | What it does |
 |---|---|
@@ -156,6 +159,7 @@ The C# driver works the same way as the C one. Reconnecting and the keep-alive a
 | `Subscribe(tags, interval, deadband, changed)` | returns a `Subscription`: the `Changed` event and `await foreach` give the tags that changed |
 | `ConnectionChanged` event | `ConnectionEventArgs` with `Event` ("connected", "disconnected", "reconnecting"), `Error`, `Attempt`, `Delay` |
 | `ConnectionState` | `Closed`, `Connected` or `Reconnecting`; never blocks |
+| `Stats()`, `ResetStats()` | the [connection diagnostics](diagnostics.md) as a `SessionStats` record; never blocks |
 
 **Tasks.** `ReadAsync` and `WriteAsync` hold no thread while they wait. The native callback completes a
 `TaskCompletionSource` created with `RunContinuationsAsynchronously`, so your `await` continues on the thread pool and
