@@ -493,21 +493,25 @@ fn decode_text(bytes: &[u8], encoding: Encoding) -> Result<String> {
             .map(str::to_owned)
             .map_err(|_| bad()),
         Encoding::Utf16 => {
-            if bytes.len() % 2 != 0 {
+            if !bytes.len().is_multiple_of(2) {
                 return Err(bad());
             }
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             String::from_utf16(&units).map_err(|_| bad())
         }
         Encoding::Utf32 => {
-            if bytes.len() % 4 != 0 {
+            if !bytes.len().is_multiple_of(4) {
                 return Err(bad());
             }
             bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| char::from_u32(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
                 .collect::<Option<String>>()
                 .ok_or_else(bad)
@@ -670,7 +674,7 @@ pub fn encode_array(
     let mut out = Vec::with_capacity(n * elem.size().max(1));
     if elem.is_bit_array() {
         let chunk = elem.size() * 8;
-        if values.len() % chunk != 0 {
+        if !values.len().is_multiple_of(chunk) {
             return Err(Error::Data(format!(
                 "BOOL array values must be a multiple of {chunk}"
             )));

@@ -540,10 +540,10 @@ impl<P: Protocol> Session<P> {
         self.shared.wake.notify_all();
         drop(q);
         Self::fail_all(jobs, subs);
-        if let Some(thread) = thread {
-            if thread.thread().id() != std::thread::current().id() {
-                let _ = thread.join();
-            }
+        if let Some(thread) = thread
+            && thread.thread().id() != std::thread::current().id()
+        {
+            let _ = thread.join();
         }
         // a callback may be waiting for close_lock (it calls close()): let it finish before joining its thread
         drop(close);

@@ -392,13 +392,11 @@ impl Logix {
             let parent = tag_info(&self.tags, &base, &attrs[..i])?;
             if let (Some(probe), TypeRef::Struct(dt)) =
                 (self.aoi_probe_of(parent), parent.data_type())
-            {
-                if probe
+                && probe
                     .refused
                     .contains(&tag_key(&dt.internal_tags, &attrs[i]))
-                {
-                    return Err(Error::request_kind(AOI_LOCAL, ErrorKind::Access));
-                }
+            {
+                return Err(Error::request_kind(AOI_LOCAL, ErrorKind::Access));
             }
         }
         let instance_id = match (&info, attrs.is_empty()) {
@@ -756,10 +754,10 @@ impl Logix {
                     Err(err) => Err(err),
                 }
             };
-            if let Err(error) = result {
-                if let Some(p) = item_mut(entries, key) {
-                    p.error = Some(error);
-                }
+            if let Err(error) = result
+                && let Some(p) = item_mut(entries, key)
+            {
+                p.error = Some(error);
             }
         }
         self.flush_bit_writes(&mut bit_writes, &mut bit_requests, &mut sized, infos);

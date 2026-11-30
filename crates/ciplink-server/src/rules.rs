@@ -181,10 +181,10 @@ fn fields(table: &Map<String, Json>, where_: &str) -> Result<Settings, String> {
             }
         }
     }
-    if let Some(rate) = table.get("rate_ms") {
-        if !rate.as_u64().is_some_and(|r| r > 0) {
-            return Err(format!("{where_}: rate_ms must be an integer > 0"));
-        }
+    if let Some(rate) = table.get("rate_ms")
+        && !rate.as_u64().is_some_and(|r| r > 0)
+    {
+        return Err(format!("{where_}: rate_ms must be an integer > 0"));
     }
     Ok(table
         .iter()
@@ -445,10 +445,10 @@ impl Resolver {
                 .cloned()
                 .unwrap_or_default();
             let stripped = strip_indexes(&key);
-            if stripped != key {
-                if let Some(s) = self.tags.get(&stripped) {
-                    found.extend(s.clone());
-                }
+            if stripped != key
+                && let Some(s) = self.tags.get(&stripped)
+            {
+                found.extend(s.clone());
             }
             if let Some(s) = self.tags.get(&key) {
                 found.extend(s.clone());
@@ -494,20 +494,20 @@ impl Resolver {
         for rule in &self.rules {
             if matches(rule, tag) {
                 for key in RULE_KEYS {
-                    if let Some(v) = rule.get(key) {
-                        if !result.contains_key(key) {
-                            result.insert(key.into(), v.clone());
-                        }
+                    if let Some(v) = rule.get(key)
+                        && !result.contains_key(key)
+                    {
+                        result.insert(key.into(), v.clone());
                     }
                 }
             }
         }
         if let Some((word, _)) = split_bit(tag) {
             result.retain(|k, _| !NOT_FOR_BITS.contains(&k.as_str()));
-            if !result.contains_key("writable") {
-                if let Some(w) = self.effective(word).get("writable") {
-                    result.insert("writable".into(), w.clone());
-                }
+            if !result.contains_key("writable")
+                && let Some(w) = self.effective(word).get("writable")
+            {
+                result.insert("writable".into(), w.clone());
             }
         }
         result

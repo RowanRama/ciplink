@@ -481,7 +481,7 @@ impl Params<'_> {
 
 /// SLC strings store each pair of characters swapped within its word.
 fn swap_pairs(data: &mut [u8]) {
-    for pair in data.chunks_exact_mut(2) {
+    for pair in data.as_chunks_mut::<2>().0 {
         pair.swap(0, 1);
     }
 }

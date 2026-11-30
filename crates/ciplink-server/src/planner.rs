@@ -357,14 +357,14 @@ pub fn plan(
         if let (true, Tok::Index(i)) = (n > 1, last) {
             let array = join(&tokens[..n - 1]);
             let akey = array.to_lowercase();
-            if let Some(size) = element_size(catalog.info(&array)) {
-                if !no_group.contains(&akey) {
-                    elements
-                        .entry(akey.clone())
-                        .or_default()
-                        .push((*i, tag.as_str()));
-                    arrays.insert(akey, (array, size));
-                }
+            if let Some(size) = element_size(catalog.info(&array))
+                && !no_group.contains(&akey)
+            {
+                elements
+                    .entry(akey.clone())
+                    .or_default()
+                    .push((*i, tag.as_str()));
+                arrays.insert(akey, (array, size));
             }
         }
         let mut found = Vec::new();

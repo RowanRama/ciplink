@@ -144,10 +144,10 @@ impl Device {
         }
         let fc = pdu[0];
         let exception = |code: u8| Some(vec![fc | 0x80, code]);
-        if let Some((function, code)) = self.exception {
-            if function == fc {
-                return exception(code);
-            }
+        if let Some((function, code)) = self.exception
+            && function == fc
+        {
+            return exception(code);
         }
         if self.unsupported.contains(&fc) {
             return exception(1);

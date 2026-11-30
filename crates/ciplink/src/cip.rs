@@ -432,18 +432,18 @@ impl CipConnection {
     /// errors are joined into one CommError.
     pub fn close(&mut self) -> Result<()> {
         let mut errors = Vec::new();
-        if self.link.target() {
-            if let Err(err) = self.forward_close() {
-                log::error!("Error closing connection with device: {err}");
-                errors.push(err.to_string());
-            }
+        if self.link.target()
+            && let Err(err) = self.forward_close()
+        {
+            log::error!("Error closing connection with device: {err}");
+            errors.push(err.to_string());
         }
         // read after the Forward Close: a transport error there has already dropped the session
-        if self.session != 0 {
-            if let Err(err) = self.unregister_session() {
-                log::error!("Error closing connection with device: {err}");
-                errors.push(err.to_string());
-            }
+        if self.session != 0
+            && let Err(err) = self.unregister_session()
+        {
+            log::error!("Error closing connection with device: {err}");
+            errors.push(err.to_string());
         }
         self.drop_connection();
         if errors.is_empty() {

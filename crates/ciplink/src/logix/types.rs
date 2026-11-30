@@ -522,12 +522,12 @@ pub fn parse_template(
         data_type.internal_tags.insert(name, info);
     }
 
-    if data_type.attributes == ["LEN", "DATA"] {
-        if let Some(data) = data_type.internal_tags.get("DATA") {
-            if data.data_type.name() == Some("SINT") && data.array.is_some_and(|n| n > 0) {
-                data_type.string = data.array;
-            }
-        }
+    if data_type.attributes == ["LEN", "DATA"]
+        && let Some(data) = data_type.internal_tags.get("DATA")
+        && data.data_type.name() == Some("SINT")
+        && data.array.is_some_and(|n| n > 0)
+    {
+        data_type.string = data.array;
     }
     Ok(data_type)
 }
@@ -928,17 +928,17 @@ pub fn strip_array(tag: &str) -> &str {
 /// The tag name and index of a one-dimension element request: `"tag[100]"` is `("tag", Some(100))`.  A bad
 /// index is an error, as Python's `int()`.
 pub fn get_array_index(tag: &str) -> Result<(String, Option<i64>)> {
-    if tag.ends_with(']') {
-        if let Some((name, index)) = tag.rsplit_once('[') {
-            let digits = &index[..index.len() - 1];
-            let idx = py_int(digits).ok_or_else(|| {
-                Error::request(format!(
-                    "invalid literal for int() with base 10: {}",
-                    py_str_repr(digits)
-                ))
-            })?;
-            return Ok((name.to_owned(), Some(idx)));
-        }
+    if tag.ends_with(']')
+        && let Some((name, index)) = tag.rsplit_once('[')
+    {
+        let digits = &index[..index.len() - 1];
+        let idx = py_int(digits).ok_or_else(|| {
+            Error::request(format!(
+                "invalid literal for int() with base 10: {}",
+                py_str_repr(digits)
+            ))
+        })?;
+        return Ok((name.to_owned(), Some(idx)));
     }
     Ok((tag.to_owned(), None))
 }
@@ -1340,21 +1340,21 @@ fn encode_array(
         }
     };
     let mut out = Vec::new();
-    if let TypeClass::Elementary(e) = elem {
-        if e.is_bit_array() {
-            let chunk = e.size() * 8;
-            if items.len() % chunk != 0 {
-                return Err(fail(value));
-            }
-            let chunks: Vec<Value> = items
-                .chunks(chunk)
-                .map(|c| Value::Array(c.to_vec()))
-                .collect();
-            for c in &chunks {
-                out.extend(elem.encode(c).map_err(|_| fail(&py_chunks(value, chunk)))?);
-            }
-            return Ok(out);
+    if let TypeClass::Elementary(e) = elem
+        && e.is_bit_array()
+    {
+        let chunk = e.size() * 8;
+        if items.len() % chunk != 0 {
+            return Err(fail(value));
         }
+        let chunks: Vec<Value> = items
+            .chunks(chunk)
+            .map(|c| Value::Array(c.to_vec()))
+            .collect();
+        for c in &chunks {
+            out.extend(elem.encode(c).map_err(|_| fail(&py_chunks(value, chunk)))?);
+        }
+        return Ok(out);
     }
     for item in &items[..length] {
         out.extend(elem.encode(item).map_err(|_| fail(value))?);

@@ -227,10 +227,10 @@ fn index_suffix(def: &Def, indices: Option<&str>) -> Result<String> {
             .collect(),
         Def::Member(m) => vec![u64::from(m.array.unwrap_or(0))],
     };
-    if def.is_bool_array() {
-        if let Some(last) = dimensions.last_mut() {
-            *last *= 32; // a BOOL array: 32 bits per DWORD
-        }
+    if def.is_bool_array()
+        && let Some(last) = dimensions.last_mut()
+    {
+        *last *= 32; // a BOOL array: 32 bits per DWORD
     }
     let outside = values.len() != dimensions.len()
         || values
@@ -506,10 +506,10 @@ impl Logix {
         {
             return Ok(*id);
         }
-        if let TypeRef::Struct(dt) = parent.data_type() {
-            if let Some((id, _)) = self.cache.udts.iter().find(|(_, d)| Arc::ptr_eq(d, dt)) {
-                return Ok(*id);
-            }
+        if let TypeRef::Struct(dt) = parent.data_type()
+            && let Some((id, _)) = self.cache.udts.iter().find(|(_, d)| Arc::ptr_eq(d, dt))
+        {
+            return Ok(*id);
         }
         Err(Error::request("Missing member type definition"))
     }
@@ -567,7 +567,9 @@ impl Logix {
                 raw.extend_from_slice(more);
             }
             raw[cursor..required]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|w| u16::from_le_bytes([w[0], w[1]]))
                 .collect()
         };

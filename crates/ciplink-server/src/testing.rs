@@ -422,12 +422,11 @@ fn range(tag: &str) -> Option<(&str, usize, usize)> {
     let open = body.rfind('{')?;
     let count = body[open + 1..].parse().ok()?;
     let base = &body[..open];
-    if let Some(inner) = base.strip_suffix(']') {
-        if let Some(b) = inner.rfind('[') {
-            if let Ok(start) = inner[b + 1..].parse() {
-                return Some((&base[..b], start, count));
-            }
-        }
+    if let Some(inner) = base.strip_suffix(']')
+        && let Some(b) = inner.rfind('[')
+        && let Ok(start) = inner[b + 1..].parse()
+    {
+        return Some((&base[..b], start, count));
     }
     Some((base, 0, count))
 }
