@@ -42,8 +42,8 @@ fn options(o: &Map<String, Json>) -> FfiResult<S7PlusOptions> {
 /// `options_json` may be NULL or `{}`; keys (all optional): `socket_timeout` (seconds, null to block forever,
 /// default 10), `init_tags` (browse on open, true), `tls_fingerprint` (SHA-256 of the PLC certificate to require,
 /// hex with or without `:`; null accepts any, the default), and `reconnect`, `reconnect_min`, `reconnect_max`,
-/// `keep_alive`, `max_queue`, `request_deadline` as [`ciplink_logix_new`] (`keep_alive` default 15). A malformed
-/// fingerprint is a [`CiplinkStatus::Request`] error.
+/// `keep_alive`, `max_queue`, `request_deadline`, `hex_dump` as [`ciplink_logix_new`] (`keep_alive` default 15).
+/// A malformed fingerprint is a [`CiplinkStatus::Request`] error.
 ///
 /// Tag names are TIA style (`Line1.Conveyor.Speed`, `Line1.Items[3]`, PLC tags by their bare name). Besides
 /// the session calls (read, write, async, subscribe, connection events, socket timeout) the generic calls

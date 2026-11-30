@@ -326,6 +326,8 @@ fn session_options_are_checked() {
     assert_eq!(limits.request_deadline, Some(Duration::from_millis(2500)));
     let none = parse(r#"{"max_queue": null, "request_deadline": null}"#);
     assert_eq!((none.max_queue, none.request_deadline), (None, None));
+    assert!(!none.hex_dump, "off by default");
+    assert!(parse(r#"{"hex_dump": true}"#).hex_dump);
     for bad in [
         r#"{"reconnect": 1}"#,
         r#"{"reconnect_min": 0}"#,
@@ -333,6 +335,7 @@ fn session_options_are_checked() {
         r#"{"keep_alive": -1}"#,
         r#"{"max_queue": -1}"#,
         r#"{"request_deadline": 0}"#,
+        r#"{"hex_dump": 1}"#,
     ] {
         let path = cstr("127.0.0.1");
         let options = cstr(bad);
@@ -465,6 +468,94 @@ fn slc_subscriptions_and_async_reads_work() {
     assert_eq!(sim.value("N7:2").unwrap(), serde_json::json!(4321));
     // SAFETY: a live subscription, freed once.
     unsafe { ciplink_subscription_free(sub) };
+}
+
+// ------------------------------------------------------------------------------------------------ stats
+
+fn stats(d: &Driver) -> Json {
+    let mut out = ptr::null_mut();
+    // SAFETY: a live handle and a writable out pointer.
+    let st = unsafe { ciplink_stats(d.0, &mut out) };
+    assert_eq!(st, CiplinkStatus::Ok, "{}", thread_error());
+    serde_json::from_str(&take(out)).unwrap()
+}
+
+fn until(mut f: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
+fn stats_count_requests_an_induced_timeout_and_a_reconnect() {
+    let (sim, server) = serve("example_controller.json");
+    let d = open(
+        ciplink_logix_new,
+        &server,
+        r#"{"socket_timeout": 0.3, "reconnect_min": 0.02, "reconnect_max": 0.1, "hex_dump": true}"#,
+    );
+    let s = stats(&d);
+    assert_eq!(s["state"], "connected");
+    assert!(s["requests"].as_u64().unwrap() > 0, "{s}");
+    assert_eq!(s["requests"], s["replies"]);
+    assert!(s["rtt_avg"].as_f64().unwrap() > 0.0);
+    assert_eq!(
+        (s["errors"].as_u64(), s["reconnects"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert!(s["last_error"].is_null() && s["oldest_queued"].is_null());
+
+    sim.inject(Fault::DropReplies(1));
+    let (_, r) = read_async(&d, &["dint1"], None);
+    let (st, message) = wait(r, -1);
+    free(r);
+    assert_eq!(st, CiplinkStatus::Comm);
+    let s = stats(&d);
+    assert_eq!(
+        (s["errors"].as_u64(), s["timeouts"].as_u64()),
+        (Some(1), Some(1)),
+        "{s}"
+    );
+    assert_eq!(s["last_error"], message.as_str());
+    assert!(s["last_error_time"].as_f64().unwrap() > 1.7e9);
+    assert!(until(|| stats(&d)["reconnects"] == 1), "{}", stats(&d));
+
+    // SAFETY: a live handle.
+    assert_eq!(unsafe { ciplink_reset_stats(d.0) }, CiplinkStatus::Ok);
+    let s = stats(&d);
+    assert_eq!(
+        (s["requests"].as_u64(), s["reconnects"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert_eq!(s["state"], "connected");
+}
+
+#[test]
+fn stats_are_unsupported_for_a_plain_cip_driver() {
+    let (_sim, server) = serve("example_controller.json");
+    let d = driver(ciplink_cip_new, &server, "");
+    let mut out = ptr::null_mut();
+    // SAFETY: a live handle and a writable out pointer.
+    assert_eq!(
+        unsafe { ciplink_stats(d.0, &mut out) },
+        CiplinkStatus::Unsupported
+    );
+    assert!(out.is_null());
+    // SAFETY: a live handle.
+    assert_eq!(
+        unsafe { ciplink_reset_stats(d.0) },
+        CiplinkStatus::Unsupported
+    );
+    // SAFETY: NULL is allowed.
+    assert_ne!(
+        unsafe { ciplink_stats(ptr::null(), &mut out) },
+        CiplinkStatus::Ok
+    );
 }
 
 // ------------------------------------------------------------------------------------------------ connection state

@@ -127,7 +127,8 @@ extern "C" {
 // each failed one, 0.1), `reconnect_max` (longest wait between attempts, 10), `keep_alive` (seconds without
 // traffic before a keep-alive request, null for never, 30), `max_queue` (most requests waiting in the queue: one
 // more fails at once with a Comm error, null for no limit, the default), `request_deadline` (seconds a request may
-// wait in the queue: one taken later fails with a Comm error without being sent, null for no limit, the default).
+// wait in the queue: one taken later fails with a Comm error without being sent, null for no limit, the default),
+// `hex_dump` (log every request and reply frame as hex at debug level through the Rust `log` facade, false).
 //
 // # Safety
 // `path` and `options_json` are NULL or NUL-terminated strings; `out` is NULL or writable.
@@ -136,7 +137,7 @@ enum CiplinkStatus ciplink_logix_new(const char *path,
                                      struct CiplinkDriver **out);
 
 // Creates an SLC 500 / MicroLogix driver. Options: `socket_timeout` (default 5), `connection_size` (500), and
-// `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline` as
+// `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline`, `hex_dump` as
 // [`ciplink_logix_new`].
 //
 // # Safety
@@ -715,7 +716,7 @@ void ciplink_adapter_free(struct CiplinkAdapter *adapter);
 // (of tags without one: `"ABCD"` (default), `"CDAB"`, `"BADC"`, `"DCBA"`), `write_multiple` (always FC15/16,
 // default false), `keep_alive_address` (a plain address the keep-alive reads instead of sending FC08, default
 // null), `reconnect` (true), `reconnect_min` (0.1), `reconnect_max` (10), `keep_alive` (seconds, or null for
-// never; absent: 30 over TCP, never for `rtu://`), `max_queue` and `request_deadline` (null) as
+// never; absent: 30 over TCP, never for `rtu://`), `max_queue`, `request_deadline` (null) and `hex_dump` (false) as
 // [`ciplink_logix_new`].
 //
 // # Safety
@@ -766,8 +767,8 @@ enum CiplinkStatus ciplink_modbus_send_pdu(const struct CiplinkDriver *handle,
 // `options_json` may be NULL or `{}`; keys (all optional): `socket_timeout` (seconds, null to block forever,
 // default 10), `init_tags` (browse on open, true), `tls_fingerprint` (SHA-256 of the PLC certificate to require,
 // hex with or without `:`; null accepts any, the default), and `reconnect`, `reconnect_min`, `reconnect_max`,
-// `keep_alive`, `max_queue`, `request_deadline` as [`ciplink_logix_new`] (`keep_alive` default 15). A malformed
-// fingerprint is a [`CiplinkStatus::Request`] error.
+// `keep_alive`, `max_queue`, `request_deadline`, `hex_dump` as [`ciplink_logix_new`] (`keep_alive` default 15).
+// A malformed fingerprint is a [`CiplinkStatus::Request`] error.
 //
 // Tag names are TIA style (`Line1.Conveyor.Speed`, `Line1.Items[3]`, PLC tags by their bare name). Besides
 // the session calls (read, write, async, subscribe, connection events, socket timeout) the generic calls
@@ -912,6 +913,28 @@ enum CiplinkStatus ciplink_set_connection_callback(const struct CiplinkDriver *h
 // # Safety
 // `handle` is NULL or a live handle.
 enum CiplinkConnectionState ciplink_connection_state(const struct CiplinkDriver *handle);
+
+// The driver's connection diagnostics as a JSON object; never waits for I/O. Keys: `state` (`"closed"`,
+// `"connected"`, `"reconnecting"`), `state_seconds` (time in that state), `requests` and `replies` (frames
+// sent and received), `errors` (requests that failed as a whole), `timeouts` (frames without a reply in time),
+// `rejected` (requests failed unsent: queue full, deadline, reconnecting), `reconnects` (background reconnects
+// that succeeded), `last_reconnect_cause` (why the link was last lost, or null), `last_error` and
+// `last_error_time` (seconds since 1970 UTC, or null), `rtt_last`, `rtt_avg`, `rtt_max` (round trip of a request
+// frame in seconds, null before the first reply), `queue_depth` and `oldest_queued` (seconds the oldest queued
+// request has waited, or null), `bytes_sent`, `bytes_received`, and for Modbus `crc_errors` and `bad_frames`.
+// Unsupported for a plain CIP driver.
+//
+// # Safety
+// `handle` is NULL or a live handle; `out_json` is writable.
+enum CiplinkStatus ciplink_stats(const struct CiplinkDriver *handle,
+                                 char **out_json);
+
+// Zeroes the counters of [`ciplink_stats`] and forgets the last error and reconnect cause. Unsupported for a
+// plain CIP driver.
+//
+// # Safety
+// `handle` is NULL or a live handle.
+enum CiplinkStatus ciplink_reset_stats(const struct CiplinkDriver *handle);
 
 #ifdef __cplusplus
 }  // extern "C"
