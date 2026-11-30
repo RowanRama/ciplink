@@ -24,12 +24,16 @@ use crate::session::{
 };
 use crate::{Error, ErrorKind, Result, TagError, Value};
 
-/// How a Modbus driver reads and writes.
-#[derive(Clone, Debug, PartialEq)]
+/// How a Modbus driver reads and writes. JSON: an object of these fields (`map` left out: it is loaded from a
+/// file or CSV text), durations in seconds, missing ones default.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ModbusOptions {
     /// Tag names, types and descriptions; None: plain addresses only.
+    #[serde(skip)]
     pub map: Option<TagMap>,
     /// Reply timeout. Default 1 s (Modbus devices answer in milliseconds; a dead RTU unit holds the bus this long).
+    #[serde(with = "crate::json::secs")]
     pub socket_timeout: Duration,
     /// Most registers in one read, 1..=125. Default 125.
     pub max_registers: u16,
@@ -38,6 +42,7 @@ pub struct ModbusOptions {
     /// Most unrequested registers or bits between two tags read in one request. Default 8.
     pub max_gap: u16,
     /// Word order of tags without one. Default ABCD.
+    #[serde(with = "crate::modbus::address::word_order_json")]
     pub word_order: WordOrder,
     /// Always FC15/FC16, never FC05/FC06. Default false.
     pub write_multiple: bool,
@@ -60,8 +65,9 @@ impl Default for ModbusOptions {
     }
 }
 
-/// Read Device Identification (FC43 / MEI 14) objects; None where the device has none.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Read Device Identification (FC43 / MEI 14) objects; None where the device has none. JSON: an object of these
+/// fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceInfo {
     /// Object 0.
     pub vendor_name: String,

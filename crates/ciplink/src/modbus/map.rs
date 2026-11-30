@@ -45,6 +45,31 @@ pub struct MapTag {
     pub writable: bool,
 }
 
+/// JSON: `{"name", "area", "address", "bit", "type", "cip_type", "count", "order", "unit", "scale", "offset",
+/// "units", "description", "writable"}`; `area`, `type` and `order` are their text (`"holding"`, `"float32"`,
+/// `"CDAB"`), `cip_type` the [`type_name`](Self::type_name).
+impl serde::Serialize for MapTag {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(14))?;
+        m.serialize_entry("name", &self.name)?;
+        m.serialize_entry("area", self.area.as_str())?;
+        m.serialize_entry("address", &self.address)?;
+        m.serialize_entry("bit", &self.bit)?;
+        m.serialize_entry("type", self.data_type.as_str())?;
+        m.serialize_entry("cip_type", self.type_name())?;
+        m.serialize_entry("count", &self.count)?;
+        m.serialize_entry("order", &self.order.map(WordOrder::as_str))?;
+        m.serialize_entry("unit", &self.unit)?;
+        m.serialize_entry("scale", &self.scale)?;
+        m.serialize_entry("offset", &self.offset)?;
+        m.serialize_entry("units", &self.units)?;
+        m.serialize_entry("description", &self.description)?;
+        m.serialize_entry("writable", &self.writable)?;
+        m.end()
+    }
+}
+
 impl MapTag {
     /// The CIP type name a read reports: `LREAL` when scaled, else the type's (`REAL` for float32).
     pub fn type_name(&self) -> &'static str {

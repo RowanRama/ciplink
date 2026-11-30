@@ -68,6 +68,9 @@ fn make_py_err(py: Python<'_>, err: &Error) -> PyResult<PyErr> {
         other => PyString::new(py, &other.to_string()).into_any().unbind(),
     };
     let instance = module.getattr(class)?.call1((message,))?;
+    if let Error::Comm { kind, .. } = err {
+        instance.setattr(pyo3::intern!(py, "comm_kind"), kind.as_str())?;
+    }
     Ok(PyErr::from_value(instance))
 }
 

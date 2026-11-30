@@ -23,12 +23,13 @@ public enum ConnectionState
 /// <summary>A change of a driver's link, raised by <see cref="Driver.ConnectionChanged"/>.</summary>
 public sealed class ConnectionEventArgs : EventArgs
 {
-    internal ConnectionEventArgs(string @event, string? error, int? attempt, TimeSpan? delay)
+    internal ConnectionEventArgs(string @event, string? error, int? attempt, TimeSpan? delay, string? commKind = null)
     {
         Event = @event;
         Error = error;
         Attempt = attempt;
         Delay = delay;
+        CommKind = commKind;
     }
 
     /// <summary>"connected", "disconnected" or "reconnecting".</summary>
@@ -39,6 +40,11 @@ public sealed class ConnectionEventArgs : EventArgs
     /// attempt 1, the previous attempt's failure after that).
     /// </summary>
     public string? Error { get; }
+
+    /// <summary>
+    /// The kind of that failure when it is a communication failure (see <see cref="Tag.CommKind"/>), else null.
+    /// </summary>
+    public string? CommKind { get; }
 
     /// <summary>For "reconnecting": the attempt number, from 1.</summary>
     public int? Attempt { get; }
@@ -62,7 +68,8 @@ public sealed class ConnectionEventArgs : EventArgs
             (string?)node["event"] ?? "",
             (string?)node["error"],
             (int?)node["attempt"],
-            delay is double s ? TimeSpan.FromSeconds(s) : null);
+            delay is double s ? TimeSpan.FromSeconds(s) : null,
+            (string?)node["comm"]);
     }
 }
 

@@ -183,6 +183,20 @@ pub enum WordOrder {
     Dcba,
 }
 
+/// A word order as its `ABCD` text.
+pub(crate) mod word_order_json {
+    use super::WordOrder;
+    use serde::{Deserializer, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(w: &WordOrder, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(w.as_str())
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<WordOrder, D::Error> {
+        crate::json::text(d, WordOrder::parse, "word order (ABCD, CDAB, BADC, DCBA)")
+    }
+}
+
 impl WordOrder {
     /// `ABCD`, `CDAB`, `BADC` or `DCBA` (case-insensitive).
     pub fn parse(text: &str) -> Option<WordOrder> {

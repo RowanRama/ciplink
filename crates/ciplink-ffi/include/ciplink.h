@@ -108,9 +108,10 @@ typedef void (*CiplinkDone)(void *user, enum CiplinkStatus status, const char *j
 typedef void (*CiplinkChanges)(void *user, const char *results_json);
 
 // Called with each change of the link, on the driver's callback thread, as JSON (valid only during the call):
-// `{"event":"connected"}`, `{"event":"disconnected","error":"..."}` or
-// `{"event":"reconnecting","attempt":3,"delay":0.4,"error":"..."}` (the attempt number from 1, the wait before it in
-// seconds, and why the link is down: the loss for attempt 1, the previous attempt's failure after that).
+// `{"event":"connected"}`, `{"event":"disconnected","error":"...","comm":"lost"}` or
+// `{"event":"reconnecting","attempt":3,"delay":0.4,"error":"...","comm":"refused"}` (the attempt number from 1, the
+// wait before it in seconds, and why the link is down: the loss for attempt 1, the previous attempt's failure after
+// that; `comm` is the failure's comm kind, see the crate docs, or null when it was not a comm failure).
 typedef void (*CiplinkConnectionCallback)(void *user, const char *event_json);
 
 #ifdef __cplusplus

@@ -16,11 +16,15 @@ use crate::Error;
 /// session's own frames (Register Session, Forward Open, keep-alive) included. Call counters (`errors`,
 /// `rejected`) count the driver's requests as the session ran them: a read of several callers merged into one
 /// counts once.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// JSON: an object of these fields with `state_duration` named `state_seconds`; durations are seconds and
+/// `last_error_time` seconds since the Unix epoch (floats or null).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct SessionStats {
     /// Where the link is now.
     pub state: ConnectionState,
     /// How long the link has been in `state`.
+    #[serde(rename = "state_seconds", with = "crate::json::secs")]
     pub state_duration: Duration,
     /// Request frames sent.
     pub requests: u64,
@@ -42,16 +46,21 @@ pub struct SessionStats {
     /// The last error a request failed with (see `errors`), None if none failed.
     pub last_error: Option<String>,
     /// When `last_error` happened.
+    #[serde(serialize_with = "crate::json::opt_unix_secs")]
     pub last_error_time: Option<SystemTime>,
     /// Round trip of the last request frame (sent to reply received), None before the first reply.
+    #[serde(serialize_with = "crate::json::opt_secs::serialize")]
     pub rtt_last: Option<Duration>,
     /// Mean round trip of the request frames.
+    #[serde(serialize_with = "crate::json::opt_secs::serialize")]
     pub rtt_avg: Option<Duration>,
     /// Longest round trip of a request frame.
+    #[serde(serialize_with = "crate::json::opt_secs::serialize")]
     pub rtt_max: Option<Duration>,
     /// Requests waiting in the queue now (subscription polls included), not counting the one in flight.
     pub queue_depth: usize,
     /// How long the oldest of them has waited, None with an empty queue.
+    #[serde(serialize_with = "crate::json::opt_secs::serialize")]
     pub oldest_queued: Option<Duration>,
     /// Bytes of the request frames sent (S7comm-plus: the PDUs inside TLS).
     pub bytes_sent: u64,

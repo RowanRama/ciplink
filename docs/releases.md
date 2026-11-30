@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- :sparkles: communication failures say what failed: a `CommKind` (`connect`, `refused`, `dns`, `timeout`, `lost`,
+  `not_connected`, `reconnecting`, `closed`, `tls`, `protocol`, `queue_full`, `deadline`, `internal`, `other`) on
+  Python `CommError.comm_kind`, Rust `Error::Comm { kind, .. }` and `TagError::comm`, the `comm` key of C tag
+  errors and connection events, C++ `TagError::comm` and `ConnectionEvent::comm`, C# `Tag.CommKind` and
+  `ConnectionEventArgs.CommKind`. Messages are unchanged. Rust: `Error::Comm` is now a struct variant and
+  `Error::comm` takes the kind first. See [Errors](errors.md#communication-failure-kinds).
+- :recycle: Rust: the public value, result, error, session, option, identity, S7comm-plus and Modbus types implement
+  serde, and the C ABI and the tag server's session stats produce their JSON from them (one codec). The C JSON is
+  unchanged except that floats are formatted by `serde_json` (`1e100` is now `1e+100`, the same number).
 - :sparkles: tag server diagnostics: `GET /metrics` serves the server's and each PLC's counters in the Prometheus
   text format (labelled by PLC name, never the address), and `GET /status` is a self-refreshing status page for
   technicians (connection state and how long it has been up or down, last error, reconnects, cycle times, missing tags, clients,

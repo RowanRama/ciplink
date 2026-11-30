@@ -231,8 +231,9 @@ def test_connection_events_and_reconnect(sim):
             plc.read("dint1")  # the request that finds the link lost returns its error
         assert plc.connection_state == "reconnecting"
         start = time.perf_counter()
-        with pytest.raises(CommError, match="not connected, reconnecting"):
+        with pytest.raises(CommError, match="not connected, reconnecting") as lost:
             plc.read("dint1")  # fails fast while reconnecting
+        assert lost.value.comm_kind == "reconnecting"
         assert time.perf_counter() - start < 2  # well under a socket timeout
 
         async def fails():

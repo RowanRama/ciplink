@@ -600,6 +600,7 @@ fn connection_events_follow_a_lost_link_and_its_reconnect() {
         .collect();
     assert_eq!(events[1]["event"], "disconnected");
     assert!(events[1]["error"].is_string());
+    assert_eq!(events[1]["comm"], "lost", "{}", events[1]);
     assert_eq!(events[2]["event"], "reconnecting");
     assert_eq!(events[2]["attempt"], 1);
     assert_eq!(events[2]["delay"], 0.02);

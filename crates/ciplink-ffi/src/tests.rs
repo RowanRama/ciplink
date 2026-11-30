@@ -2,6 +2,7 @@
 
 use super::*;
 use ciplink_sim::{Server, Simulator};
+use indexmap::IndexMap;
 use std::ffi::CString;
 
 fn cstr(s: &str) -> CString {
@@ -224,7 +225,7 @@ fn value_json_roundtrips_every_form() {
         (Value::ULInt(u64::MAX), "18446744073709551615"),
         (Value::LInt(i64::MIN), "-9223372036854775808"),
         (Value::Real(1.1), "1.1"),
-        (Value::LReal(1e100), "1e100"),
+        (Value::LReal(1e100), "1e+100"),
         (Value::LReal(2.0), "2.0"),
         (Value::LReal(f64::NAN), r#"{"$float":"NaN"}"#),
         (Value::Real(f32::NEG_INFINITY), r#"{"$float":"-Infinity"}"#),
@@ -313,6 +314,7 @@ fn logix_per_tag_errors_are_data() {
     let r = h.read(&["no_such_tag", "dint1"]);
     assert!(r[0]["value"].is_null());
     assert_eq!(r[0]["error"]["kind"], "not_found");
+    assert!(r[0]["error"]["comm"].is_null(), "{r}");
     assert_eq!(r[1]["value"], 2147483647);
     let w = h.write(r#"[["sint1", 1000]]"#);
     assert_eq!(w[0]["error"]["kind"], "bad_value", "{w}");

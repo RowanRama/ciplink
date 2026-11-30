@@ -10,10 +10,12 @@ use super::dispatch::Dispatcher;
 use crate::cip::TagResult;
 use crate::{Error, ErrorKind, Result, TagError};
 
-/// How a subscription polls and what it delivers.
-#[derive(Clone, Debug, PartialEq)]
+/// How a subscription polls and what it delivers. JSON: an object of these fields, durations in seconds, missing ones default.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SubscribeOptions {
     /// Poll period. Default 1 s. Must be more than zero.
+    #[serde(with = "crate::json::secs")]
     pub interval: Duration,
     /// Numeric tags: a change smaller than this (absolute) since the last delivered value is not delivered.
     /// None delivers every change. Default None.

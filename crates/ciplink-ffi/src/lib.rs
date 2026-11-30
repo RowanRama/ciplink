@@ -37,8 +37,12 @@
 //! type, range checked by the driver).
 //!
 //! A tag result is `{"tag": str, "value": value|null, "type": str|null, "error": null|{"message": str,
-//! "kind": str, "status": int|null, "ext": int|null}}`, `kind` being one of `not_found`, `bad_value`,
-//! `bad_request`, `access`, `refused`, `table_changed`, `comm`, `device`, `other`.
+//! "kind": str, "status": int|null, "ext": int|null, "comm": str|null}}`, `kind` being one of `not_found`,
+//! `bad_value`, `bad_request`, `access`, `refused`, `table_changed`, `comm`, `device`, `other`, and `comm` the
+//! kind of a communication failure when it is known: `connect`, `refused`, `dns`, `timeout`, `lost`,
+//! `not_connected`, `reconnecting`, `closed`, `tls`, `protocol`, `queue_full`, `deadline`, `internal`, `other`
+//! (connection events carry it too). Every JSON shape is the serde shape of the core type
+//! (`docs/dev/json-shapes.md`).
 #![allow(unsafe_code)] // the C ABI needs raw pointers; every unsafe block says why it is sound
 #![warn(missing_docs)]
 
@@ -55,7 +59,6 @@ use ciplink_core::s7plus::S7PlusDriver;
 use ciplink_core::slc::driver::SlcDriver;
 use ciplink_core::transport::tcp_connector;
 use ciplink_core::{CommKind, Error, Value};
-use indexmap::IndexMap;
 use serde_json::{Map, Value as Json};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -161,11 +164,7 @@ fn status_of(err: &FfiError) -> (CiplinkStatus, String) {
                 Error::Response { .. } => CiplinkStatus::Response,
                 Error::Request { .. } => CiplinkStatus::Request,
             };
-            let message = match e {
-                Error::BufferEmpty => "buffer empty".to_owned(),
-                e => e.to_string(),
-            };
-            (status, message)
+            (status, e.message())
         }
         FfiError::Invalid(m) => (CiplinkStatus::InvalidArgument, m.clone()),
         FfiError::Unsupported(what) => (
@@ -298,99 +297,20 @@ fn check_out<T>(out: *mut *mut T) -> FfiResult<()> {
 
 // ------------------------------------------------------------------------------------------------ JSON
 
+/// JSON text of a core type (its serde shape, see `docs/dev/json-shapes.md`).
+fn to_json(v: &impl serde::Serialize) -> String {
+    // every type here serializes to JSON (string map keys only), so this never fails
+    serde_json::to_string(v).unwrap_or_default()
+}
+
 /// A value as JSON text (see the crate docs for the forms).
 fn value_json(v: &Value, out: &mut String) {
-    fn float(x: f64, debug: String, out: &mut String) {
-        if x.is_finite() {
-            out.push_str(&debug);
-        } else {
-            let name = if x.is_nan() {
-                "NaN"
-            } else if x > 0.0 {
-                "Infinity"
-            } else {
-                "-Infinity"
-            };
-            let _ = write!(out, "{{\"$float\":\"{name}\"}}");
-        }
-    }
-    match v {
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Real(x) => float(f64::from(*x), format!("{x:?}"), out),
-        Value::LReal(x) => float(*x, format!("{x:?}"), out),
-        Value::String(s) => out.push_str(&Json::String(s.clone()).to_string()),
-        Value::Bytes(b) => {
-            out.push_str("{\"$bytes\":\"");
-            for byte in b {
-                let _ = write!(out, "{byte:02x}");
-            }
-            out.push_str("\"}");
-        }
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                value_json(item, out);
-            }
-            out.push(']');
-        }
-        Value::Struct(map) => {
-            out.push('{');
-            for (i, (k, item)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&Json::String(k.clone()).to_string());
-                out.push(':');
-                value_json(item, out);
-            }
-            out.push('}');
-        }
-        other => {
-            let _ = write!(out, "{}", other.as_i128().unwrap_or_default());
-        }
-    }
+    out.push_str(&to_json(v));
 }
 
 /// A write value from JSON.
 fn json_value(j: &Json) -> FfiResult<Value> {
-    Ok(match j {
-        Json::Null => return Err(FfiError::Invalid("null is not a value".into())),
-        Json::Bool(b) => Value::Bool(*b),
-        Json::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::LInt(i)
-            } else if let Some(u) = n.as_u64() {
-                Value::ULInt(u)
-            } else {
-                Value::LReal(n.as_f64().unwrap_or(f64::NAN))
-            }
-        }
-        Json::String(s) => Value::String(s.clone()),
-        Json::Array(items) => Value::Array(items.iter().map(json_value).collect::<FfiResult<_>>()?),
-        Json::Object(map) => {
-            if map.len() == 1 {
-                if let Some(Json::String(hex)) = map.get("$bytes") {
-                    return Ok(Value::Bytes(parse_hex(hex)?));
-                }
-                if let Some(Json::String(name)) = map.get("$float") {
-                    return Ok(Value::LReal(match name.as_str() {
-                        "NaN" => f64::NAN,
-                        "Infinity" => f64::INFINITY,
-                        "-Infinity" => f64::NEG_INFINITY,
-                        _ => return Err(FfiError::Invalid(format!("bad $float {name:?}"))),
-                    }));
-                }
-            }
-            let mut members = IndexMap::with_capacity(map.len());
-            for (k, v) in map {
-                members.insert(k.clone(), json_value(v)?);
-            }
-            Value::Struct(members)
-        }
-    })
+    <Value as serde::Deserialize>::deserialize(j).map_err(|e| FfiError::Invalid(e.to_string()))
 }
 
 fn parse_hex(hex: &str) -> FfiResult<Vec<u8>> {
@@ -409,43 +329,11 @@ fn parse_hex(hex: &str) -> FfiResult<Vec<u8>> {
 }
 
 fn result_json(r: &TagResult, out: &mut String) {
-    out.push_str("{\"tag\":");
-    out.push_str(&Json::String(r.tag.clone()).to_string());
-    out.push_str(",\"value\":");
-    match &r.value {
-        Some(v) => value_json(v, out),
-        None => out.push_str("null"),
-    }
-    out.push_str(",\"type\":");
-    match &r.data_type {
-        Some(t) => out.push_str(&Json::String(t.clone()).to_string()),
-        None => out.push_str("null"),
-    }
-    out.push_str(",\"error\":");
-    match &r.error {
-        None => out.push_str("null"),
-        Some(e) => {
-            let mut err = Map::new();
-            err.insert("message".into(), Json::String(e.message.clone()));
-            err.insert("kind".into(), Json::String(e.kind.as_str().into()));
-            err.insert("status".into(), e.status.map_or(Json::Null, |s| s.into()));
-            err.insert("ext".into(), e.ext.map_or(Json::Null, |s| s.into()));
-            out.push_str(&Json::Object(err).to_string());
-        }
-    }
-    out.push('}');
+    out.push_str(&to_json(r));
 }
 
 fn results_json(results: &[TagResult]) -> String {
-    let mut out = String::from("[");
-    for (i, r) in results.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        result_json(r, &mut out);
-    }
-    out.push(']');
-    out
+    to_json(&results)
 }
 
 fn py_json(obj: &PyObj) -> Json {
@@ -1241,15 +1129,11 @@ pub unsafe extern "C" fn ciplink_send_unconnected(
 // ------------------------------------------------------------------------------------------------ controller info
 
 fn value_string(v: &Value) -> String {
-    let mut out = String::new();
-    value_json(v, &mut out);
-    out
+    to_json(v)
 }
 
 fn tag_result_string(r: &TagResult) -> String {
-    let mut out = String::new();
-    result_json(r, &mut out);
-    out
+    to_json(r)
 }
 
 /// Reads the controller program name (Logix `get_plc_name`) as a JSON string.
@@ -1286,8 +1170,8 @@ pub unsafe extern "C" fn ciplink_get_plc_info(
             return put_string(out_json, s7plus::plc_info(d, false)?);
         }
         let info = logix(h, "get_plc_info")?.get_plc_info()?;
-        let mut obj = match parse_json(&value_string(&info.identity.to_value()), "identity")? {
-            Json::Object(m) => m,
+        let mut obj = match serde_json::to_value(&info.identity) {
+            Ok(Json::Object(m)) => m,
             _ => Map::new(),
         };
         obj.insert("keyswitch".into(), Json::String(info.keyswitch));
@@ -1314,7 +1198,7 @@ pub unsafe extern "C" fn ciplink_get_module_info(
             Driver::Modbus(_) => return Err(FfiError::Unsupported("get_module_info")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("get_module_info")),
         };
-        put_string(out_json, value_string(&id.to_value()))
+        put_string(out_json, to_json(&id))
     })
 }
 
@@ -1553,7 +1437,7 @@ fn port_json(p: &PortInfo) -> Json {
 
 fn node_json(n: &Node) -> FfiResult<Json> {
     let identity = match &n.identity {
-        Some(id) => parse_json(&value_string(&id.to_value()), "identity")?,
+        Some(id) => serde_json::to_value(id).unwrap_or_default(),
         None => Json::Null,
     };
     let app = match &n.app {
@@ -1610,7 +1494,7 @@ pub unsafe extern "C" fn ciplink_get_identity(
             Driver::Modbus(_) => return Err(FfiError::Unsupported("get_identity")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("get_identity")),
         };
-        put_string(out_json, value_string(&id.to_value()))
+        put_string(out_json, to_json(&id))
     })
 }
 
@@ -1769,12 +1653,7 @@ pub unsafe extern "C" fn ciplink_list_identity(
     guard(None, || {
         check_out(out_json)?;
         let path = arg_str(path, "path")?;
-        let mut out = String::new();
-        match CipDriver::list_identity(path)? {
-            Some(id) => value_json(&id.to_value(), &mut out),
-            None => out.push_str("null"),
-        }
-        put_string(out_json, out)
+        put_string(out_json, to_json(&CipDriver::list_identity(path)?))
     })
 }
 
@@ -1791,15 +1670,7 @@ pub unsafe extern "C" fn ciplink_discover(
     guard(None, || {
         check_out(out_json)?;
         let broadcast = opt_str(broadcast, "broadcast")?.unwrap_or("255.255.255.255");
-        let devices = Value::Array(
-            CipDriver::discover(broadcast)
-                .iter()
-                .map(|d| d.to_value())
-                .collect(),
-        );
-        let mut out = String::new();
-        value_json(&devices, &mut out);
-        put_string(out_json, out)
+        put_string(out_json, to_json(&CipDriver::discover(broadcast)))
     })
 }
 

@@ -18,8 +18,9 @@ repository.workspace = true
 chacha20poly1305 = "0.10"
 getrandom = "0.3"
 if-addrs = "0.15"
-indexmap = "2"
+indexmap = { version = "2", features = ["serde"] }
 log = "0.4"
+serde = { version = "1", features = ["derive"] }
 serialport = { version = "4", default-features = false }
 num-bigint = "0.4"
 num-traits = "0.2"

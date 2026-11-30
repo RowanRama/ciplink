@@ -38,14 +38,17 @@ const CONNECTION_SIZE: u16 = 4000;
 /// The longest the driver waits between uploads.
 const MAX_POLL: Duration = Duration::from_millis(50);
 
-/// Options of a [`Trend`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Options of a [`Trend`]. JSON: an object of these fields, durations in seconds, missing ones default.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct TrendOptions {
     /// Sample period, in whole microseconds; controllers accept 1 ms or more. Default 10 ms.
+    #[serde(with = "crate::json::secs")]
     pub period: Duration,
     /// Samples kept until [`Trend::read`]; when full the oldest are dropped. Default 4096.
     pub capacity: usize,
     /// Stop sampling after this long; None runs until [`Trend::close`]. Default None.
+    #[serde(with = "crate::json::opt_secs")]
     pub duration: Option<Duration>,
 }
 

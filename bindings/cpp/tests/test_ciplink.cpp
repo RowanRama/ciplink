@@ -609,6 +609,19 @@ int main(int argc, char** argv) {
         expect_error(CIPLINK_STATUS_INVALID_ARGUMENT, [&] { plc.subscribe({"dint1"}, [](auto&) {}, 0); });
     });
 
+    run("comm_kinds_parse_from_the_c_json", [] {
+        auto t = ciplink::Tag::from(ciplink::parse_json(
+            R"({"tag":"a","value":null,"type":null,"error":{"message":"m","kind":"comm","status":null,"ext":null,"comm":"timeout"}})"));
+        CHECK(t.error && t.error->kind == "comm" && t.error->comm == std::optional<std::string>("timeout"));
+        auto nf = ciplink::Tag::from(ciplink::parse_json(
+            R"({"tag":"a","value":null,"type":null,"error":{"message":"m","kind":"not_found","status":null,"ext":null,"comm":null}})"));
+        CHECK(nf.error && !nf.error->comm);
+        auto e = ciplink::ConnectionEvent::from_json(
+            R"({"event":"reconnecting","attempt":2,"delay":0.2,"error":"x","comm":"refused"})");
+        CHECK(e.comm == std::optional<std::string>("refused") && e.attempt == 2);
+        CHECK(!ciplink::ConnectionEvent::from_json(R"({"event":"connected"})").comm);
+    });
+
     run("connection_events_and_state", [] {
         ciplink::Logix plc(logix_path);
         std::mutex m;

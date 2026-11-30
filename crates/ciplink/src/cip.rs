@@ -36,10 +36,12 @@ const GENERIC_CALLER: &str = "<lambda>";
 const KEEP_ALIVE_REQUEST: [u8; 8] = [0x0E, 0x03, 0x20, 0x01, 0x24, 0x01, 0x30, 0x01];
 const DISCOVER_LIMIT: Duration = Duration::from_secs(10);
 
-/// Connection options.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Connection options. JSON: an object of these fields, durations in seconds, missing ones default.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct CipOptions {
     /// Timeout of connecting, sends and receives; None blocks forever. Default 5 s.
+    #[serde(with = "crate::json::opt_secs")]
     pub socket_timeout: Option<Duration>,
     /// Maximum connected message size, 1 to 65535; above 511 uses a Large Forward Open. Default 4000.
     pub connection_size: u16,
@@ -109,14 +111,16 @@ impl Default for GenericMessage {
     }
 }
 
-/// The result of reading or writing one tag, or of a generic message (the Python `Tag`).
-#[derive(Clone, Debug, PartialEq)]
+/// The result of reading or writing one tag, or of a generic message (the Python `Tag`). JSON: `{"tag", "value",
+/// "type", "error"}`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TagResult {
     /// Tag name, or the name of a generic message.
     pub tag: String,
     /// Value read or written, None on error.
     pub value: Option<Value>,
-    /// Data type name.
+    /// Data type name (JSON `type`).
+    #[serde(rename = "type")]
     pub data_type: Option<String>,
     /// Error, None on success.
     pub error: Option<TagError>,

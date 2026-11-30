@@ -36,12 +36,14 @@ const ERROR_BROWSE_INTERVAL: Duration = Duration::from_secs(60);
 const RESOLVED_CAP: usize = 100_000;
 
 /// Options of an [`S7PlusDriver`]: start from [`S7PlusOptions::default`] and change what differs, with the
-/// `with_*` builders or by setting the fields.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `with_*` builders or by setting the fields. JSON: an object of these fields, durations in seconds, missing ones default.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct S7PlusOptions {
     /// Timeout of the TCP connect and of each socket read and write; None blocks forever. Default 10 s (a large
     /// browse reply arrives over several seconds, but never 10 s without a byte).
+    #[serde(with = "crate::json::opt_secs")]
     pub socket_timeout: Option<Duration>,
     /// Browse the symbol table on `open` (and on a reconnect that needs it). With false, the first request that
     /// needs a tag name browses. Default true.

@@ -250,7 +250,8 @@ raise an exception (Python, C#, C++), return `Err` (Rust) or return a status cod
 
     ```c
     /* results are JSON: [{"tag": str, "value": ..., "type": str|null,
-       "error": null | {"message": str, "kind": str, "status": int|null, "ext": int|null}}, ...] */
+       "error": null | {"message": str, "kind": str, "status": int|null, "ext": int|null,
+                        "comm": str|null}}, ...] */
     const char *tags[] = {"Counter", "NoSuchTag"};
     char *json = NULL;
     if (ciplink_read(plc, tags, 2, &json) == CIPLINK_STATUS_OK) {

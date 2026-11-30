@@ -2,9 +2,8 @@
 
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, UNIX_EPOCH};
 
-use ciplink::session::{ConnectionState, SessionStats};
+use ciplink::session::SessionStats;
 use serde_json::{Map, Value as Json, json};
 
 use crate::hub::Shared;
@@ -19,42 +18,9 @@ pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8
 
 const STATUS_PAGE: &str = include_str!("status.html");
 
-fn state_name(state: ConnectionState) -> &'static str {
-    match state {
-        ConnectionState::Closed => "closed",
-        ConnectionState::Connected => "connected",
-        ConnectionState::Reconnecting => "reconnecting",
-    }
-}
-
 /// A driver's [`SessionStats`] as JSON, with the keys of the bindings' `stats()` (seconds as floats).
 pub fn session_json(s: &SessionStats) -> Json {
-    let secs = |d: Option<Duration>| d.map(|d| d.as_secs_f64());
-    json!({
-        "state": state_name(s.state),
-        "state_seconds": s.state_duration.as_secs_f64(),
-        "requests": s.requests,
-        "replies": s.replies,
-        "errors": s.errors,
-        "timeouts": s.timeouts,
-        "rejected": s.rejected,
-        "reconnects": s.reconnects,
-        "last_reconnect_cause": s.last_reconnect_cause,
-        "last_error": s.last_error,
-        "last_error_time": s
-            .last_error_time
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs_f64()),
-        "rtt_last": secs(s.rtt_last),
-        "rtt_avg": secs(s.rtt_avg),
-        "rtt_max": secs(s.rtt_max),
-        "queue_depth": s.queue_depth,
-        "oldest_queued": secs(s.oldest_queued),
-        "bytes_sent": s.bytes_sent,
-        "bytes_received": s.bytes_received,
-        "crc_errors": s.crc_errors,
-        "bad_frames": s.bad_frames,
-    })
+    serde_json::to_value(s).unwrap_or_default()
 }
 
 /// Seconds since the server started.

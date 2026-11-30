@@ -10,6 +10,7 @@ pub mod codes;
 pub mod epath;
 mod error;
 pub mod identity;
+mod json;
 pub mod logix;
 pub mod modbus;
 pub mod packets;

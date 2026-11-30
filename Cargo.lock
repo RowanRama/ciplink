@@ -248,6 +248,7 @@ dependencies = [
  "rcgen",
  "ring",
  "rustls",
+ "serde",
  "serde_json",
  "serialport",
  "sha1",
@@ -263,6 +264,7 @@ dependencies = [
  "ciplink-server",
  "ciplink-sim",
  "indexmap",
+ "serde",
  "serde_json",
 ]
 

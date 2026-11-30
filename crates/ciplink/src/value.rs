@@ -1,5 +1,8 @@
 use indexmap::IndexMap;
-use std::fmt::Write;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt::{self as stdfmt, Write};
 
 /// A tag or message value.
 ///
@@ -118,6 +121,131 @@ impl Value {
                 let _ = write!(out, "{}", other.as_i128().unwrap_or_default());
             }
         }
+    }
+}
+
+/// JSON (see `docs/dev/json-shapes.md`): BOOL is `true`/`false`; integers are numbers (full 64-bit range); REAL
+/// and LREAL are numbers, non-finite ones `{"$float": "NaN" | "Infinity" | "-Infinity"}`; strings are strings; raw
+/// bytes are `{"$bytes": "<lowercase hex>"}`; arrays are arrays; structures are objects in member order.
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Value::Bool(b) => s.serialize_bool(*b),
+            Value::SInt(v) => s.serialize_i8(*v),
+            Value::Int(v) => s.serialize_i16(*v),
+            Value::DInt(v) => s.serialize_i32(*v),
+            Value::LInt(v) => s.serialize_i64(*v),
+            Value::USInt(v) => s.serialize_u8(*v),
+            Value::UInt(v) => s.serialize_u16(*v),
+            Value::UDInt(v) => s.serialize_u32(*v),
+            Value::ULInt(v) => s.serialize_u64(*v),
+            Value::Real(v) if v.is_finite() => s.serialize_f32(*v),
+            Value::LReal(v) if v.is_finite() => s.serialize_f64(*v),
+            Value::Real(v) => non_finite(f64::from(*v), s),
+            Value::LReal(v) => non_finite(*v, s),
+            Value::String(text) => s.serialize_str(text),
+            Value::Bytes(b) => crate::json::bytes(b, s),
+            Value::Array(items) => s.collect_seq(items),
+            Value::Struct(members) => s.collect_map(members),
+        }
+    }
+}
+
+fn non_finite<S: Serializer>(x: f64, s: S) -> Result<S::Ok, S::Error> {
+    let name = if x.is_nan() {
+        "NaN"
+    } else if x > 0.0 {
+        "Infinity"
+    } else {
+        "-Infinity"
+    };
+    let mut map = s.serialize_map(Some(1))?;
+    map.serialize_entry("$float", name)?;
+    map.end()
+}
+
+/// Parses the JSON [`Value`] writes take: integers are `LInt` (`ULInt` above `i64::MAX`), other numbers `LReal`,
+/// objects `Struct` (except the `$bytes` and `$float` forms); `null` is an error. The driver range checks the
+/// value against the tag's type.
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(ValueVisitor)
+    }
+}
+
+struct ValueVisitor;
+
+impl<'de> Visitor<'de> for ValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut stdfmt::Formatter<'_>) -> stdfmt::Result {
+        f.write_str("a value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::LInt(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(i64::try_from(v).map_or(Value::ULInt(v), Value::LInt))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(Value::LReal(v))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Err(E::custom("null is not a value"))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Value, E> {
+        Err(E::custom("null is not a value"))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
+        while let Some(item) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut members: IndexMap<String, Value> = IndexMap::new();
+        while let Some((k, v)) = map.next_entry()? {
+            members.insert(k, v);
+        }
+        if members.len() == 1 {
+            match members.first() {
+                Some((k, Value::String(hex))) if k == "$bytes" => {
+                    return crate::json::parse_hex(hex)
+                        .map(Value::Bytes)
+                        .ok_or_else(|| de::Error::custom(format!("bad $bytes hex {hex:?}")));
+                }
+                Some((k, Value::String(name))) if k == "$float" => {
+                    return Ok(Value::LReal(match name.as_str() {
+                        "NaN" => f64::NAN,
+                        "Infinity" => f64::INFINITY,
+                        "-Infinity" => f64::NEG_INFINITY,
+                        _ => return Err(de::Error::custom(format!("bad $float {name:?}"))),
+                    }));
+                }
+                _ => {}
+            }
+        }
+        Ok(Value::Struct(members))
     }
 }
 
@@ -255,6 +383,40 @@ mod tests {
         assert_eq!(py_str_repr("a\nb"), "'a\\nb'");
         assert_eq!(py_bytes_repr(b"\x00ab'"), "b\"\\x00ab'\"");
         assert_eq!(py_bytes_repr(b"\xff"), "b'\\xff'");
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let v = Value::Struct(IndexMap::from([
+            ("a".to_owned(), Value::DInt(-1)),
+            ("b".to_owned(), Value::Real(1.5)),
+            ("c".to_owned(), Value::LReal(f64::NAN)),
+            ("d".to_owned(), Value::Bytes(vec![0, 0xab])),
+            (
+                "e".to_owned(),
+                Value::Array(vec![Value::Bool(true), Value::ULInt(u64::MAX)]),
+            ),
+            ("f".to_owned(), Value::String("x".into())),
+        ]));
+        let text = serde_json::to_string(&v).unwrap_or_default();
+        assert_eq!(
+            text,
+            r#"{"a":-1,"b":1.5,"c":{"$float":"NaN"},"d":{"$bytes":"00ab"},"e":[true,18446744073709551615],"f":"x"}"#
+        );
+        let back: Value = serde_json::from_str(&text).unwrap_or(Value::Bool(false));
+        let Value::Struct(m) = back else {
+            panic!("{back:?}")
+        };
+        assert_eq!(m["a"], Value::LInt(-1));
+        assert_eq!(m["b"], Value::LReal(1.5));
+        assert!(matches!(m["c"], Value::LReal(x) if x.is_nan()));
+        assert_eq!(m["d"], Value::Bytes(vec![0, 0xab]));
+        assert_eq!(
+            m["e"],
+            Value::Array(vec![Value::Bool(true), Value::ULInt(u64::MAX)])
+        );
+        assert!(serde_json::from_str::<Value>("null").is_err());
+        assert!(serde_json::from_str::<Value>(r#"{"$bytes":"abc"}"#).is_err());
     }
 
     #[test]

@@ -52,6 +52,10 @@ public sealed class CiplinkException : Exception
 /// </param>
 /// <param name="Status">The CIP general status of the failure, when there is one.</param>
 /// <param name="ExtendedStatus">The CIP extended status of the failure, when there is one.</param>
+/// <param name="CommKind">
+/// The kind of a communication failure (<paramref name="ErrorKind"/> comm) when it is known: connect, refused, dns,
+/// timeout, lost, not_connected, reconnecting, closed, tls, protocol, queue_full, deadline, internal or other.
+/// </param>
 public sealed record Tag(
     string Name,
     object? Value,
@@ -59,7 +63,8 @@ public sealed record Tag(
     string? Error,
     string? ErrorKind,
     int? Status = null,
-    int? ExtendedStatus = null)
+    int? ExtendedStatus = null,
+    string? CommKind = null)
 {
     /// <summary>True when the tag succeeded.</summary>
     public bool IsOk => Error is null;

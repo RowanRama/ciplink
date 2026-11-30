@@ -12,7 +12,7 @@ use ciplink_core::session::{
     SubscribeOptions, Subscription,
 };
 use std::sync::{Arc, Condvar};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 /// Where a driver's link is ([`ciplink_connection_state`]).
 #[repr(C)]
@@ -43,9 +43,10 @@ pub type CiplinkChanges =
     Option<unsafe extern "C" fn(user: *mut c_void, results_json: *const c_char)>;
 
 /// Called with each change of the link, on the driver's callback thread, as JSON (valid only during the call):
-/// `{"event":"connected"}`, `{"event":"disconnected","error":"..."}` or
-/// `{"event":"reconnecting","attempt":3,"delay":0.4,"error":"..."}` (the attempt number from 1, the wait before it in
-/// seconds, and why the link is down: the loss for attempt 1, the previous attempt's failure after that).
+/// `{"event":"connected"}`, `{"event":"disconnected","error":"...","comm":"lost"}` or
+/// `{"event":"reconnecting","attempt":3,"delay":0.4,"error":"...","comm":"refused"}` (the attempt number from 1, the
+/// wait before it in seconds, and why the link is down: the loss for attempt 1, the previous attempt's failure after
+/// that; `comm` is the failure's comm kind, see the crate docs, or null when it was not a comm failure).
 pub type CiplinkConnectionCallback =
     Option<unsafe extern "C" fn(user: *mut c_void, event_json: *const c_char)>;
 
@@ -428,23 +429,7 @@ pub unsafe extern "C" fn ciplink_subscription_free(subscription: *mut CiplinkSub
 // ------------------------------------------------------------------------------------------------ connection state
 
 fn event_json(event: &ConnectionEvent) -> String {
-    match event {
-        ConnectionEvent::Connected => serde_json::json!({"event": "connected"}),
-        ConnectionEvent::Disconnected { error } => {
-            serde_json::json!({"event": "disconnected", "error": status_of(&FfiError::Core(error.clone())).1})
-        }
-        ConnectionEvent::Reconnecting {
-            attempt,
-            delay,
-            cause,
-        } => serde_json::json!({
-            "event": "reconnecting",
-            "attempt": attempt,
-            "delay": delay.as_secs_f64(),
-            "error": status_of(&FfiError::Core(cause.clone())).1,
-        }),
-    }
-    .to_string()
+    to_json(event)
 }
 
 /// Sets the callback told of connection changes (see [`CiplinkConnectionCallback`]), or removes it with a NULL
@@ -514,43 +499,9 @@ pub unsafe extern "C" fn ciplink_connection_state(
     }
 }
 
-fn state_name(state: ConnectionState) -> &'static str {
-    match state {
-        ConnectionState::Closed => "closed",
-        ConnectionState::Connected => "connected",
-        ConnectionState::Reconnecting => "reconnecting",
-    }
-}
-
 /// The JSON of [`ciplink_stats`].
 pub(crate) fn stats_json(s: &SessionStats) -> String {
-    let secs = |d: Option<Duration>| d.map(|d| d.as_secs_f64());
-    serde_json::json!({
-        "state": state_name(s.state),
-        "state_seconds": s.state_duration.as_secs_f64(),
-        "requests": s.requests,
-        "replies": s.replies,
-        "errors": s.errors,
-        "timeouts": s.timeouts,
-        "rejected": s.rejected,
-        "reconnects": s.reconnects,
-        "last_reconnect_cause": s.last_reconnect_cause,
-        "last_error": s.last_error,
-        "last_error_time": s
-            .last_error_time
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs_f64()),
-        "rtt_last": secs(s.rtt_last),
-        "rtt_avg": secs(s.rtt_avg),
-        "rtt_max": secs(s.rtt_max),
-        "queue_depth": s.queue_depth,
-        "oldest_queued": secs(s.oldest_queued),
-        "bytes_sent": s.bytes_sent,
-        "bytes_received": s.bytes_received,
-        "crc_errors": s.crc_errors,
-        "bad_frames": s.bad_frames,
-    })
-    .to_string()
+    to_json(s)
 }
 
 /// The driver's connection diagnostics as a JSON object; never waits for I/O. Keys: `state` (`"closed"`,

@@ -1,10 +1,13 @@
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use std::fmt;
 
 /// Result alias for ciplink operations.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// What kind of failure a [`TagError`] is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// What kind of failure a [`TagError`] is. JSON: its [`as_str`](Self::as_str) name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     /// No such tag, member, element or bit.
     NotFound,
@@ -50,7 +53,9 @@ impl fmt::Display for ErrorKind {
 }
 
 /// What kind of communication failure a [`Error::Comm`] (or a per-tag error of kind [`ErrorKind::Comm`]) is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// JSON: its [`as_str`](Self::as_str) name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CommKind {
     /// The connection could not be opened (host unreachable, serial port missing, connection setup failed).
     Connect,
@@ -135,8 +140,8 @@ impl fmt::Display for CommKind {
 }
 
 /// A per-tag error: its message, kind, and the CIP general status and first extended status word of a
-/// controller error.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// controller error. JSON: `{"message", "kind", "status", "ext", "comm"}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TagError {
     /// Human readable message.
     pub message: String,
@@ -266,6 +271,27 @@ impl Error {
         }
     }
 
+    /// The message: the Display text, except `"buffer empty"` for [`Error::BufferEmpty`] (whose Display text is
+    /// empty, as Python's `BufferEmptyError`).
+    pub fn message(&self) -> String {
+        match self {
+            Error::BufferEmpty => "buffer empty".to_owned(),
+            e => e.to_string(),
+        }
+    }
+
+    /// The name of its Python exception class in snake case: `comm`, `data`, `buffer_empty`, `response`,
+    /// `request`.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Error::Comm { .. } => "comm",
+            Error::Data(_) => "data",
+            Error::BufferEmpty => "buffer_empty",
+            Error::Response { .. } => "response",
+            Error::Request { .. } => "request",
+        }
+    }
+
     /// The kind of a `CommError`, None for any other error.
     pub fn comm_kind(&self) -> Option<CommKind> {
         match self {
@@ -318,6 +344,65 @@ impl Error {
                 ..TagError::new(message, kind)
             },
             _ => TagError::new(message, kind),
+        }
+    }
+}
+
+/// JSON: `{"type": "comm" | "data" | "buffer_empty" | "response" | "request", "message": str, "kind": ErrorKind or
+/// null, "comm": CommKind or null, "status": int or null, "ext": int or null}`; `kind` is the carried kind (`comm`
+/// for a CommError).
+impl Serialize for Error {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let (status, ext) = match self {
+            Error::Response { status, ext, .. } => (*status, *ext),
+            _ => (None, None),
+        };
+        let kind = match self {
+            Error::Comm { .. } => Some(ErrorKind::Comm),
+            e => e.carried_kind(),
+        };
+        let mut map = s.serialize_map(Some(6))?;
+        map.serialize_entry("type", self.type_name())?;
+        map.serialize_entry("message", &self.message())?;
+        map.serialize_entry("kind", &kind)?;
+        map.serialize_entry("comm", &self.comm_kind())?;
+        map.serialize_entry("status", &status)?;
+        map.serialize_entry("ext", &ext)?;
+        map.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_shapes() {
+        let e = Error::comm(CommKind::QueueFull, "full");
+        assert_eq!(
+            serde_json::to_string(&e).unwrap_or_default(),
+            r#"{"type":"comm","message":"full","kind":"comm","comm":"queue_full","status":null,"ext":null}"#
+        );
+        let t = TagError::comm(CommKind::Timeout, "late");
+        assert_eq!(
+            serde_json::to_string(&t).unwrap_or_default(),
+            r#"{"message":"late","kind":"comm","status":null,"ext":null,"comm":"timeout"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Error::BufferEmpty).unwrap_or_default(),
+            r#"{"type":"buffer_empty","message":"buffer empty","kind":null,"comm":null,"status":null,"ext":null}"#
+        );
+        for kind in [CommKind::NotConnected, CommKind::Lost, CommKind::Other] {
+            let json = serde_json::to_value(kind).unwrap_or_default();
+            assert_eq!(json, kind.as_str());
+        }
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::TableChanged,
+            ErrorKind::Comm,
+        ] {
+            let json = serde_json::to_value(kind).unwrap_or_default();
+            assert_eq!(json, kind.as_str());
         }
     }
 }

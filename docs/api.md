@@ -157,7 +157,7 @@ The C# driver works the same way as the C one. Reconnecting and the keep-alive a
 | `ReadAsync(params tags)`, `ReadAsync(tags, CancellationToken)` | queue a read; reads queued together, from any thread or subscription, go out as one read |
 | `WriteAsync(params (tag, value))`, `WriteAsync(items, CancellationToken)` | queue a write; writes run in the order queued and are never sent twice |
 | `Subscribe(tags, interval, deadband, changed)` | returns a `Subscription`: the `Changed` event and `await foreach` give the tags that changed |
-| `ConnectionChanged` event | `ConnectionEventArgs` with `Event` ("connected", "disconnected", "reconnecting"), `Error`, `Attempt`, `Delay` |
+| `ConnectionChanged` event | `ConnectionEventArgs` with `Event` ("connected", "disconnected", "reconnecting"), `Error`, `CommKind`, `Attempt`, `Delay` |
 | `ConnectionState` | `Closed`, `Connected` or `Reconnecting`; never blocks |
 | `Stats()`, `ResetStats()` | the [connection diagnostics](diagnostics.md) as a `SessionStats` record; never blocks |
 

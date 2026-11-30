@@ -67,8 +67,10 @@ const SCOPE_KEYS: [&str; 3] = ["programs", "tasks", "modules"];
 
 // ------------------------------------------------------------------------------------------------ options
 
-/// Options of a [`LogixDriver`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Options of a [`LogixDriver`]. JSON: an object of these fields with the [`CipOptions`] fields in it (not
+/// under `cip`), missing ones default.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct LogixOptions {
     /// Upload the tag definitions on connect (ignored with `lazy_tags`). Default true.
     pub init_tags: bool,
@@ -83,6 +85,7 @@ pub struct LogixOptions {
     /// read again.
     pub tag_cache_file: Option<PathBuf>,
     /// Connection options.
+    #[serde(flatten)]
     pub cip: CipOptions,
 }
 

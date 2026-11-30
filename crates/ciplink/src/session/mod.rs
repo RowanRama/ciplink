@@ -46,16 +46,20 @@ use crate::{Error, Result, Value};
 
 // ------------------------------------------------------------------------------------------------ public types
 
-/// Reconnect and keep-alive settings of a driver's session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Reconnect and keep-alive settings of a driver's session. JSON: an object of these fields, durations in seconds, missing ones default.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SessionOptions {
     /// Reconnect in the background after an open link is lost. Default true.
     pub reconnect: bool,
     /// Delay before the first reconnect attempt; doubled after each failed attempt. Default 100 ms.
+    #[serde(with = "crate::json::secs")]
     pub reconnect_min: Duration,
     /// Longest delay between attempts. Default 10 s.
+    #[serde(with = "crate::json::secs")]
     pub reconnect_max: Duration,
     /// Send the keep-alive request after this long without traffic; None never sends it. Default Some(30 s).
+    #[serde(with = "crate::json::opt_secs")]
     pub keep_alive: Option<Duration>,
     /// Most requests that may wait in the queue (subscription polls do not count): one more fails at once with
     /// `CommError("request queue full: N requests waiting")`. None (the default) has no limit.
@@ -63,6 +67,7 @@ pub struct SessionOptions {
     /// Longest a request may wait in the queue: one the session thread takes later fails with
     /// `CommError("request waited longer than its deadline of S s in the queue")` without being sent. A request
     /// already sent is bounded by the socket timeout instead. None (the default) has no limit.
+    #[serde(with = "crate::json::opt_secs")]
     pub request_deadline: Option<Duration>,
     /// Log every request and reply frame as hex at debug level (log target `ciplink::traffic`), naming the
     /// endpoint. Default false.
@@ -94,8 +99,9 @@ impl SessionOptions {
     }
 }
 
-/// Where the link is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Where the link is. JSON: `"closed"`, `"connected"` or `"reconnecting"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConnectionState {
     /// Never opened, closed by the user, or lost with reconnect off. Requests run as before (and fail as before).
     #[default]
@@ -126,6 +132,41 @@ pub enum ConnectionEvent {
         /// attempt (`CommError("reconnect refused by the target")` when the target refused the session).
         cause: Error,
     },
+}
+
+/// JSON: `{"event": "connected"}`, `{"event": "disconnected", "error": str, "comm": CommKind or null}` or
+/// `{"event": "reconnecting", "attempt": int, "delay": seconds, "error": str, "comm": CommKind or null}`; `error`
+/// is the error's [`message`](Error::message) and `comm` its [`comm_kind`](Error::comm_kind).
+impl serde::Serialize for ConnectionEvent {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(None)?;
+        let error = match self {
+            ConnectionEvent::Connected => {
+                map.serialize_entry("event", "connected")?;
+                None
+            }
+            ConnectionEvent::Disconnected { error } => {
+                map.serialize_entry("event", "disconnected")?;
+                Some(error)
+            }
+            ConnectionEvent::Reconnecting {
+                attempt,
+                delay,
+                cause,
+            } => {
+                map.serialize_entry("event", "reconnecting")?;
+                map.serialize_entry("attempt", attempt)?;
+                map.serialize_entry("delay", &delay.as_secs_f64())?;
+                Some(cause)
+            }
+        };
+        if let Some(error) = error {
+            map.serialize_entry("error", &error.message())?;
+            map.serialize_entry("comm", &error.comm_kind())?;
+        }
+        map.end()
+    }
 }
 
 /// The connection-state callback.
