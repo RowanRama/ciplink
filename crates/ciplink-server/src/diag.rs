@@ -203,7 +203,7 @@ pub fn metrics(shared: &Shared) -> String {
         (
             "ciplink_plc_state_seconds",
             "gauge",
-            "Seconds the PLC has been in its connection state.",
+            "Seconds since the PLC last connected or lost its connection.",
             |w, _| Some(w.state_seconds()),
         ),
         (

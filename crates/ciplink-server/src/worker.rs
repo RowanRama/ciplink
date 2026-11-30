@@ -240,7 +240,7 @@ struct Shared {
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     epoch: Instant,
     state: Mutex<&'static str>,
-    /// When `state` last changed.
+    /// When the PLC last connected or lost its connection (retries between `connecting` and `disconnected` keep it).
     since: Mutex<Instant>,
     inner: Mutex<Inner>,
     writes: Mutex<VecDeque<WriteRequest>>,
@@ -332,7 +332,7 @@ impl PlcWorker {
         *lock(&self.shared.state)
     }
 
-    /// Seconds in the current state.
+    /// Seconds since the PLC last connected or lost its connection: how long it has been up, or down.
     pub fn state_seconds(&self) -> f64 {
         lock(&self.shared.since).elapsed().as_secs_f64()
     }
@@ -582,14 +582,17 @@ impl Shared {
     }
 
     fn set_state(&self, state: &'static str) {
-        let changed = {
+        let (changed, up_or_down) = {
             let mut current = lock(&self.state);
             let changed = *current != state;
+            let up_or_down = (*current == "connected") != (state == "connected");
             *current = state;
-            changed
+            (changed, up_or_down)
         };
-        if changed {
+        if up_or_down {
             *lock(&self.since) = Instant::now();
+        }
+        if changed {
             log::info!("{}: {state}", self.name);
             self.emit(Event::Status(self.name.clone(), state));
         }

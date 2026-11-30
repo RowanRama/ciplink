@@ -4,7 +4,7 @@
 
 - :sparkles: tag server diagnostics: `GET /metrics` serves the server's and each PLC's counters in the Prometheus
   text format (labelled by PLC name, never the address), and `GET /status` is a self-refreshing status page for
-  technicians (connection state and time in it, last error, reconnects, cycle times, missing tags, clients,
+  technicians (connection state and how long it has been up or down, last error, reconnects, cycle times, missing tags, clients,
   version, uptime). `/stats` gains per PLC `state`, `state_s`, `last_error`, `last_error_ts`, `cycles`,
   `avg_cycle_ms`, `max_cycle_ms`, `tags_polled`, `read_errors`, `tag_errors`, `writes_ok`, `writes_failed`,
   `missing`, `missing_tags` and the driver's `session` stats, and `version` and `uptime_s`. `/metrics` and

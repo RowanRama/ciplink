@@ -509,7 +509,7 @@ The server is meant to face a plant network, so one client cannot take it over:
 
 | key | meaning |
 |---|---|
-| `state`, `state_s` | `connecting`, `connected` or `disconnected`, and the seconds in it |
+| `state`, `state_s` | `connecting`, `connected` or `disconnected`, and the seconds since the PLC last connected or lost its connection (how long it has been up, or down: retries do not restart it) |
 | `reconnects`, `reloads` | reconnect attempts, tag table reloads |
 | `last_error`, `last_error_ts` | the last connection error (an open that failed, or the error that lost the link) and its time in ms since the epoch; kept after a reconnect |
 | `cycles`, `last_cycle_ms`, `avg_cycle_ms`, `max_cycle_ms` | poll cycles run, and the last, mean and longest cycle time |
@@ -562,7 +562,7 @@ scrape_configs:
 ### Status page
 
 `http://host:8765/status` (add `?token=<stats_token>` when one is set) is a page for technicians: one card per PLC
-with its connection state and time in it, the last connection error and when it happened, reconnects, cycle time
+with its connection state and how long it has been up or down, the last connection error and when it happened, reconnects, cycle time
 (last, mean, longest), poll cycles, tags read, read errors, writes, the driver's round trip and requests, the
 missing tags and the tags with read errors (each list scrolls in a box of its own), and above them the server's
 version, uptime, clients connected and how many PLCs are connected. It refreshes itself from `/stats` every 2
