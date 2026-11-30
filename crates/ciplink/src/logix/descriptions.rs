@@ -361,7 +361,7 @@ impl Logix {
                     let sequence = self.conn.next_sequence();
                     let message = builder(offset)?;
                     let raw = self.conn.send_connected(sequence, &message)?;
-                    let reply = Reply::parse(ReplyKind::SendUnitData, &raw);
+                    let reply = Reply::parse(ReplyKind::SendUnitData, raw);
                     if !reply.is_valid() {
                         return Err(Error::response_tag(response_error(&reply, None)));
                     }

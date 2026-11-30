@@ -4,6 +4,8 @@
 //! the encapsulation framing around it (`*_request`). Replies parse into a [`Reply`] whose validity and error
 //! text follow the Python driver exactly.
 
+use std::borrow::Cow;
+
 use num_bigint::BigUint;
 
 use crate::codes::{STRUCTURE_TYPE, command, general_status, item, service};
@@ -496,10 +498,11 @@ impl Reply {
         }
     }
 
-    /// Parses a raw reply.
-    pub fn parse(kind: ReplyKind, raw: &[u8]) -> Self {
+    /// Parses a raw reply (a `Vec` passed by value is kept as `raw` without a copy).
+    pub fn parse<'a>(kind: ReplyKind, raw: impl Into<Cow<'a, [u8]>>) -> Self {
+        let owned = raw.into().into_owned();
+        let raw = owned.as_slice();
         let mut reply = Reply {
-            raw: Some(raw.to_vec()),
             parse_error: None,
             ..Reply::no_response(kind)
         };
@@ -534,6 +537,7 @@ impl Reply {
             }
             _ => {}
         }
+        reply.raw = Some(owned);
         reply
     }
 
@@ -629,7 +633,10 @@ pub struct MultiServiceReply {
 
 /// Parses a Multiple Service Packet reply to `count` services. Its services follow only a general status of
 /// 0x00, 0x06 or 0x1E (an embedded service failed).
-pub fn parse_multi_service_reply(raw: &[u8], count: usize) -> MultiServiceReply {
+pub fn parse_multi_service_reply<'a>(
+    raw: impl Into<Cow<'a, [u8]>>,
+    count: usize,
+) -> MultiServiceReply {
     let mut reply = Reply::parse(ReplyKind::SendUnitData, raw);
     let mut replies = Vec::new();
     if matches!(
@@ -668,7 +675,7 @@ fn split_multi(data: Option<&[u8]>, count: usize) -> std::result::Result<Vec<Rep
         .map(|w| {
             let mut padded = vec![0; 46];
             padded.extend(slice(data, w[0], w[1]));
-            Reply::parse(ReplyKind::SendUnitData, &padded)
+            Reply::parse(ReplyKind::SendUnitData, padded)
         })
         .collect())
 }

@@ -501,10 +501,10 @@ fn encapsulation_errors_report_encapsulation_status() {
         raw.extend([0; 12]);
         raw
     };
-    let r = Reply::parse(ReplyKind::SendRRData, &header([0x6f, 0], 0x64));
+    let r = Reply::parse(ReplyKind::SendRRData, header([0x6f, 0], 0x64));
     assert!(!r.is_valid());
     assert_eq!(r.error().unwrap(), ciplink::status::encap_status_text(0x64));
-    let r = Reply::parse(ReplyKind::ListIdentity, &header([0x63, 0], 0x01));
+    let r = Reply::parse(ReplyKind::ListIdentity, header([0x63, 0], 0x01));
     assert!(!r.is_valid() && r.identity.is_none());
     assert_eq!(r.error().unwrap(), ciplink::status::encap_status_text(0x01));
 }

@@ -288,7 +288,7 @@ impl Logix {
                 let raw = self
                     .conn
                     .send_connected(request.sequence, &request.message)?;
-                let reply = Reply::parse(ReplyKind::SendUnitData, &raw);
+                let reply = Reply::parse(ReplyKind::SendUnitData, raw);
                 if !reply.is_valid() {
                     return Err(Error::response(format!(
                         "send_unit_data returned not valid data - {}",

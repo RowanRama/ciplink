@@ -627,7 +627,7 @@ impl CipConnection {
 
     fn request(&mut self, frame: &[u8], kind: ReplyKind) -> Result<Reply> {
         let raw = self.transact(frame, true)?.unwrap_or_default();
-        Ok(Reply::parse(kind, &raw))
+        Ok(Reply::parse(kind, raw))
     }
 
     /// Sends a connected CIP message (without its sequence count) with `sequence` from
@@ -665,7 +665,7 @@ impl CipConnection {
             )?;
             log::info!("Sending generic message: {}", msg.name);
             let raw = self.send_connected(sequence, &message)?;
-            Reply::parse(ReplyKind::SendUnitData, &raw)
+            Reply::parse(ReplyKind::SendUnitData, raw)
         } else {
             let route = self.route_path(&msg.route_path)?;
             let message = packets::generic_unconnected_message(
@@ -679,7 +679,7 @@ impl CipConnection {
             )?;
             log::info!("Sending generic message: {}", msg.name);
             let raw = self.send_unconnected(&message)?;
-            Reply::parse(ReplyKind::SendRRData, &raw)
+            Reply::parse(ReplyKind::SendRRData, raw)
         };
         let error = reply.error();
         match &error {

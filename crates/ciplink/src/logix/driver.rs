@@ -677,7 +677,7 @@ impl Logix {
         let raw = self
             .conn
             .send_connected(request.sequence, &request.message)?;
-        let mut reply = Reply::parse(ReplyKind::SendUnitData, &raw);
+        let mut reply = Reply::parse(ReplyKind::SendUnitData, raw);
         let version = parse_tag_table_version(&mut reply);
         if version.is_none() {
             log::info!(
@@ -869,9 +869,9 @@ impl Logix {
             .conn
             .send_connected(packet.sequence(), &packet.message()?)?;
         Ok(match packet {
-            Packet::Single(_) => (Reply::parse(ReplyKind::SendUnitData, &raw), Vec::new()),
+            Packet::Single(_) => (Reply::parse(ReplyKind::SendUnitData, raw), Vec::new()),
             Packet::Multi { requests, .. } => {
-                let multi = parse_multi_service_reply(&raw, requests.len());
+                let multi = parse_multi_service_reply(raw, requests.len());
                 (multi.reply, multi.replies)
             }
         })

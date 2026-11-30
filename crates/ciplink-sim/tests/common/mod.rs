@@ -43,7 +43,7 @@ impl Client {
 
     pub fn exchange(&mut self, frame: &[u8], kind: ReplyKind) -> Reply {
         self.transport.send(frame).unwrap();
-        Reply::parse(kind, &self.transport.receive().unwrap())
+        Reply::parse(kind, self.transport.receive().unwrap())
     }
 
     /// An unconnected message (SendRRData).
@@ -91,7 +91,7 @@ impl Client {
         let frame =
             send_unit_data_request(&self.encap, &self.cid, self.sequence, &message).unwrap();
         self.transport.send(&frame).unwrap();
-        parse_multi_service_reply(&self.transport.receive().unwrap(), messages.len())
+        parse_multi_service_reply(self.transport.receive().unwrap(), messages.len())
     }
 
     /// A connected client: a session and a connection of `size` bytes.

@@ -77,13 +77,13 @@ fn list_identity_and_session_registration() {
         .send(&send_rr_data_request(&encap, &[0x01, 0x02, 0x20, 0x01, 0x24, 0x01]).unwrap())
         .unwrap();
     assert_eq!(
-        ciplink::packets::Reply::parse(ReplyKind::SendRRData, &other.receive().unwrap())
+        ciplink::packets::Reply::parse(ReplyKind::SendRRData, other.receive().unwrap())
             .command_status,
         Some(0x64)
     );
     other.send(&register_session_request(&encap, 2, 0)).unwrap();
     assert_eq!(
-        ciplink::packets::Reply::parse(ReplyKind::RegisterSession, &other.receive().unwrap())
+        ciplink::packets::Reply::parse(ReplyKind::RegisterSession, other.receive().unwrap())
             .command_status,
         Some(0x69)
     );
