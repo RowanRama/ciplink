@@ -18,6 +18,8 @@
   See [Connection diagnostics](diagnostics.md).
 - :loud_sound: opt-in `hex_dump` session option (off by default): every request and reply frame as hex at debug
   level, naming the endpoint, on the `ciplink::traffic` log target (Python logger `ciplink.traffic`).
+- :loud_sound: an S7comm-plus receive that times out now fails with `S7comm-plus receive timed out: ...` (it said
+  `S7comm-plus connection broken while receiving: ...`).
 - :bug: a successful Forward Open reply too short to hold the target connection ID now fails the open with a
   `ResponseError` instead of opening with a truncated ID.
 - :bug: a TCP connect that fails keeps the OS error: `Failed to open socket to host:port: <reason>` (refused,

@@ -81,11 +81,13 @@ public sealed record SessionStats
     public long Requests { get; init; }
     /// <summary>Reply frames received.</summary>
     public long Replies { get; init; }
-    /// <summary>Requests that failed as a whole (an error returned, a failed keep-alive or open); per-tag errors do not count.</summary>
+    /// <summary>Requests that failed as a whole (an error returned, a failed keep-alive or open); per-tag errors do not count.
+    /// Modbus: a request that failed on the wire comes back as per-tag errors and shows in Timeouts, CrcErrors and
+    /// BadFrames, not here or in LastError.</summary>
     public long Errors { get; init; }
     /// <summary>Request frames that got no reply within the socket timeout.</summary>
     public long Timeouts { get; init; }
-    /// <summary>Requests failed without being sent: queue full, past their deadline, or while reconnecting.</summary>
+    /// <summary>Requests failed without being sent: queue full, past their deadline, made while reconnecting or closing, or made on the session thread.</summary>
     public long Rejected { get; init; }
     /// <summary>Background reconnects that succeeded.</summary>
     public long Reconnects { get; init; }

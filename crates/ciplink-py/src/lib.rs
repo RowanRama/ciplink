@@ -888,12 +888,13 @@ impl PySlcDriver {
 
     /// The connection diagnostics as a dict (see `ciplink.subscription._Session.stats`). Never waits for I/O.
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        session::stats_dict(py, &self.inner.stats())
+        let stats = py.detach(|| self.inner.stats());
+        session::stats_dict(py, &stats)
     }
 
     /// Zeroes the counters of `stats` and forgets the last error and reconnect cause.
-    fn reset_stats(&self) {
-        self.inner.reset_stats();
+    fn reset_stats(&self, py: Python<'_>) {
+        py.detach(|| self.inner.reset_stats());
     }
 
     fn open(&self, py: Python<'_>) -> PyResult<bool> {
@@ -1338,12 +1339,13 @@ impl PyLogixDriver {
 
     /// The connection diagnostics as a dict (see `ciplink.subscription._Session.stats`). Never waits for I/O.
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        session::stats_dict(py, &self.inner.stats())
+        let stats = py.detach(|| self.inner.stats());
+        session::stats_dict(py, &stats)
     }
 
     /// Zeroes the counters of `stats` and forgets the last error and reconnect cause.
-    fn reset_stats(&self) {
-        self.inner.reset_stats();
+    fn reset_stats(&self, py: Python<'_>) {
+        py.detach(|| self.inner.reset_stats());
     }
 
     /// Installs (or with None removes) the callable that replaces the driver's sends.

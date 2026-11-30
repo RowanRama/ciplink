@@ -2,7 +2,7 @@
 //! layer bumps with relaxed atomics as frames go out and come back.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 
 use super::ConnectionState;
@@ -16,7 +16,7 @@ use crate::Error;
 /// session's own frames (Register Session, Forward Open, keep-alive) included. Call counters (`errors`,
 /// `rejected`) count the driver's requests as the session ran them: a read of several callers merged into one
 /// counts once.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionStats {
     /// Where the link is now.
     pub state: ConnectionState,
@@ -27,11 +27,13 @@ pub struct SessionStats {
     /// Reply frames received.
     pub replies: u64,
     /// Requests that failed as a whole (an error returned to the caller, a failed keep-alive or open); per-tag
-    /// errors inside a reply do not count.
+    /// errors inside a reply do not count. Modbus: a request that failed on the wire (timeout, CRC, bad frame)
+    /// comes back as per-tag errors, so it shows in `timeouts`, `crc_errors` and `bad_frames`, not here or in
+    /// `last_error`.
     pub errors: u64,
     /// Request frames that got no reply within the socket timeout.
     pub timeouts: u64,
-    /// Requests failed without being sent: queue full, past their deadline, or while reconnecting.
+    /// Requests failed without being sent: queue full, past their deadline, made while reconnecting or closing, or made on the session thread.
     pub rejected: u64,
     /// Background reconnects that succeeded.
     pub reconnects: u64,
@@ -65,12 +67,12 @@ pub struct SessionStats {
 /// The log target of the hex dump ([`SessionOptions::hex_dump`](super::SessionOptions::hex_dump)).
 pub(crate) const DUMP_TARGET: &str = "ciplink::traffic";
 
-/// The wire counters of one driver, shared by its session and its link layer. Every update is one relaxed atomic.
+/// The wire counters of one driver, shared by its session and its link layer. Every update is a few relaxed atomics, no locks.
 #[derive(Debug, Default)]
 pub(crate) struct Traffic {
     /// `host:port`, for the hex dump.
     endpoint: String,
-    hex_dump: AtomicBool,
+    hex_dump: bool,
     requests: AtomicU64,
     replies: AtomicU64,
     timeouts: AtomicU64,
@@ -103,14 +105,13 @@ impl Traffic {
     pub(crate) fn new(endpoint: String, hex_dump: bool) -> Self {
         Traffic {
             endpoint,
-            hex_dump: AtomicBool::new(hex_dump),
+            hex_dump,
             ..Traffic::default()
         }
     }
 
     fn dump(&self, arrow: &str, parts: &[&[u8]]) {
-        if self.hex_dump.load(Relaxed) && log::log_enabled!(target: DUMP_TARGET, log::Level::Debug)
-        {
+        if self.hex_dump && log::log_enabled!(target: DUMP_TARGET, log::Level::Debug) {
             let bytes = hex(parts.iter().flat_map(|part| part.iter()));
             log::debug!(target: DUMP_TARGET, "{} {arrow} {bytes}", self.endpoint);
         }
@@ -157,9 +158,16 @@ impl Traffic {
         self.crc_errors.fetch_add(1, Relaxed);
     }
 
-    /// A malformed or unexpected reply (Modbus).
+    /// A malformed, short or unexpected reply (Modbus).
     pub(crate) fn bad_frame(&self) {
         self.bad_frames.fetch_add(1, Relaxed);
+    }
+
+    /// A whole reply frame that does not answer the request (Modbus TCP: another transaction id): a bad frame,
+    /// not a reply.
+    pub(crate) fn stray_reply(&self, parts: &[&[u8]]) {
+        self.bad_frame();
+        self.dump("<<<", parts);
     }
 
     pub(crate) fn reset(&self) {
@@ -214,34 +222,6 @@ impl Calls {
     }
 }
 
-impl SessionStats {
-    /// All counters zero.
-    pub(crate) fn empty(state: ConnectionState) -> Self {
-        SessionStats {
-            state,
-            state_duration: Duration::ZERO,
-            requests: 0,
-            replies: 0,
-            errors: 0,
-            timeouts: 0,
-            rejected: 0,
-            reconnects: 0,
-            last_reconnect_cause: None,
-            last_error: None,
-            last_error_time: None,
-            rtt_last: None,
-            rtt_avg: None,
-            rtt_max: None,
-            queue_depth: 0,
-            oldest_queued: None,
-            bytes_sent: 0,
-            bytes_received: 0,
-            crc_errors: 0,
-            bad_frames: 0,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,7 +242,7 @@ mod tests {
         t.received(&[1, 2], Duration::from_millis(2));
         t.receive_failed(&Error::comm("socket timed out"));
         t.receive_failed(&Error::comm("socket connection broken"));
-        let mut s = SessionStats::empty(ConnectionState::Closed);
+        let mut s = SessionStats::default();
         t.fill(&mut s);
         assert_eq!((s.requests, s.replies, s.timeouts), (2, 2, 1));
         assert_eq!((s.bytes_sent, s.bytes_received), (4, 3));
@@ -270,7 +250,7 @@ mod tests {
         assert_eq!(s.rtt_avg, Some(Duration::from_millis(3)));
         assert_eq!(s.rtt_max, Some(Duration::from_millis(4)));
         t.reset();
-        let mut s = SessionStats::empty(ConnectionState::Closed);
+        let mut s = SessionStats::default();
         t.fill(&mut s);
         assert_eq!((s.requests, s.rtt_avg), (0, None));
     }

@@ -271,11 +271,16 @@ impl Modbus {
                     LinkError::Broken(e.to_string())
                 })?;
                 let mut reply = vec![0u8; mbap.pdu_len];
-                read_full(link, &mut reply, deadline)?;
-                traffic.received_parts(&[&header, &reply], start.elapsed());
+                read_full(link, &mut reply, deadline).inspect_err(|e| {
+                    if matches!(e, LinkError::Timeout) {
+                        traffic.bad_frame(); // a short frame: the header came, the rest did not
+                    }
+                })?;
                 if mbap.transaction == id {
+                    traffic.received_parts(&[&header, &reply], start.elapsed());
                     return Ok(reply);
                 }
+                traffic.stray_reply(&[&header, &reply]);
                 log::debug!(
                     "modbus: skipped a reply to transaction {} (waiting for {id})",
                     mbap.transaction
@@ -374,7 +379,11 @@ fn read_rtu_reply(
         }
         let have = buf.len();
         buf.resize(need, 0);
-        read_full(link, &mut buf[have..], deadline)?;
+        read_full(link, &mut buf[have..], deadline).inspect_err(|e| {
+            if have > 0 && matches!(e, LinkError::Timeout) {
+                traffic.bad_frame(); // a short frame: part of the reply came, then silence
+            }
+        })?;
     }
     traffic.received(&buf, start.elapsed());
     if !rtu_crc_ok(&buf) {

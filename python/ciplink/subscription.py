@@ -192,8 +192,10 @@ class _Session:
 
         ``state`` and ``state_seconds`` (time in that state); ``requests`` and ``replies`` (frames sent and
         received, the driver's own session and keep-alive frames included); ``errors`` (requests that failed as a
-        whole, not per-tag errors); ``timeouts`` (frames without a reply within the socket timeout); ``rejected``
-        (requests failed without being sent: queue full, past their deadline, while reconnecting); ``reconnects``
+        whole, not per-tag errors; a Modbus request that failed on the wire comes back as per-tag errors and shows
+        in ``timeouts``, ``crc_errors`` and ``bad_frames`` instead); ``timeouts`` (frames without a reply within the
+        socket timeout); ``rejected`` (requests failed without being sent: queue full, past their deadline, made
+        while reconnecting or closing, or made on the session thread); ``reconnects``
         (background reconnects that succeeded) and ``last_reconnect_cause`` (why the link was last lost);
         ``last_error`` and ``last_error_time`` (seconds since 1970 UTC, as :func:`time.time`); ``rtt_last``,
         ``rtt_avg``, ``rtt_max`` (round trip of a request frame); ``queue_depth`` and ``oldest_queued`` (how long the

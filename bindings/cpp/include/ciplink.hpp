@@ -455,10 +455,12 @@ struct SessionStats {
     /// Request frames sent and reply frames received.
     uint64_t requests = 0, replies = 0;
     /// Requests that failed as a whole (an error returned, a failed keep-alive or open); per-tag errors do not count.
+    /// Modbus: a request that failed on the wire comes back as per-tag errors and shows in timeouts, crc_errors and
+    /// bad_frames, not here or in last_error.
     uint64_t errors = 0;
     /// Request frames that got no reply within the socket timeout.
     uint64_t timeouts = 0;
-    /// Requests failed without being sent: queue full, past their deadline, or while reconnecting.
+    /// Requests failed without being sent: queue full, past their deadline, made while reconnecting or closing, or made on the session thread.
     uint64_t rejected = 0;
     /// Background reconnects that succeeded, and why the link was last lost.
     uint64_t reconnects = 0;
