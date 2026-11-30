@@ -272,7 +272,8 @@ def test_close_stops_reconnecting(sim):
         plc.close()
         assert plc.connection_state == "closed"
         # with the faults cleared, a reconnect attempt after close would succeed and report "connected"; events
-        # posted before close may still arrive, but none of them is a connect. Wait past the next attempt.
+        # posted before close may still arrive, but none of them is a connect. Wait past the next attempt: a
+        # deliberate negative window, where a slow machine can only hide a failure, not cause one.
         sim.cmd("clear_faults")
         time.sleep(2 * max(e.delay for e in events if e.event == "reconnecting") + 0.2)
         assert [e.event for e in events].count("connected") == 1  # the open's, no attempts after close

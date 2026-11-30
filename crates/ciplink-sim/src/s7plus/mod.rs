@@ -241,7 +241,9 @@ impl S7PlusSimulator {
     }
 
     /// Runs `hook` with the request count after each request is handled, before its reply is sent. It may block
-    /// to hold the reply (and the client's request in flight); the simulator stays usable meanwhile.
+    /// to hold the reply (and the client's request in flight); the device can still be queried meanwhile, but
+    /// other connections' replies, `on_request` and `clear_hook` wait until it returns, so release it before
+    /// calling either.
     pub fn on_request(&self, hook: impl FnMut(u64) + Send + 'static) {
         *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
     }

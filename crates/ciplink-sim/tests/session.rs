@@ -132,7 +132,7 @@ fn reconnected(rx: &Receiver<ConnectionEvent>) -> bool {
     false
 }
 
-fn until(what: impl Fn() -> bool) -> bool {
+fn until(mut what: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + WAIT;
     while Instant::now() < deadline {
         if what() {
@@ -145,9 +145,8 @@ fn until(what: impl Fn() -> bool) -> bool {
 
 /// The frames received from now on, once `n` of them are keep-alives (or WAIT has passed).
 fn until_keep_alives(sim: &Simulator, n: usize) -> Vec<Vec<u8>> {
-    let frames = std::cell::RefCell::new(Vec::new());
+    let mut frames = Vec::new();
     until(|| {
-        let mut frames = frames.borrow_mut();
         frames.extend(sim.take_received());
         frames
             .iter()
@@ -155,7 +154,7 @@ fn until_keep_alives(sim: &Simulator, n: usize) -> Vec<Vec<u8>> {
             .count()
             >= n
     });
-    frames.into_inner()
+    frames
 }
 
 // ------------------------------------------------------------------------------------------------ packing

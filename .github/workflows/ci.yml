@@ -70,7 +70,8 @@ jobs:
       - name: the fixtures and tables regenerate unchanged
         run: |
           uv run --no-project --isolated -p 3.12 --with pytest python tools/fixtures/gen_all.py
-          git diff --exit-code crates/ciplink/tests/fixtures crates/ciplink/src/tables.rs crates/ciplink/src/logix/bundle_data.rs
+          git diff --text --exit-code crates/ciplink/tests/fixtures crates/ciplink/src/tables.rs crates/ciplink/src/logix/bundle_data.rs
+          test -z "$(git ls-files --others --exclude-standard crates/ciplink/tests/fixtures crates/ciplink/src)"
       - name: ciplink.h is cbindgen's output
         run: |
           cargo install cbindgen --version 0.29.4 --locked

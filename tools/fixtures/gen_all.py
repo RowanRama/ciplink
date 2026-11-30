@@ -2,8 +2,8 @@
 
 Each generator runs in its own interpreter (each loads the reference driver as ``ciplink``).  Run it from any
 directory in an environment without the Rust-backed package, e.g.
-``uv run --no-project --isolated --python 3.12 python tools/fixtures/gen_all.py``; then
-``git diff --exit-code crates/ciplink/tests/fixtures crates/ciplink/src`` shows whether anything changed.
+``uv run --no-project --isolated --python 3.12 --with pytest python tools/fixtures/gen_all.py``; then
+``git diff --text --exit-code crates/ciplink/tests/fixtures crates/ciplink/src`` shows whether anything changed.
 """
 
 import glob
