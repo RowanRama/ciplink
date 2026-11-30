@@ -625,7 +625,7 @@ impl Logix {
             }
         };
         read().map_err(|err| match err {
-            Error::Comm(_) => err,
+            Error::Comm { .. } => err,
             _ => Error::response("Failed to read template"),
         })
     }

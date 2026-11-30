@@ -24,5 +24,5 @@ pub mod transport;
 pub mod types;
 mod value;
 
-pub use error::{Error, ErrorKind, Result, TagError};
+pub use error::{CommKind, Error, ErrorKind, Result, TagError};
 pub use value::Value;

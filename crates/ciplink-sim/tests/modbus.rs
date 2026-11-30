@@ -4,6 +4,7 @@
 //! subscriptions.
 #![allow(clippy::unwrap_used)]
 
+use ciplink::CommKind;
 use ciplink::cip::TagResult;
 use ciplink::modbus::{ModbusDriver, ModbusOptions, TagMap, modbus_connector};
 use ciplink::session::{ConnectionEvent, ConnectionState, SessionOptions, SubscribeOptions};
@@ -854,7 +855,7 @@ fn tcp_timeout_fails_the_call_and_reconnects() {
     rig.sim.inject(ModbusFault::DropReplies(1));
     let err = plc.read(&["hr0"]).unwrap_err();
     assert!(
-        matches!(err, Error::Comm(ref m) if m.contains("no reply")),
+        matches!(err, Error::Comm { ref message, kind: CommKind::Timeout } if message.contains("no reply")),
         "{err:?}"
     );
     assert!(reconnected(&rx));
@@ -873,7 +874,7 @@ fn reconnects_after_the_sim_closes_connections() {
         assert_eq!(value(&plc.read(&["hr0"]).unwrap(), 0), Value::UInt(3));
         rig.sim.inject(ModbusFault::CloseConnections);
         let err = plc.read(&["hr0"]).unwrap_err();
-        assert!(matches!(err, Error::Comm(_)), "{mode:?} {err:?}");
+        assert!(matches!(err, Error::Comm { .. }), "{mode:?} {err:?}");
         assert!(reconnected(&rx), "{mode:?}");
         assert_eq!(plc.connection_state(), ConnectionState::Connected);
         assert_eq!(value(&plc.read(&["hr0"]).unwrap(), 0), Value::UInt(3));

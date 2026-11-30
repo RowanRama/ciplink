@@ -1,6 +1,7 @@
 //! One S7comm-plus connection (spec 2 to 6, 10): TCP, COTP, the cleartext InitSsl, TLS 1.3, the session, the
 //! sequence number and the two integrity counters. Every error is fatal for the link: the caller drops it.
 
+use crate::CommKind;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
@@ -48,8 +49,8 @@ pub(crate) struct Link {
     traffic: Arc<Traffic>,
 }
 
-fn comm(context: &str, e: impl std::fmt::Display) -> Error {
-    Error::comm(format!("S7comm-plus {context}: {e}"))
+fn comm(kind: CommKind, context: &str, e: impl std::fmt::Display) -> Error {
+    Error::comm(kind, format!("S7comm-plus {context}: {e}"))
 }
 
 /// TCP connect within `timeout`, nodelay, keep-alive ([`tcp_stream`]), then the read and write timeouts.
@@ -58,7 +59,12 @@ fn tcp_connect(host: &str, port: u16, timeout: Option<Duration>) -> Result<TcpSt
     stream
         .set_read_timeout(timeout)
         .and_then(|()| stream.set_write_timeout(timeout))
-        .map_err(|e| Error::comm(format!("Failed to open socket to {host}:{port}: {e}")))?;
+        .map_err(|e| {
+            Error::comm(
+                CommKind::Connect,
+                format!("Failed to open socket to {host}:{port}: {e}"),
+            )
+        })?;
     Ok(stream)
 }
 
@@ -70,19 +76,26 @@ fn exchange_on(stream: &mut (impl Read + Write), pdu: &[u8], traffic: &Traffic) 
     stream
         .write_all(&frame)
         .and_then(|()| stream.flush())
-        .map_err(|e| comm("send failed", e))?;
+        .map_err(|e| comm(CommKind::Lost, "send failed", e))?;
     let reply = pdu::read_pdu(stream, MAX_PDU).inspect_err(|e| traffic.receive_failed(e))?;
     traffic.received(&reply, start.elapsed());
     let request = pdu::parse_request_header(pdu)?;
     let r = pdu::parse_response(&reply)?;
     if r.version != request.version {
-        return Err(comm("response version", format!("0x{:02X}", r.version)));
+        return Err(comm(
+            CommKind::Protocol,
+            "response version",
+            format!("0x{:02X}", r.version),
+        ));
     }
     if r.function != request.function || r.sequence != request.sequence {
-        return Err(Error::comm(format!(
-            "S7comm-plus response function 0x{:04X} sequence {} does not answer function 0x{:04X} sequence {}",
-            r.function, r.sequence, request.function, request.sequence
-        )));
+        return Err(Error::comm(
+            CommKind::Protocol,
+            format!(
+                "S7comm-plus response function 0x{:04X} sequence {} does not answer function 0x{:04X} sequence {}",
+                r.function, r.sequence, request.function, request.sequence
+            ),
+        ));
     }
     // Get/SetMultiVariables report failed items with their item list, whatever the sign: their callers decide
     let multi = matches!(
@@ -125,10 +138,13 @@ fn pin_error(pin: &Fingerprint, seen: &SeenFingerprint) -> Error {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .map_or_else(|| "?".to_string(), |fp| tls::format_fingerprint(&fp));
-    Error::comm(format!(
-        "TLS certificate fingerprint {got} does not match the pinned {}",
-        tls::format_fingerprint(pin)
-    ))
+    Error::comm(
+        CommKind::Tls,
+        format!(
+            "TLS certificate fingerprint {got} does not match the pinned {}",
+            tls::format_fingerprint(pin)
+        ),
+    )
 }
 
 impl Link {
@@ -143,11 +159,15 @@ impl Link {
         traffic: &Arc<Traffic>,
     ) -> Result<Option<Link>> {
         let mut tcp = tcp_connect(host, port, timeout)?;
-        let peer = tcp.peer_addr().map_err(|e| comm("socket", e))?;
+        let peer = tcp
+            .peer_addr()
+            .map_err(|e| comm(CommKind::Connect, "socket", e))?;
         tcp.write_all(&cotp::connect_request())
-            .map_err(|e| comm("COTP connect failed", e))?;
-        let confirm = cotp::read_tpkt(&mut tcp).map_err(|e| comm("COTP connect failed", e))?;
-        if cotp::parse_confirm(&confirm).map_err(|e| comm("COTP connect failed", e))?
+            .map_err(|e| comm(CommKind::Connect, "COTP connect failed", e))?;
+        let confirm = cotp::read_tpkt(&mut tcp)
+            .map_err(|e| comm(CommKind::Connect, "COTP connect failed", e))?;
+        if cotp::parse_confirm(&confirm)
+            .map_err(|e| comm(CommKind::Connect, "COTP connect failed", e))?
             == Confirm::Refused
         {
             return Ok(None);
@@ -162,8 +182,8 @@ impl Link {
 
         let config = tls::client_config(pin, seen.clone())?;
         let name = ServerName::IpAddress(peer.ip().into());
-        let mut conn =
-            ClientConnection::new(config, name).map_err(|e| comm("TLS setup failed", e))?;
+        let mut conn = ClientConnection::new(config, name)
+            .map_err(|e| comm(CommKind::Tls, "TLS setup failed", e))?;
         while conn.is_handshaking() {
             if let Err(e) = conn.complete_io(&mut stream) {
                 if let Some(pin) = &pin
@@ -171,7 +191,7 @@ impl Link {
                 {
                     return Err(pin_error(pin, seen));
                 }
-                return Err(comm("TLS handshake failed", e));
+                return Err(comm(CommKind::Tls, "TLS handshake failed", e));
             }
         }
         log::debug!(
@@ -192,13 +212,18 @@ impl Link {
         let seq = link.next_sequence();
         let reply = link.exchange(&pdu::create_object(seq))?;
         let created = pdu::parse_create_object(&pdu::parse_response(&reply)?)?;
-        link.session = *created
-            .object_ids
-            .first()
-            .ok_or_else(|| Error::comm("S7comm-plus CreateObject returned no session ID"))?;
-        link.session_version = created
-            .session_version
-            .ok_or_else(|| Error::comm("S7comm-plus CreateObject returned no session version"))?;
+        link.session = *created.object_ids.first().ok_or_else(|| {
+            Error::comm(
+                CommKind::Protocol,
+                "S7comm-plus CreateObject returned no session ID",
+            )
+        })?;
+        link.session_version = created.session_version.ok_or_else(|| {
+            Error::comm(
+                CommKind::Protocol,
+                "S7comm-plus CreateObject returned no session version",
+            )
+        })?;
 
         let seq = link.next_sequence();
         let pdu = pdu::session_setup(seq, link.session, &link.session_version);
@@ -206,7 +231,10 @@ impl Link {
         let r = pdu::parse_response(&reply)?;
         let setup = multi_body(r.return_value, pdu::parse_set_multi(&r), |_| false)?;
         if !setup.errors.is_empty() {
-            return Err(Error::comm("S7comm-plus session setup was refused"));
+            return Err(Error::comm(
+                CommKind::Refused,
+                "S7comm-plus session setup was refused",
+            ));
         }
         Ok(Some(link))
     }
@@ -236,9 +264,10 @@ impl Link {
     fn check_integrity(sequence: u16, sent: u32, got: u32) -> Result<()> {
         let want = u32::from(sequence).wrapping_add(sent);
         if got != want {
-            return Err(Error::comm(format!(
-                "S7comm-plus response integrity {got}, expected {want}"
-            )));
+            return Err(Error::comm(
+                CommKind::Protocol,
+                format!("S7comm-plus response integrity {got}, expected {want}"),
+            ));
         }
         Ok(())
     }
@@ -248,7 +277,7 @@ impl Link {
         let tcp = self.tls.sock.get_ref();
         tcp.set_read_timeout(timeout)
             .and_then(|()| tcp.set_write_timeout(timeout))
-            .map_err(|e| comm("socket", e))
+            .map_err(|e| comm(CommKind::Connect, "socket", e))
     }
 
     /// GetMultiVariables. Each item number appears once in the values or the errors, or the PDU is malformed.
@@ -272,11 +301,19 @@ impl Link {
                 .checked_sub(1)
                 .and_then(|i| seen.get_mut(i))
                 .filter(|s| !**s)
-                .ok_or_else(|| Error::comm("S7comm-plus read response item numbers malformed"))?;
+                .ok_or_else(|| {
+                    Error::comm(
+                        CommKind::Protocol,
+                        "S7comm-plus read response item numbers malformed",
+                    )
+                })?;
             *slot = true;
         }
         if seen.iter().any(|s| !s) {
-            return Err(Error::comm("S7comm-plus read response misses items"));
+            return Err(Error::comm(
+                CommKind::Protocol,
+                "S7comm-plus read response misses items",
+            ));
         }
         Ok(body)
     }
@@ -300,6 +337,7 @@ impl Link {
             .any(|(n, _)| *n == 0 || *n as usize > items.len())
         {
             return Err(Error::comm(
+                CommKind::Protocol,
                 "S7comm-plus write response item numbers malformed",
             ));
         }
@@ -375,14 +413,15 @@ mod tests {
             multi_body(negative, empty(), |b| !b.errors.is_empty()),
             Err(Error::Response { .. })
         ));
-        let malformed = || -> Result<SetMultiReply> { Err(Error::comm("short")) };
+        let malformed =
+            || -> Result<SetMultiReply> { Err(Error::comm(CommKind::Protocol, "short")) };
         assert!(matches!(
             multi_body(negative, malformed(), |b| !b.errors.is_empty()),
             Err(Error::Response { .. })
         ));
         assert!(matches!(
             multi_body(0x2027_8000_00A1_0013, malformed(), |b| !b.errors.is_empty()),
-            Err(Error::Comm(_))
+            Err(Error::Comm { .. })
         ));
         assert!(multi_body(0, empty(), |_| false).is_ok());
     }

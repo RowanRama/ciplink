@@ -54,7 +54,7 @@ use ciplink_core::modbus::ModbusDriver;
 use ciplink_core::s7plus::S7PlusDriver;
 use ciplink_core::slc::driver::SlcDriver;
 use ciplink_core::transport::tcp_connector;
-use ciplink_core::{Error, Value};
+use ciplink_core::{CommKind, Error, Value};
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json};
 use std::cell::RefCell;
@@ -156,7 +156,7 @@ fn status_of(err: &FfiError) -> (CiplinkStatus, String) {
     match err {
         FfiError::Core(e) => {
             let status = match e {
-                Error::Comm(_) => CiplinkStatus::Comm,
+                Error::Comm { .. } => CiplinkStatus::Comm,
                 Error::Data(_) | Error::BufferEmpty => CiplinkStatus::Data,
                 Error::Response { .. } => CiplinkStatus::Response,
                 Error::Request { .. } => CiplinkStatus::Request,
@@ -688,7 +688,7 @@ pub unsafe extern "C" fn ciplink_open(handle: *const CiplinkDriver) -> CiplinkSt
         if ok {
             Ok(())
         } else {
-            Err(Error::Comm("the target refused the session".into()).into())
+            Err(Error::comm(CommKind::Refused, "the target refused the session").into())
         }
     })
 }
@@ -2039,7 +2039,7 @@ pub unsafe extern "C" fn ciplink_server_start(
             }
         }
         let handle = ciplink_server::ServerHandle::start(config, ciplink_server::factory(mock))
-            .map_err(|e| FfiError::Core(Error::Comm(e)))?;
+            .map_err(|e| FfiError::Core(Error::comm(CommKind::Connect, e)))?;
         let server = CiplinkServer {
             handle: Mutex::new(Some(handle)),
         };
@@ -2088,7 +2088,9 @@ pub unsafe extern "C" fn ciplink_server_stop(server: *mut CiplinkServer) -> Cipl
             .unwrap_or_else(|p| p.into_inner())
             .take();
         match handle {
-            Some(h) => h.stop().map_err(|e| FfiError::Core(Error::Comm(e))),
+            Some(h) => h
+                .stop()
+                .map_err(|e| FfiError::Core(Error::comm(CommKind::Other, e))),
             None => Ok(()),
         }
     })

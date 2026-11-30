@@ -54,7 +54,7 @@ impl Fake {
     fn lose_link(&self, s: &mut Script) -> Option<Error> {
         if std::mem::take(&mut s.break_next) {
             self.link.store(false, Ordering::SeqCst);
-            return Some(Error::comm("failed to receive reply"));
+            return Some(Error::comm(CommKind::Lost, "failed to receive reply"));
         }
         None
     }
@@ -79,7 +79,10 @@ impl Protocol for Fake {
             self.link.store(true, Ordering::SeqCst);
             return Ok(true);
         }
-        Err(Error::comm("failed to open a connection"))
+        Err(Error::comm(
+            CommKind::Connect,
+            "failed to open a connection",
+        ))
     }
 
     fn reopen(&mut self) -> Result<bool> {
@@ -92,7 +95,10 @@ impl Protocol for Fake {
         if s.reopen_refused {
             return Ok(false);
         }
-        Err(Error::comm("failed to open a connection"))
+        Err(Error::comm(
+            CommKind::Connect,
+            "failed to open a connection",
+        ))
     }
 
     fn close(&mut self) -> Result<()> {
@@ -153,7 +159,7 @@ impl Protocol for Fake {
         s.log.push("keep_alive".into());
         if s.keep_alive_breaks {
             self.link.store(false, Ordering::SeqCst);
-            return Err(Error::comm("failed to receive reply"));
+            return Err(Error::comm(CommKind::Lost, "failed to receive reply"));
         }
         Ok(())
     }
@@ -291,13 +297,13 @@ fn lost_link_reconnects_with_doubling_backoff() {
     }
     assert_eq!(
         s.read(&["a"]).wait(),
-        Err(Error::comm("failed to receive reply"))
+        Err(Error::comm(CommKind::Lost, "failed to receive reply"))
     );
     assert_eq!(s.state(), ConnectionState::Reconnecting);
     assert_eq!(
         rx.recv_timeout(WAIT).unwrap(),
         ConnectionEvent::Disconnected {
-            error: Error::comm("failed to receive reply")
+            error: Error::comm(CommKind::Lost, "failed to receive reply")
         }
     );
     let mut delays = Vec::new();
@@ -311,11 +317,11 @@ fn lost_link_reconnects_with_doubling_backoff() {
                 assert_eq!(attempt as usize, delays.len() + 1);
                 // the first is the loss, then the failed attempt before each
                 let want = if attempt == 1 {
-                    "failed to receive reply"
+                    Error::comm(CommKind::Lost, "failed to receive reply")
                 } else {
-                    "failed to open a connection"
+                    Error::comm(CommKind::Connect, "failed to open a connection")
                 };
-                assert_eq!(cause, Error::comm(want));
+                assert_eq!(cause, want);
                 delays.push(delay.as_millis());
             }
             other => panic!("{other:?}"),
@@ -363,6 +369,7 @@ fn requests_fail_fast_while_reconnecting() {
     let _ = s.read(&["a"]).wait();
     let started = Instant::now();
     let want = Err(Error::comm(
+        CommKind::Reconnecting,
         "not connected, reconnecting: failed to receive reply",
     ));
     assert_eq!(s.read(&["a"]).wait(), want);
@@ -384,10 +391,14 @@ fn queued_reads_fail_on_loss_and_calls_still_run() {
     let r = s.read(&["a"]);
     let c = s.call(|_| Ok("ran"));
     release.send(()).unwrap();
-    assert_eq!(w.wait(), Err(Error::comm("failed to receive reply")));
+    assert_eq!(
+        w.wait(),
+        Err(Error::comm(CommKind::Lost, "failed to receive reply"))
+    );
     assert_eq!(
         r.wait(),
         Err(Error::comm(
+            CommKind::Reconnecting,
             "not connected, reconnecting: failed to receive reply"
         ))
     );
@@ -423,7 +434,7 @@ fn failed_call_has_lost_the_link_when_its_caller_sees_the_error() {
     let s = session(&fake, SessionOptions::off());
     let rx = events(&s);
     s.open().wait().unwrap();
-    let lost = Error::comm("failed to receive reply");
+    let lost = Error::comm(CommKind::Lost, "failed to receive reply");
     let failed = s.call({
         let lost = lost.clone();
         move |p: &mut Fake| -> Result<()> {
@@ -539,7 +550,7 @@ fn failed_keep_alive_is_a_lost_link() {
     assert_eq!(
         rx.recv_timeout(WAIT).unwrap(),
         ConnectionEvent::Disconnected {
-            error: Error::comm("failed to receive reply")
+            error: Error::comm(CommKind::Lost, "failed to receive reply")
         }
     );
     assert_eq!(s.state(), ConnectionState::Reconnecting);
@@ -558,7 +569,10 @@ fn close_fails_queued_handles_and_joins() {
         let s = Arc::clone(&s);
         std::thread::spawn(move || s.close())
     };
-    assert_eq!(queued.wait(), Err(Error::comm("driver closed")));
+    assert_eq!(
+        queued.wait(),
+        Err(Error::comm(CommKind::Closed, "driver closed"))
+    );
     assert!(!closer.is_finished());
     release.send(()).unwrap();
     assert_eq!(closer.join().unwrap(), Ok(()));
@@ -664,7 +678,7 @@ fn panic_in_a_job_fails_it_and_session_continues() {
     let h = s.call(|_| -> Result<()> { panic!("boom") });
     assert_eq!(
         h.wait_timeout(WAIT),
-        Some(Err(Error::comm("internal error: boom")))
+        Some(Err(Error::comm(CommKind::Internal, "internal error: boom")))
     );
     // the link is dropped: a reply may be unread
     assert!(!fake.link.load(Ordering::SeqCst));
@@ -965,8 +979,11 @@ fn a_refused_reconnect_is_the_cause_of_the_next_attempt() {
     assert_eq!(
         causes,
         [
-            (1, Error::comm("failed to receive reply")),
-            (2, Error::comm("reconnect refused by the target")),
+            (1, Error::comm(CommKind::Lost, "failed to receive reply")),
+            (
+                2,
+                Error::comm(CommKind::Refused, "reconnect refused by the target")
+            ),
         ]
     );
 }
@@ -1016,7 +1033,10 @@ fn a_full_queue_fails_new_requests_at_once() {
     let w = s.write(&[("w", Value::DInt(1))]);
     assert_eq!(
         s.read(&["b"]).wait(),
-        Err(Error::comm("request queue full: 2 requests waiting"))
+        Err(Error::comm(
+            CommKind::QueueFull,
+            "request queue full: 2 requests waiting"
+        ))
     );
     release.send(()).unwrap();
     held.wait().unwrap();
@@ -1047,7 +1067,10 @@ fn a_request_past_its_deadline_fails_without_being_sent() {
     }
     release.send(()).unwrap();
     held.wait().unwrap();
-    let want = Error::comm("request waited longer than its deadline of 10 s in the queue");
+    let want = Error::comm(
+        CommKind::Deadline,
+        "request waited longer than its deadline of 10 s in the queue",
+    );
     assert_eq!(late_read.wait(), Err(want.clone()));
     assert_eq!(late_write.wait(), Err(want));
     assert!(s.read(&["fresh"]).wait().is_ok(), "a fresh request runs");

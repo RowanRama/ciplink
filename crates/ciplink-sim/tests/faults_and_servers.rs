@@ -3,6 +3,7 @@
 
 mod common;
 
+use ciplink::CommKind;
 use ciplink::Error;
 use ciplink::packets::{
     Encap, Reply, ReplyKind, TAG_TABLE_VERSION_SERVICE, list_identity_request,
@@ -36,7 +37,10 @@ fn a_dropped_reply_times_out_and_the_next_one_answers() {
             .unwrap(),
         )
         .unwrap();
-    assert!(matches!(client.transport.receive(), Err(Error::Comm(_))));
+    assert!(matches!(
+        client.transport.receive(),
+        Err(Error::Comm { .. })
+    ));
     assert!(client.unit(&read("dint", 1)).is_valid());
 }
 
@@ -57,7 +61,10 @@ fn delays_past_the_timeout_leave_a_late_reply() {
         ciplink::packets::send_unit_data_request(&client.encap, &client.cid, 77, &read("int", 1))
             .unwrap();
     client.transport.send(&frame).unwrap();
-    assert!(matches!(client.transport.receive(), Err(Error::Comm(_))));
+    assert!(matches!(
+        client.transport.receive(),
+        Err(Error::Comm { .. })
+    ));
     sim.clear_faults();
     // the late reply answers the next receive, as on a socket
     let late = Reply::parse(ReplyKind::SendUnitData, client.transport.receive().unwrap());
@@ -121,7 +128,10 @@ fn refused_connections_fail_to_open() {
     assert!(connect("10.0.0.1", 44818, None).is_ok()); // in memory: the address is not used
     sim.inject(Fault::RefuseConnections);
     let err = connect("plc", 44818, None).err().unwrap();
-    assert_eq!(err, Error::comm("Failed to open socket to plc:44818"));
+    assert_eq!(
+        err,
+        Error::comm(CommKind::Refused, "Failed to open socket to plc:44818")
+    );
 
     let server = sim.serve("127.0.0.1:0").unwrap();
     let mut tcp =
@@ -158,7 +168,7 @@ fn close_connections_closes_open_connections_at_their_next_request() {
         ciplink::packets::send_unit_data_request(&open.encap, &open.cid, 9, &read("dint", 1))
             .unwrap();
     open.transport.send(&frame).unwrap();
-    assert!(matches!(open.transport.receive(), Err(Error::Comm(_))));
+    assert!(matches!(open.transport.receive(), Err(Error::Comm { .. })));
     tcp.send(&list_identity_request(&encap)).unwrap();
     assert!(tcp.receive().is_err());
 

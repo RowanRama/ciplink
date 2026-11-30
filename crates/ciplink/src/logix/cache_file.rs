@@ -82,7 +82,7 @@ impl Logix {
 
         let tags = match self.isolate_scopes(&symbols, namespace_filter) {
             Ok(tags) => tags,
-            Err(err @ Error::Comm(_)) => return Err(err),
+            Err(err @ Error::Comm { .. }) => return Err(err),
             Err(err) => {
                 // e.g. a damaged template in the file, upload everything instead
                 if templates.is_empty() && !current {

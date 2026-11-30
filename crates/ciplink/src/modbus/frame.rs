@@ -1,6 +1,7 @@
 //! Framing: the MBAP header of Modbus TCP, RTU frames with CRC-16/MODBUS, and the length of an RTU reply
 //! from its function code. Pure, no I/O.
 
+use crate::CommKind;
 use crate::{Error, Result};
 
 /// MBAP header size: transaction id, protocol id, length, unit id.
@@ -53,12 +54,16 @@ pub fn parse_mbap(header: &[u8; MBAP_HEADER]) -> Result<Mbap> {
     let protocol = u16::from_be_bytes([header[2], header[3]]);
     let length = u16::from_be_bytes([header[4], header[5]]);
     if protocol != 0 {
-        return Err(Error::comm(format!(
-            "bad MBAP header: protocol id {protocol}"
-        )));
+        return Err(Error::comm(
+            CommKind::Protocol,
+            format!("bad MBAP header: protocol id {protocol}"),
+        ));
     }
     if !(2..=254).contains(&length) {
-        return Err(Error::comm(format!("bad MBAP header: length {length}")));
+        return Err(Error::comm(
+            CommKind::Protocol,
+            format!("bad MBAP header: length {length}"),
+        ));
     }
     Ok(Mbap {
         transaction: u16::from_be_bytes([header[0], header[1]]),
@@ -111,16 +116,18 @@ pub fn rtu_reply_len(buf: &[u8]) -> Result<usize> {
             },
             43 => mei_len(buf)?,
             _ => {
-                return Err(Error::comm(format!(
-                    "cannot frame an RTU reply to function {function}"
-                )));
+                return Err(Error::comm(
+                    CommKind::Protocol,
+                    format!("cannot frame an RTU reply to function {function}"),
+                ));
             }
         }
     };
     if total > RTU_MAX {
-        return Err(Error::comm(format!(
-            "RTU reply of {total} bytes is too long"
-        )));
+        return Err(Error::comm(
+            CommKind::Protocol,
+            format!("RTU reply of {total} bytes is too long"),
+        ));
     }
     Ok(total)
 }
@@ -133,9 +140,10 @@ fn mei_len(buf: &[u8]) -> Result<usize> {
         None => return Ok(3),
         Some(0x0E) => {}
         Some(other) => {
-            return Err(Error::comm(format!(
-                "cannot frame an RTU reply to MEI type {other}"
-            )));
+            return Err(Error::comm(
+                CommKind::Protocol,
+                format!("cannot frame an RTU reply to MEI type {other}"),
+            ));
         }
     }
     let Some(&objects) = buf.get(HEAD - 1) else {
@@ -204,7 +212,7 @@ mod tests {
 
     #[test]
     fn mbap_rejects_bad_protocol_and_length() {
-        let bad = |h: [u8; 7]| matches!(parse_mbap(&h), Err(Error::Comm(_)));
+        let bad = |h: [u8; 7]| matches!(parse_mbap(&h), Err(Error::Comm { .. }));
         assert!(bad([0, 1, 0, 1, 0, 6, 1]));
         assert!(bad([0, 1, 0, 0, 0, 1, 1]));
         assert!(bad([0, 1, 0, 0, 0, 255, 1]));

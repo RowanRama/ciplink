@@ -380,7 +380,7 @@ fn tags_json(results: &[TagResult]) -> Json {
 
 fn error_class(e: &Error) -> &'static str {
     match e {
-        Error::Comm(_) => "CommError",
+        Error::Comm { .. } => "CommError",
         Error::Data(_) => "DataError",
         Error::BufferEmpty => "BufferEmptyError",
         Error::Response { .. } => "ResponseError",

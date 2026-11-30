@@ -5,6 +5,7 @@ use super::objects::{self, Ctx};
 use super::state::{Origin, State};
 use super::wire::{self, ForwardOpen, HEADER, Seg, Triad, reply, u16_at};
 use super::{AdapterConfig, Event};
+use crate::CommKind;
 use crate::codes::command::{
     LIST_IDENTITY, LIST_INTERFACES, LIST_SERVICES, NOP, REGISTER_SESSION, SEND_RR_DATA,
     SEND_UNIT_DATA, UNREGISTER_SESSION,
@@ -138,7 +139,10 @@ fn io_error(what: &str, addr: impl std::fmt::Display, err: std::io::Error) -> Er
     } else {
         ""
     };
-    Error::comm(format!("cannot {what} {addr}: {err}{hint}"))
+    Error::comm(
+        CommKind::Connect,
+        format!("cannot {what} {addr}: {err}{hint}"),
+    )
 }
 
 /// The TCP listener and the UDP ListIdentity socket, on the same port. Port 0 tries random ports of the dynamic
@@ -158,13 +162,14 @@ fn bind_explicit(bind: Ipv4Addr, port: u16) -> Result<(TcpListener, UdpSocket)> 
     let mut last = None;
     for _ in 0..64 {
         let mut random = [0u8; 2];
-        getrandom::fill(&mut random).map_err(|e| Error::comm(format!("no random numbers: {e}")))?;
+        getrandom::fill(&mut random)
+            .map_err(|e| Error::comm(CommKind::Internal, format!("no random numbers: {e}")))?;
         match both(49152 + u16::from_le_bytes(random) % 16384) {
             Ok(sockets) => return Ok(sockets),
             Err(e) => last = Some(e),
         }
     }
-    Err(last.unwrap_or_else(|| Error::comm("no free port")))
+    Err(last.unwrap_or_else(|| Error::comm(CommKind::Connect, "no free port")))
 }
 
 /// Binds the sockets and starts the threads.
@@ -185,7 +190,8 @@ pub(crate) fn start(config: AdapterConfig) -> Result<(Arc<Shared>, Threads)> {
             .map_err(|e| io_error("set a timeout on", bind, e))?;
     }
     let mut seed = [0u8; 4];
-    getrandom::fill(&mut seed).map_err(|e| Error::comm(format!("no random numbers: {e}")))?;
+    getrandom::fill(&mut seed)
+        .map_err(|e| Error::comm(CommKind::Internal, format!("no random numbers: {e}")))?;
     let seed = u32::from_le_bytes(seed);
     // zero means never, as in the bindings (a zero read timeout is refused by the OS API)
     let (max_sessions, idle_timeout) = (
@@ -211,7 +217,7 @@ pub(crate) fn start(config: AdapterConfig) -> Result<(Arc<Shared>, Threads)> {
         std::thread::Builder::new()
             .name(format!("ciplink-adapter-{name}"))
             .spawn(f)
-            .map_err(|e| Error::comm(format!("cannot start a thread: {e}")))
+            .map_err(|e| Error::comm(CommKind::Internal, format!("cannot start a thread: {e}")))
     };
     let mut handles = Vec::with_capacity(4);
     let s = Arc::clone(&shared);

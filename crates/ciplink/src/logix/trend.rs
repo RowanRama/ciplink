@@ -8,6 +8,7 @@
 //! 64-bit types cannot be trended this way.
 //! The controller deletes the trend of a connection that closes, so a trend never outlives its driver.
 
+use crate::CommKind;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -300,7 +301,7 @@ impl Session {
     fn send(&mut self, service: u8, instance: u32, data: &[u8]) -> Result<(Vec<u8>, bool)> {
         // a lost connection is not reopened: a new one cannot address this connection's trend
         if instance != 0 && !self.conn.target_connected() {
-            return Err(Error::comm("Trend connection was lost"));
+            return Err(Error::comm(CommKind::Lost, "Trend connection was lost"));
         }
         let reply = self.conn.generic_message(&GenericMessage {
             service,
@@ -323,7 +324,10 @@ impl Session {
     /// Opens the connection and creates, configures and starts the trend.
     fn start(&mut self, period_us: u32) -> Result<()> {
         if !self.conn.open()? {
-            return Err(Error::comm("Failed to open the trend connection"));
+            return Err(Error::comm(
+                CommKind::Connect,
+                "Failed to open the trend connection",
+            ));
         }
         let (created, _) = self.send(CREATE, 0, &create_request())?;
         self.instance = Reader::new(&created).u32().unwrap_or(0);
@@ -471,10 +475,9 @@ impl Trend {
         if let Some(worker) = worker {
             // the worker catches nothing that can panic; a panic is reported as an error below
             if worker.join().is_err() {
-                self.shared
-                    .lock()
-                    .error
-                    .get_or_insert_with(|| Error::comm("Trend worker panicked"));
+                self.shared.lock().error.get_or_insert_with(|| {
+                    Error::comm(CommKind::Internal, "Trend worker panicked")
+                });
             }
         }
         self.error().map_or(Ok(()), Err)
@@ -611,7 +614,12 @@ impl LogixDriver {
             std::thread::Builder::new()
                 .name("ciplink-trend".into())
                 .spawn(move || run(session, shared, capacity, poll, deadline))
-                .map_err(|e| Error::comm(format!("Failed to start the trend worker: {e}")))?
+                .map_err(|e| {
+                    Error::comm(
+                        CommKind::Internal,
+                        format!("Failed to start the trend worker: {e}"),
+                    )
+                })?
         };
         Ok(Trend {
             shared,

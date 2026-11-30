@@ -8,6 +8,7 @@
 //! An empty slot or missing device costs a reply from the bridge, which may wait for its Unconnected Send
 //! timeout (about 4 s), so a [`Scan`] probes the addresses of a port from several connections of its own.
 
+use crate::CommKind;
 use crate::adapter::{Assembly, AssemblyKind, CIPLINK_OBJECT, CIPLINK_SIGNATURE, ConnectionKind};
 use crate::cip::{CipConnection, CipOptions, GenericMessage, RoutePath};
 use crate::codes::class::{ETHERNET_LINK, IDENTITY, TCP_IP_INTERFACE};
@@ -573,18 +574,23 @@ impl Scan {
                 let connector: Connector = Box::new(move |h, p, t| connector(h, p, t));
                 let mut c = CipConnection::new(&self.host, options, connector, false)?;
                 if !c.open()? {
-                    return Err(Error::comm("failed to register a session"));
+                    return Err(Error::comm(
+                        CommKind::Connect,
+                        "failed to register a session",
+                    ));
                 }
                 *conn = Some(c);
             }
-            let c = conn.as_mut().ok_or_else(|| Error::comm("no connection"))?;
+            let c = conn
+                .as_mut()
+                .ok_or_else(|| Error::comm(CommKind::NotConnected, "no connection"))?;
             let identity = c.identity_at(&route)?;
             // a ciplink adapter is a PC: only a node at an IP address can be one, so slots cost nothing extra
             let app = match address.parse::<Ipv4Addr>().map(|_| c.app_at(&route)) {
                 Ok(Ok(app)) => app,
                 Ok(Err(err)) => {
                     // the identity stands; a lost connection is opened again for the next address
-                    if matches!(err, Error::Comm(_)) {
+                    if matches!(err, Error::Comm { .. }) {
                         *conn = None;
                     }
                     None
@@ -596,7 +602,7 @@ impl Scan {
         let (identity, app, error) = match result {
             Ok((identity, app)) => (Some(identity), app, None),
             Err(err) => {
-                if matches!(err, Error::Comm(_)) {
+                if matches!(err, Error::Comm { .. }) {
                     *conn = None;
                 }
                 (None, None, Some(err.to_string()))

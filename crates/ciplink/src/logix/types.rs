@@ -856,7 +856,7 @@ pub fn isolate_scopes(
         .map(|(name, symbol)| create_tag(name, symbol, resolver))
         .collect::<Result<Vec<_>>>()
         .map_err(|err| match err {
-            Error::Comm(_) => err,
+            Error::Comm { .. } => err,
             _ => Error::response("failed isolating user tags"),
         })
 }

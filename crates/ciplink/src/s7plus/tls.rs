@@ -3,6 +3,7 @@
 //! the certificate's SHA-256 fingerprint and refuses it when a pin is set and differs. The handshake signature
 //! is still verified with the presented key, so a pin proves possession of the pinned key.
 
+use crate::CommKind;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustls::client::Resumption;
@@ -124,7 +125,7 @@ pub fn client_config(pin: Option<Fingerprint>, seen: SeenFingerprint) -> Result<
     };
     let mut config = ClientConfig::builder_with_provider(Arc::new(crypto))
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| Error::comm(format!("TLS setup failed: {e}")))?
+        .map_err(|e| Error::comm(CommKind::Tls, format!("TLS setup failed: {e}")))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();

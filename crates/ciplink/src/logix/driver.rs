@@ -423,7 +423,7 @@ pub(super) fn generic_error(reply: &GenericReply) -> String {
 /// Wraps a failure other than a CommError as a ResponseError with `message` (Python's `raise ... from err`).
 pub(super) fn wrap(err: Error, message: &str) -> Error {
     match err {
-        Error::Comm(_) => err,
+        Error::Comm { .. } => err,
         _ => Error::response(message),
     }
 }
@@ -722,7 +722,7 @@ impl Logix {
         };
         match result {
             Ok(()) => Ok(true),
-            Err(err @ Error::Comm(_)) => Err(err),
+            Err(err @ Error::Comm { .. }) => Err(err),
             Err(err) => {
                 self.back_off(&format!("reload failed - {err}"));
                 Ok(false)
@@ -971,7 +971,7 @@ impl Logix {
             && let Err(err) = self.load_tag_definition(&name)
         {
             return Err(match err {
-                Error::Request { .. } | Error::Comm(_) => err,
+                Error::Request { .. } | Error::Comm { .. } => err,
                 other => {
                     let attrs: Vec<String> = attrs.iter().map(|a| py_str_repr(a)).collect();
                     let kind = match other {
@@ -1800,14 +1800,17 @@ impl fmt::Display for LogixDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CommKind;
 
     fn conn() -> CipConnection {
-        let connector: Connector = Box::new(|_, _, _| Err(Error::comm("no network in unit tests")));
+        let connector: Connector =
+            Box::new(|_, _, _| Err(Error::comm(CommKind::Connect, "no network in unit tests")));
         CipConnection::new("127.0.0.1", CipOptions::default(), connector, true).expect("path")
     }
 
     fn logix(size: u16) -> Logix {
-        let connector: Connector = Box::new(|_, _, _| Err(Error::comm("no network in unit tests")));
+        let connector: Connector =
+            Box::new(|_, _, _| Err(Error::comm(CommKind::Connect, "no network in unit tests")));
         let options = LogixOptions {
             cip: CipOptions {
                 connection_size: size,

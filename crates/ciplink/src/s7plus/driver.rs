@@ -1,5 +1,6 @@
 //! The S7comm-plus protocol state on the session core (`S7Plus`) and the public driver (`S7PlusDriver`).
 
+use crate::CommKind;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,13 +93,13 @@ impl S7PlusOptions {
 /// Every error on the link is a CommError (the session reconnects on those).
 fn fatal(e: Error) -> Error {
     match e {
-        Error::Comm(_) => e,
-        other => Error::comm(other.to_string()),
+        Error::Comm { .. } => e,
+        other => Error::comm(CommKind::Protocol, other.to_string()),
     }
 }
 
 fn not_connected() -> Error {
-    Error::comm("S7comm-plus not connected")
+    Error::comm(CommKind::NotConnected, "S7comm-plus not connected")
 }
 
 /// A TagError for an item error (spec 12): classified by its low 16 bits.
@@ -379,7 +380,7 @@ impl S7Plus {
             Ok(v) => Some(v),
             Err(e) => {
                 log::info!("S7comm-plus optional request failed: {e}");
-                if matches!(e, Error::Comm(_)) {
+                if matches!(e, Error::Comm { .. }) {
                     self.set_link(None);
                 }
                 None
@@ -545,9 +546,10 @@ impl S7Plus {
             Some(i) => Ok(i),
             None => {
                 self.set_link(None);
-                Err(Error::comm(format!(
-                    "S7comm-plus reply names item {n} of a request of {len} items"
-                )))
+                Err(Error::comm(
+                    CommKind::Protocol,
+                    format!("S7comm-plus reply names item {n} of a request of {len} items"),
+                ))
             }
         }
     }
@@ -620,7 +622,12 @@ impl S7Plus {
         reads
             .into_iter()
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| Error::comm("S7comm-plus read reply left out an item"))
+            .ok_or_else(|| {
+                Error::comm(
+                    CommKind::Protocol,
+                    "S7comm-plus read reply left out an item",
+                )
+            })
     }
 
     /// Reads the names at `positions` into `out`. Returns the positions whose item error means the program
@@ -695,7 +702,7 @@ impl S7Plus {
             .into_iter()
             .zip(tags)
             .map(|(r, tag)| {
-                r.unwrap_or_else(|| failed(tag, TagError::new("no result", ErrorKind::Comm)))
+                r.unwrap_or_else(|| failed(tag, TagError::comm(CommKind::Protocol, "no result")))
             })
             .collect())
     }
@@ -1205,7 +1212,7 @@ mod tests {
         assert_eq!(state.reply_index(3, 1).expect("first"), 0);
         assert_eq!(state.reply_index(3, 3).expect("last"), 2);
         for n in [0, 4] {
-            assert!(matches!(state.reply_index(3, n), Err(Error::Comm(_))));
+            assert!(matches!(state.reply_index(3, n), Err(Error::Comm { .. })));
         }
     }
 
@@ -1370,7 +1377,7 @@ mod tests {
         let d = driver(&plc, SessionOptions::off(), Some("00".repeat(32)));
         let err = d.open().expect_err("wrong pin");
         assert!(
-            matches!(&err, Error::Comm(m) if m.contains("does not match")),
+            matches!(&err, Error::Comm { message: m, .. } if m.contains("does not match")),
             "{err}"
         );
         assert_eq!(
@@ -1499,7 +1506,7 @@ mod tests {
         let explores = count(&plc, function::EXPLORE);
         plc.lock().drop_after = Some(0);
         let err = d.read(&["Line1.Count"]).expect_err("lost");
-        assert!(matches!(err, Error::Comm(_)));
+        assert!(matches!(err, Error::Comm { .. }));
         wait_for("reconnect", || {
             d.connection_state() == ConnectionState::Connected && d.connected()
         });
@@ -1622,7 +1629,7 @@ mod tests {
     fn requests_before_open_fail_and_lazy_browse_waits_for_the_first_name() {
         let plc = FakePlc::start();
         let d = driver(&plc, SessionOptions::off(), None);
-        assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm(_))));
+        assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm { .. })));
         let options = S7PlusOptions {
             init_tags: false,
             ..S7PlusOptions::default()

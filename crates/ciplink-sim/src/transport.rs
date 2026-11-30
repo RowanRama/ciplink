@@ -1,6 +1,7 @@
 //! The in-memory transport: a driver talks to the simulator without sockets.
 
 use crate::encap::{Inner, Outcome, Session};
+use ciplink::CommKind;
 use ciplink::transport::Transport;
 use ciplink::{Error, Result};
 use std::collections::VecDeque;
@@ -35,7 +36,7 @@ impl SimTransport {
 impl Transport for SimTransport {
     fn send(&mut self, frame: &[u8]) -> Result<()> {
         if self.closed {
-            return Err(Error::comm("socket connection broken."));
+            return Err(Error::comm(CommKind::Lost, "socket connection broken."));
         }
         let (outcome, delay) = self
             .inner
@@ -55,7 +56,7 @@ impl Transport for SimTransport {
             Some((reply, delay)) => {
                 if self.timeout.is_some_and(|t| delay >= t) {
                     self.replies.push_front((reply, Duration::ZERO));
-                    return Err(Error::comm("timed out"));
+                    return Err(Error::comm(CommKind::Timeout, "timed out"));
                 }
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
@@ -63,9 +64,10 @@ impl Transport for SimTransport {
                 Ok(reply)
             }
             None if self.closed => Err(Error::comm(
+                CommKind::Lost,
                 "socket connection closed before a complete frame was received",
             )),
-            None => Err(Error::comm("timed out")),
+            None => Err(Error::comm(CommKind::Timeout, "timed out")),
         }
     }
 

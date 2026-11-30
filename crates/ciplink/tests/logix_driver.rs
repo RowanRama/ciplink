@@ -8,6 +8,7 @@
 
 mod common;
 
+use ciplink::CommKind;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -584,7 +585,7 @@ fn run_scenario(case: &Json) {
     for reply in case["replies"].as_array().unwrap() {
         match reply.as_str() {
             Some(r) => fake.reply(hex(r)),
-            None => fake.reply_err(Error::comm("connection lost")),
+            None => fake.reply_err(Error::comm(CommKind::Lost, "connection lost")),
         };
     }
     let mut run = Run {
@@ -766,10 +767,16 @@ fn new_driver_is_closed_with_no_tags() {
 #[test]
 fn connect_failure_is_a_comm_error() {
     let fake = Fake::new();
-    fake.fail_connect(Error::comm("refused"));
+    fake.fail_connect(Error::comm(CommKind::Refused, "refused"));
     let d = LogixDriver::with_connector("10.0.0.1", LogixOptions::default(), fake.connector());
     let d = d.unwrap();
-    assert_eq!(d.open(), Err(Error::comm("failed to open a connection")));
+    assert_eq!(
+        d.open(),
+        Err(Error::comm(
+            CommKind::Refused,
+            "failed to open a connection"
+        ))
+    );
     assert!(fake.sent().is_empty());
 }
 
@@ -853,7 +860,7 @@ fn run_damaged(case: &Json, seed: u64) {
         match reply.as_str() {
             Some(r) if i == damaged || rng.below(8) == 0 => fake.reply(damage(&hex(r), &mut rng)),
             Some(r) => fake.reply(hex(r)),
-            None => fake.reply_err(Error::comm("connection lost")),
+            None => fake.reply_err(Error::comm(CommKind::Lost, "connection lost")),
         };
     }
     let mut run = Run {

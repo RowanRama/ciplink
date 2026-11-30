@@ -61,8 +61,8 @@ pub use server::{Server, UdpServer};
 pub use slc::Slc;
 pub use transport::SimTransport;
 
-use ciplink::Error;
 use ciplink::transport::{Connector, Transport};
+use ciplink::{CommKind, Error};
 use encap::{Device, Inner};
 use serde_json::Value as Json;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -154,9 +154,10 @@ impl Simulator {
         let sim = self.clone();
         Box::new(move |host, port, timeout| {
             if sim.lock().faults.refuse_connections {
-                return Err(Error::comm(format!(
-                    "Failed to open socket to {host}:{port}"
-                )));
+                return Err(Error::comm(
+                    CommKind::Refused,
+                    format!("Failed to open socket to {host}:{port}"),
+                ));
             }
             Ok(
                 Box::new(SimTransport::new(Arc::clone(&sim.inner), port, timeout))

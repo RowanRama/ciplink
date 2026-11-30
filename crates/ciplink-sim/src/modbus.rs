@@ -566,9 +566,12 @@ impl ModbusSim {
     pub fn connector(&self, framing: Framing) -> ciplink::modbus::ModbusConnector {
         let sim = self.clone();
         Box::new(move |endpoint, timeout| {
-            let mut link = sim
-                .link(framing)
-                .map_err(|_| ciplink::Error::comm(format!("Failed to open {endpoint}")))?;
+            let mut link = sim.link(framing).map_err(|_| {
+                ciplink::Error::comm(
+                    ciplink::CommKind::Connect,
+                    format!("Failed to open {endpoint}"),
+                )
+            })?;
             link.set_timeout(Some(timeout));
             Ok(Box::new(link) as Box<dyn ciplink::modbus::Link>)
         })

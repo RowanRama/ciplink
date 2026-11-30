@@ -48,7 +48,7 @@ fn to_py_err(err: Error) -> PyErr {
 fn make_py_err(py: Python<'_>, err: &Error) -> PyResult<PyErr> {
     let module = py.import("ciplink.exceptions")?;
     let class = match err {
-        Error::Comm(_) => "CommError",
+        Error::Comm { .. } => "CommError",
         Error::Data(_) => "DataError",
         Error::BufferEmpty => "BufferEmptyError",
         Error::Response { .. } => "ResponseError",
@@ -1194,7 +1194,10 @@ impl Transport for HookTransport {
             Ok(true) => pending.map_or(Ok(()), |f| self.inner.send(&f)),
             Err(err) => {
                 Python::attach(|py| err.print(py));
-                Err(Error::comm("failed to send message"))
+                Err(Error::comm(
+                    ciplink::CommKind::Internal,
+                    "failed to send message",
+                ))
             }
         }
     }

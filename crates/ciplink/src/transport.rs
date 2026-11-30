@@ -1,5 +1,6 @@
 //! Moving encapsulation frames: the TCP transport and the trait a test fake implements.
 
+use crate::CommKind;
 use crate::{Error, Result};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -57,20 +58,22 @@ impl TcpTransport {
 /// A TCP connection to `host:port` (IPv4) within `timeout`, with no delay and TCP keep-alive. A failure is a
 /// CommError `Failed to open socket to host:port: <the OS error>`.
 pub(crate) fn tcp_stream(host: &str, port: u16, timeout: Option<Duration>) -> Result<TcpStream> {
-    let fail = |e: &dyn std::fmt::Display| {
-        Error::comm(format!("Failed to open socket to {host}:{port}: {e}"))
+    let fail = |kind, e: &dyn std::fmt::Display| {
+        Error::comm(kind, format!("Failed to open socket to {host}:{port}: {e}"))
     };
     let addr = (host, port)
         .to_socket_addrs()
-        .map_err(|e| fail(&e))?
+        .map_err(|e| fail(CommKind::Dns, &e))?
         .find(|a| a.is_ipv4())
-        .ok_or_else(|| fail(&"no IPv4 address"))?;
+        .ok_or_else(|| fail(CommKind::Dns, &"no IPv4 address"))?;
     let stream = match timeout {
         Some(t) => TcpStream::connect_timeout(&addr, t),
         None => TcpStream::connect(addr),
     }
-    .map_err(|e| fail(&e))?;
-    stream.set_nodelay(true).map_err(|e| fail(&e))?;
+    .map_err(|e| fail(CommKind::of_connect(&e), &e))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|e| fail(CommKind::Connect, &e))?;
     // finds a dead peer while idle (about a minute with the OS's probe count); not a reason to fail
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(KEEP_ALIVE_TIME)
@@ -85,7 +88,7 @@ impl Transport for TcpTransport {
     fn send(&mut self, frame: &[u8]) -> Result<()> {
         self.stream
             .write_all(frame)
-            .map_err(|_| Error::comm("socket connection broken."))
+            .map_err(|_| Error::comm(CommKind::Lost, "socket connection broken."))
     }
 
     fn receive(&mut self) -> Result<Vec<u8>> {
@@ -102,6 +105,7 @@ impl Transport for TcpTransport {
             match self.stream.read(&mut chunk) {
                 Ok(0) => {
                     return Err(Error::comm(
+                        CommKind::Lost,
                         "socket connection closed before a complete frame was received",
                     ));
                 }
@@ -112,15 +116,21 @@ impl Transport for TcpTransport {
                         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                     ) =>
                 {
-                    return Err(Error::comm("socket timed out"));
+                    return Err(Error::comm(CommKind::Timeout, "socket timed out"));
                 }
-                Err(_) => return Err(Error::comm("socket connection broken")),
+                Err(e) => {
+                    let kind = match CommKind::of_io(&e) {
+                        CommKind::Other => CommKind::Lost,
+                        kind => kind,
+                    };
+                    return Err(Error::comm(kind, "socket connection broken"));
+                }
             }
         }
     }
 
     fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<()> {
-        let fail = |_| Error::comm("socket connection broken");
+        let fail = |_| Error::comm(CommKind::Lost, "socket connection broken");
         self.stream.set_read_timeout(timeout).map_err(fail)?;
         self.stream.set_write_timeout(timeout).map_err(fail)
     }
@@ -158,7 +168,7 @@ mod tests {
         assert_eq!(t.receive().expect("2"), frame(0, 0));
         assert_eq!(t.receive().expect("3"), frame(5000, 7));
         server.join().expect("join");
-        assert!(matches!(t.receive(), Err(Error::Comm(_))));
+        assert!(matches!(t.receive(), Err(Error::Comm { .. })));
     }
 
     #[test]
@@ -168,7 +178,10 @@ mod tests {
         let mut t = TcpTransport::connect("127.0.0.1", port, Some(Duration::from_millis(50)))
             .expect("connect");
         let _peer = listener.accept().expect("accept");
-        assert_eq!(t.receive(), Err(Error::comm("socket timed out")));
+        assert_eq!(
+            t.receive(),
+            Err(Error::comm(CommKind::Timeout, "socket timed out"))
+        );
     }
 
     #[test]

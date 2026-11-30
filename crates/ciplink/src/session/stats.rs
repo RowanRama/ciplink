@@ -225,6 +225,7 @@ impl Calls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CommKind;
 
     #[test]
     fn hex_is_spaced_lowercase_pairs() {
@@ -240,8 +241,8 @@ mod tests {
         t.received(&[1], Duration::from_millis(4));
         t.sent(&[1]);
         t.received(&[1, 2], Duration::from_millis(2));
-        t.receive_failed(&Error::comm("socket timed out"));
-        t.receive_failed(&Error::comm("socket connection broken"));
+        t.receive_failed(&Error::comm(CommKind::Timeout, "socket timed out"));
+        t.receive_failed(&Error::comm(CommKind::Lost, "socket connection broken"));
         let mut s = SessionStats::default();
         t.fill(&mut s);
         assert_eq!((s.requests, s.replies, s.timeouts), (2, 2, 1));

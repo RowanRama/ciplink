@@ -2,6 +2,7 @@
 //! write order, reconnect, keep-alive, subscriptions and shutdown, checked on the wire.
 #![allow(clippy::unwrap_used)]
 
+use ciplink::CommKind;
 use ciplink::cip::{CipOptions, TagResult};
 use ciplink::codes::service::{GET_INSTANCE_ATTRIBUTE_LIST, READ_TAG, WRITE_TAG};
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
@@ -284,7 +285,7 @@ fn logix_reconnects_after_close_connections() {
     sim.inject(Fault::RefuseConnections);
     sim.inject(Fault::CloseConnections);
     let err = plc.read(&["dint1"]).unwrap_err();
-    assert!(matches!(err, Error::Comm(_)), "{err:?}");
+    assert!(matches!(err, Error::Comm { .. }), "{err:?}");
     assert_eq!(plc.connection_state(), ConnectionState::Reconnecting);
     let fast = plc.read(&["dint1"]).unwrap_err();
     assert!(
@@ -311,10 +312,13 @@ fn logix_reconnects_after_close_connections() {
                     // the connect's own error, not open()'s `failed to open a connection`
                     assert_eq!(
                         cause,
-                        Error::comm("Failed to open socket to 192.0.2.1:44818")
+                        Error::comm(
+                            CommKind::Refused,
+                            "Failed to open socket to 192.0.2.1:44818"
+                        )
                     );
                 }
-                assert!(matches!(cause, Error::Comm(_)), "{cause:?}");
+                assert!(matches!(cause, Error::Comm { .. }), "{cause:?}");
                 delays.push(delay);
             }
             ConnectionEvent::Connected => break,
@@ -578,7 +582,10 @@ fn close_with_queued_requests_fails_them() {
     std::thread::scope(|s| {
         let closer = s.spawn(|| plc.close());
         for q in queued {
-            assert_eq!(q.wait(), Err(Error::comm("driver closed")));
+            assert_eq!(
+                q.wait(),
+                Err(Error::comm(CommKind::Closed, "driver closed"))
+            );
         }
         release.send(()).unwrap();
         assert_eq!(closer.join().unwrap(), Ok(()));
@@ -738,7 +745,10 @@ fn slc_reconnecting_events_carry_the_connect_error() {
     // the connect's own error, not open()'s `failed to open a connection`
     assert_eq!(
         cause,
-        Error::comm("Failed to open socket to 192.0.2.1:44818")
+        Error::comm(
+            CommKind::Refused,
+            "Failed to open socket to 192.0.2.1:44818"
+        )
     );
     sim.clear_faults();
     assert!(reconnected(&rx));

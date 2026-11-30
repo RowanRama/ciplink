@@ -49,6 +49,91 @@ impl fmt::Display for ErrorKind {
     }
 }
 
+/// What kind of communication failure a [`Error::Comm`] (or a per-tag error of kind [`ErrorKind::Comm`]) is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CommKind {
+    /// The connection could not be opened (host unreachable, serial port missing, connection setup failed).
+    Connect,
+    /// The target refused the connection or the session (TCP connection refused, session setup refused).
+    Refused,
+    /// The host name did not resolve to an IPv4 address.
+    Dns,
+    /// No reply in time.
+    Timeout,
+    /// The link was broken or closed by the peer.
+    Lost,
+    /// There is no connection: never opened, or the CIP session is gone.
+    NotConnected,
+    /// The link is down and reconnecting in the background.
+    Reconnecting,
+    /// The driver was closed (or dropped) before the request ran.
+    Closed,
+    /// TLS setup, handshake or certificate fingerprint failure.
+    Tls,
+    /// A malformed, truncated or unexpected frame.
+    Protocol,
+    /// The request queue was full.
+    QueueFull,
+    /// The request waited longer than its deadline in the queue.
+    Deadline,
+    /// A failure inside the library: a panic, a thread that could not start, no random numbers.
+    Internal,
+    /// Not classified.
+    Other,
+}
+
+impl CommKind {
+    /// The lowercase name used in JSON and by the bindings, e.g. `"timeout"`, `"queue_full"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CommKind::Connect => "connect",
+            CommKind::Refused => "refused",
+            CommKind::Dns => "dns",
+            CommKind::Timeout => "timeout",
+            CommKind::Lost => "lost",
+            CommKind::NotConnected => "not_connected",
+            CommKind::Reconnecting => "reconnecting",
+            CommKind::Closed => "closed",
+            CommKind::Tls => "tls",
+            CommKind::Protocol => "protocol",
+            CommKind::QueueFull => "queue_full",
+            CommKind::Deadline => "deadline",
+            CommKind::Internal => "internal",
+            CommKind::Other => "other",
+        }
+    }
+
+    /// The kind of an I/O error on an open link: a timeout, a broken link, else `Other`.
+    pub fn of_io(err: &std::io::Error) -> Self {
+        use std::io::ErrorKind as Io;
+        match err.kind() {
+            Io::TimedOut | Io::WouldBlock => CommKind::Timeout,
+            Io::ConnectionReset
+            | Io::ConnectionAborted
+            | Io::BrokenPipe
+            | Io::UnexpectedEof
+            | Io::NotConnected => CommKind::Lost,
+            Io::ConnectionRefused => CommKind::Refused,
+            _ => CommKind::Other,
+        }
+    }
+
+    /// The kind of an I/O error opening a link: refused, timed out, else `Connect`.
+    pub fn of_connect(err: &std::io::Error) -> Self {
+        match err.kind() {
+            std::io::ErrorKind::ConnectionRefused => CommKind::Refused,
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => CommKind::Timeout,
+            _ => CommKind::Connect,
+        }
+    }
+}
+
+impl fmt::Display for CommKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A per-tag error: its message, kind, and the CIP general status and first extended status word of a
 /// controller error.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +146,8 @@ pub struct TagError {
     pub status: Option<u8>,
     /// First extended status word of a controller error.
     pub ext: Option<u16>,
+    /// The kind of a communication failure ([`ErrorKind::Comm`]), when it is known.
+    pub comm: Option<CommKind>,
 }
 
 impl TagError {
@@ -71,6 +158,15 @@ impl TagError {
             kind,
             status: None,
             ext: None,
+            comm: None,
+        }
+    }
+
+    /// A communication failure of kind `comm` ([`ErrorKind::Comm`]).
+    pub fn comm(comm: CommKind, message: impl Into<String>) -> Self {
+        TagError {
+            comm: Some(comm),
+            ..TagError::new(message, ErrorKind::Comm)
         }
     }
 }
@@ -85,8 +181,13 @@ impl fmt::Display for TagError {
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum Error {
     /// Connection related failure (`CommError`).
-    #[error("{0}")]
-    Comm(String),
+    #[error("{message}")]
+    Comm {
+        /// What kind of communication failure it is.
+        kind: CommKind,
+        /// Message.
+        message: String,
+    },
     /// Binary encoding or decoding failed (`DataError`).
     #[error("{0}")]
     Data(String),
@@ -157,9 +258,20 @@ impl Error {
         Error::Data(message.into())
     }
 
-    /// A `CommError`.
-    pub fn comm(message: impl Into<String>) -> Self {
-        Error::Comm(message.into())
+    /// A `CommError` of kind `kind`.
+    pub fn comm(kind: CommKind, message: impl Into<String>) -> Self {
+        Error::Comm {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// The kind of a `CommError`, None for any other error.
+    pub fn comm_kind(&self) -> Option<CommKind> {
+        match self {
+            Error::Comm { kind, .. } => Some(*kind),
+            _ => None,
+        }
     }
 
     /// The classification this error carries, if any.
@@ -175,7 +287,7 @@ impl Error {
     pub fn default_kind(&self) -> ErrorKind {
         match self {
             Error::Request { .. } => ErrorKind::BadRequest,
-            Error::Comm(_) => ErrorKind::Comm,
+            Error::Comm { .. } => ErrorKind::Comm,
             _ => ErrorKind::Device,
         }
     }
@@ -195,11 +307,16 @@ impl Error {
                 kind: *carried,
                 status: *status,
                 ext: *ext,
+                comm: None,
             },
             Error::Request {
                 kind: Some(carried),
                 ..
             } => TagError::new(message, *carried),
+            Error::Comm { kind: comm, .. } => TagError {
+                comm: Some(*comm),
+                ..TagError::new(message, kind)
+            },
             _ => TagError::new(message, kind),
         }
     }

@@ -109,7 +109,7 @@ impl Templates {
             None => Err(Error::response("template not available")),
         };
         let dt = Arc::new(parsed.map_err(|err| match err {
-            Error::Comm(_) => err,
+            Error::Comm { .. } => err,
             _ => Error::response(format!("Failed to get data type information for {id}")),
         })?);
         self.cache.insert(id, Arc::clone(&dt));

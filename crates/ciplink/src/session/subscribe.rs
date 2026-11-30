@@ -119,7 +119,10 @@ fn failed(tag: &str, error: &Error) -> TagResult {
         tag: tag.to_owned(),
         value: None,
         data_type: None,
-        error: Some(TagError::new(error.to_string(), ErrorKind::Comm)),
+        error: Some(TagError {
+            comm: error.comm_kind(),
+            ..TagError::new(error.to_string(), ErrorKind::Comm)
+        }),
     }
 }
 
@@ -361,6 +364,7 @@ impl std::fmt::Debug for Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CommKind;
     use crate::Value;
     use std::sync::mpsc::channel;
 
@@ -431,15 +435,15 @@ mod tests {
         let (s, sub) = sub(&["a", "b"], None);
         s.deliver(Ok(vec![result("a", 1), result("b", 2)]));
         sub.try_recv();
-        s.deliver(Err(Error::comm("lost")));
+        s.deliver(Err(Error::comm(CommKind::Lost, "lost")));
         let got = sub.try_recv().expect("changes").results;
         assert_eq!(got.len(), 2);
         assert!(
             got.iter()
-                .all(|r| r.error == Some(TagError::new("lost", ErrorKind::Comm))
+                .all(|r| r.error == Some(TagError::comm(CommKind::Lost, "lost"))
                     && r.value.is_none())
         );
-        s.deliver(Err(Error::comm("lost")));
+        s.deliver(Err(Error::comm(CommKind::Lost, "lost")));
         assert_eq!(sub.try_recv(), None);
         s.deliver(Ok(vec![result("a", 1), result("b", 2)]));
         assert_eq!(sub.try_recv().expect("back").results.len(), 2);
