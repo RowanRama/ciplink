@@ -319,7 +319,7 @@ The certificate is not checked by default. To pin it, connect once, read the fin
 
 | C | C++ | C# | What it does |
 |---|---|---|---|
-| `ciplink_tags` | `tags()` | `Tags()` | data blocks and I/Q/M tags by name (type, kind, dims, HMI flags); no I/O |
+| `ciplink_tags` | `tags()` | `Tags()` | data blocks and I/Q/M tags by name (type, kind, dims, HMI flags, a data block's comment as `description`); no I/O |
 | `ciplink_data_types` | `data_types()` | `DataTypes()` | structure types by name, with their members |
 | `ciplink_tag_list` (other arguments ignored) | `tag_list()` | `TagList()` | every symbol, flat: name, type, dims, access, crc, HMI flags |
 | `ciplink_tag_info` | `tag_info(name)` | `TagInfo(name)` | one name resolved; an unknown name is `CIPLINK_STATUS_REQUEST` |
@@ -327,6 +327,7 @@ The certificate is not checked by default. To pin it, connect once, read the fin
 | `ciplink_info` | | | `ciplink_get_plc_info` plus `fingerprint` |
 | `ciplink_s7plus_fingerprint` | `fingerprint()` | `CertificateFingerprint` | `"AB:CD:..."` of the latest handshake, null before one |
 | `ciplink_s7plus_refresh_tags` | `refresh_tags()` | `RefreshTags()` | browse again; true if the tags or types changed |
+| `ciplink_s7plus_tags_version` | `tags_version()` | `TagsVersion` | browses whose result differed (0 before the first); no I/O |
 
 Values follow [Values and results](values.md): BYTE, WORD, DWORD and LWORD are unsigned integers, TIME and S5TIME
 milliseconds, LTIME nanoseconds, the date and time types (DATE, TOD, DT, DTL, LDT) ISO 8601 strings, structures

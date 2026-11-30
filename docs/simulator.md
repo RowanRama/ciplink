@@ -125,8 +125,11 @@ unless `--port` is given). It makes a self-signed certificate at start and print
 cargo run -p ciplink-sim -- --config tools/sim/example_s7plus.json --port 1102
 ```
 
-Connect with `S7PlusDriver("127.0.0.1:1102")`. See [Siemens S7-1500 and S7-1200](s7plus.md). Its standard input
-commands:
+Connect with `S7PlusDriver("127.0.0.1:1102")`. See [Siemens S7-1500 and S7-1200](s7plus.md). Besides `types`
+(UDTs), `dbs` and `areas`, the config takes `fbs` (function blocks by name, with `members`: a DB or FB member whose
+type is an FB name is an FB instance), a `comment` per data block (its block comment), and
+`max_struct_array_bytes` (a whole array of structures larger than this is refused with item error -47, as a CPU
+refuses a large one; its elements still read). Its standard input commands:
 
 | Command | Does |
 |---|---|

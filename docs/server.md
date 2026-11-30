@@ -160,7 +160,8 @@ driver (`access`); a bit of a holding register (`Horn`, `Status.5`) is written w
 for Modbus PLCs too (it writes the map's tags).
 
 An `s7plus` PLC serves its data blocks and I/Q/M tags by their TIA names (`Line2/Line1.Conveyor.Speed`);
-tags have no descriptions, and the read planner is not used for it (reads are batched by the PLC's item limit).
+a data block's comment is its description (members have none), and the read planner is not used for it (reads
+are batched by the PLC's item limit).
 
 Relative file paths are relative to the config file. A complete example is
 the Test Bench example of [ciplink-tagserver](https://github.com/RowanRama/ciplink-tagserver/tree/main/examples/bench).

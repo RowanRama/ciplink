@@ -1,5 +1,22 @@
 # Release History
 
+## Unreleased
+
+- :sparkles: S7comm-plus: a whole array of structures the CPU refuses as too large (item error -47) is read
+  element by element and returned whole, and a whole FB instance reads as a dict of its members by name (it
+  came back as numbered elements).  See [Siemens S7-1500 and S7-1200](s7plus.md).
+- :sparkles: S7comm-plus: PLC data types have their TIA names in `data_types` and type names (a type that cannot
+  be matched for sure keeps its type ID), and a data block's comment is its `description` in `tags`, in every
+  binding and in `ciplink-server`.
+- :sparkles: S7comm-plus: `tags_version` is in every binding (`tags_version` in Python, `TagsVersion` in C#,
+  `tags_version()` in C++, `ciplink_s7plus_tags_version` in C).
+- :sparkles: `ciplink-sim` S7comm-plus: `fbs` (FB instances), a `comment` per data block and
+  `max_struct_array_bytes`.  See [Simulator](simulator.md).
+- :boom: Rust: `S7Tag`, `S7Type`, `S7Symbol`, `CpuInfo` and `S7PlusOptions` are `#[non_exhaustive]`; build options
+  with `S7PlusOptions::default().with_init_tags(..)` and the other `with_*` methods (or set the fields).
+- :bug: S7comm-plus: the resolved-name cache is capped, and a reply naming an item that was not requested is a
+  CommError instead of a panic.
+
 ## ciplink 0.3.7
 
 - The v0.3.6 tag's release build failed (the aarch64 manylinux wheel), so 0.3.6 was not published; 0.3.7 is
