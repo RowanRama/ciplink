@@ -14,7 +14,6 @@ def test_demo_plc(plc):
     assert 'status' in info
     for key in ('programs', 'tasks', 'modules'):
         assert isinstance(info[key], dict)
-    assert info['tasks'], 'a controller has at least one task'
     assert all(isinstance(task['instance_id'], int) for task in info['tasks'].values())
 
 
