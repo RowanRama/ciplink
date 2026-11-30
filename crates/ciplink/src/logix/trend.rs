@@ -14,23 +14,20 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::cip::{CipConnection, CipOptions, GenericMessage};
+use crate::codes::class;
+use crate::codes::general_status::INSUFFICIENT_PACKETS;
+use crate::codes::service::{CREATE, DELETE, SET_ATTRIBUTE_LIST, START, STOP};
 use crate::epath::{LogicalValue, tag_request_path};
 use crate::logix::driver::LogixDriver;
 use crate::logix::types::TypeRef;
-use crate::packets::INSUFFICIENT_PACKETS;
 use crate::reader::Reader;
 use crate::types::Elementary;
 use crate::{Error, Result, Value};
 
-const CLASS: i64 = 0xB2;
-const CREATE: u8 = 0x08;
-const SET_ATTRIBUTES: u8 = 0x04;
+/// Trend object services.
 const ADD_DRIVER: u8 = 0x4E;
-const START: u8 = 0x06;
 const UPLOAD: u8 = 0x4C;
-const STOP: u8 = 0x07;
 const REMOVE_DRIVER: u8 = 0x4F;
-const DELETE: u8 = 0x09;
 /// The one driver (pen group) of a trend.
 const DRIVER_ID: u16 = 1;
 /// The controller clock of the samples counts 128 µs ticks.
@@ -307,7 +304,7 @@ impl Session {
         }
         let reply = self.conn.generic_message(&GenericMessage {
             service,
-            class_code: LogicalValue::Int(CLASS),
+            class_code: LogicalValue::Int(class::TREND.into()),
             instance: LogicalValue::Int(instance.into()),
             request_data: data.to_vec(),
             name: "trend".into(),
@@ -333,7 +330,11 @@ impl Session {
         if self.instance == 0 {
             return Err(Error::response("Create Trend replied without an instance"));
         }
-        self.send(SET_ATTRIBUTES, self.instance, &period_request(period_us))?;
+        self.send(
+            SET_ATTRIBUTE_LIST,
+            self.instance,
+            &period_request(period_us),
+        )?;
         // marked before sending: a lost reply still removes the driver
         self.added = true;
         self.send(ADD_DRIVER, self.instance, &add_driver_request(&self.pens)?)?;

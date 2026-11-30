@@ -6,6 +6,7 @@
 
 use num_bigint::BigUint;
 
+use crate::codes::{STRUCTURE_TYPE, command, general_status, item, service};
 use crate::epath::{LogicalValue, Segment, encode_epath, message_router_path, request_path};
 use crate::identity::ListIdentity;
 use crate::reader::Reader;
@@ -17,45 +18,31 @@ use crate::value::{py_bytes_repr, py_str_repr};
 use crate::{Error, ErrorKind, Result, TagError};
 
 /// Encapsulation command ListIdentity.
-pub const LIST_IDENTITY: [u8; 2] = [0x63, 0x00];
+pub const LIST_IDENTITY: [u8; 2] = command::LIST_IDENTITY.to_le_bytes();
 /// Encapsulation command RegisterSession.
-pub const REGISTER_SESSION: [u8; 2] = [0x65, 0x00];
+pub const REGISTER_SESSION: [u8; 2] = command::REGISTER_SESSION.to_le_bytes();
 /// Encapsulation command UnRegisterSession.
-pub const UNREGISTER_SESSION: [u8; 2] = [0x66, 0x00];
+pub const UNREGISTER_SESSION: [u8; 2] = command::UNREGISTER_SESSION.to_le_bytes();
 /// Encapsulation command SendRRData (unconnected messages).
-pub const SEND_RR_DATA: [u8; 2] = [0x6F, 0x00];
+pub const SEND_RR_DATA: [u8; 2] = command::SEND_RR_DATA.to_le_bytes();
 /// Encapsulation command SendUnitData (connected messages).
-pub const SEND_UNIT_DATA: [u8; 2] = [0x70, 0x00];
+pub const SEND_UNIT_DATA: [u8; 2] = command::SEND_UNIT_DATA.to_le_bytes();
 
-/// Connection Manager class code.
-pub const CONNECTION_MANAGER: u8 = 0x06;
-/// Forward Open service.
-pub const FORWARD_OPEN: u8 = 0x54;
-/// Large Forward Open service.
-pub const LARGE_FORWARD_OPEN: u8 = 0x5B;
-/// Forward Close service.
-pub const FORWARD_CLOSE: u8 = 0x4E;
-
-/// Read Tag service.
-pub const READ_TAG: u8 = 0x4C;
-/// Read Tag Fragmented service.
-pub const READ_TAG_FRAGMENTED: u8 = 0x52;
-/// Write Tag service.
-pub const WRITE_TAG: u8 = 0x4D;
-/// Write Tag Fragmented service.
-pub const WRITE_TAG_FRAGMENTED: u8 = 0x53;
-/// Read-Modify-Write Tag service.
-pub const READ_MODIFY_WRITE: u8 = 0x4E;
-/// Multiple Service Packet service.
-pub const MULTIPLE_SERVICE: u8 = 0x0A;
-
-/// General status: success.
-pub const SUCCESS: u8 = 0x00;
-/// General status: partial data, more packets follow.
-pub const INSUFFICIENT_PACKETS: u8 = 0x06;
+pub use crate::codes::class::CONNECTION_MANAGER;
+pub use crate::codes::general_status::{INSUFFICIENT_PACKETS, SUCCESS};
+pub use crate::codes::service::{
+    FORWARD_CLOSE, FORWARD_OPEN, LARGE_FORWARD_OPEN, MULTIPLE_SERVICE, READ_MODIFY_WRITE, READ_TAG,
+    READ_TAG_FRAGMENTED, WRITE_TAG, WRITE_TAG_FRAGMENTED,
+};
 
 /// Services whose replies may carry status 0x06 (partial data) and still be valid.
-pub const MULTI_PACKET_SERVICES: [u8; 5] = [0x52, 0x53, 0x55, 0x0A, 0x03];
+pub const MULTI_PACKET_SERVICES: [u8; 5] = [
+    READ_TAG_FRAGMENTED,
+    WRITE_TAG_FRAGMENTED,
+    service::GET_INSTANCE_ATTRIBUTE_LIST,
+    MULTIPLE_SERVICE,
+    service::GET_ATTRIBUTE_LIST,
+];
 
 /// The service codes the Python `Services` map knows; a reply's service is None for any other.
 const KNOWN_SERVICES: [u8; 29] = [
@@ -162,7 +149,12 @@ pub fn list_identity_request(encap: &Encap) -> Vec<u8> {
 
 /// A SendRRData request carrying an unconnected CIP message.
 pub fn send_rr_data_request(encap: &Encap, message: &[u8]) -> Result<Vec<u8>> {
-    let cpf = common_packet([0, 0], &[], [0xB2, 0x00], message)?;
+    let cpf = common_packet(
+        item::NULL_ADDRESS.to_le_bytes(),
+        &[],
+        item::UNCONNECTED_DATA.to_le_bytes(),
+        message,
+    )?;
     encapsulate(SEND_RR_DATA, encap, &cpf)
 }
 
@@ -176,7 +168,12 @@ pub fn send_unit_data_request(
     let mut data = Vec::with_capacity(2 + message.len());
     data.extend(sequence.to_le_bytes());
     data.extend(message);
-    let cpf = common_packet([0xA1, 0x00], target_cid, [0xB1, 0x00], &data)?;
+    let cpf = common_packet(
+        item::CONNECTED_ADDRESS.to_le_bytes(),
+        target_cid,
+        item::CONNECTED_DATA.to_le_bytes(),
+        &data,
+    )?;
     encapsulate(SEND_UNIT_DATA, encap, &cpf)
 }
 
@@ -243,7 +240,7 @@ pub fn read_tag_fragmented_message(path: &[u8], elements: u16, offset: u32) -> V
 /// as a UINT. Fails with a RequestError for an unknown type name.
 pub fn write_type_code(data_type_name: &str, struct_handle: Option<u16>) -> Result<Vec<u8>> {
     if let Some(handle) = struct_handle {
-        let mut out = vec![0xA0, 0x02];
+        let mut out = STRUCTURE_TYPE.to_vec();
         out.extend(handle.to_le_bytes());
         return Ok(out);
     }
@@ -635,7 +632,10 @@ pub struct MultiServiceReply {
 pub fn parse_multi_service_reply(raw: &[u8], count: usize) -> MultiServiceReply {
     let mut reply = Reply::parse(ReplyKind::SendUnitData, raw);
     let mut replies = Vec::new();
-    if matches!(reply.service_status, Some(0x00 | 0x06 | 0x1E)) {
+    if matches!(
+        reply.service_status,
+        Some(SUCCESS | INSUFFICIENT_PACKETS | general_status::EMBEDDED_SERVICE_ERROR)
+    ) {
         match split_multi(reply.data.as_deref(), count) {
             Ok(parts) => replies = parts,
             Err(err) => {

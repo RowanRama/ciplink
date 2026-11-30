@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- :recycle: Rust: the CIP and EtherNet/IP codes (encapsulation commands and statuses, packet items, services,
+  classes, general and extended statuses) are defined once in the new `ciplink::codes` module, which the drivers,
+  the adapter and the simulator share; `ciplink::packets` re-exports its service and status constants from it, and
+  `packets::CONNECTION_MANAGER` is now a `u16` like the other class codes. No change on the wire.
+  See [CIP reference](cip-reference.md).
 - :bug: a successful Forward Open reply too short to hold the target connection ID now fails the open with a
   `ResponseError` instead of opening with a truncated ID.
 - :bug: a TCP connect that fails keeps the OS error: `Failed to open socket to host:port: <reason>` (refused,

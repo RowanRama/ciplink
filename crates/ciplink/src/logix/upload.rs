@@ -6,14 +6,12 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 
 use crate::cip::GenericMessage;
+use crate::codes::{class, general_status, service};
 use crate::epath::{DataValue, LogicalType, LogicalValue, Segment, encode_epath};
-use crate::logix::driver::{
-    CachedTemplate, GET_ATTRIBUTE_LIST, GET_INSTANCE_ATTRIBUTE_LIST, Logix, READ_TAG, Request,
-    SYMBOL_CLASS, TEMPLATE_CLASS, generic_error, wrap,
-};
+use crate::logix::driver::{CachedTemplate, Logix, Request, generic_error, wrap};
 use crate::logix::types::{
-    DataType, MIN_VER_EXTERNAL_ACCESS, Symbol, TagDef, TemplateMakeup, create_tag,
-    nested_template_ids, parse_structure_makeup, parse_symbol_list, parse_template,
+    DataType, MIN_VER_EXTERNAL_ACCESS, Symbol, TEMPLATE_MEMBER_INFO_LEN, TagDef, TemplateMakeup,
+    create_tag, nested_template_ids, parse_structure_makeup, parse_symbol_list, parse_template,
     template_read_request, user_symbols,
 };
 use crate::packets::{self, Reply, ReplyKind, TagTableVersion};
@@ -26,8 +24,6 @@ const MAKEUP_REPLY: usize = 36; // offset, header, count and 4 attributes
 const MAKEUP_ATTRIBUTES: [u8; 10] = [0x04, 0x00, 0x04, 0x00, 0x05, 0x00, 0x02, 0x00, 0x01, 0x00];
 /// Nesting of structure templates followed before giving up (Python stops at its recursion limit).
 const MAX_TEMPLATE_DEPTH: usize = 200;
-/// Bytes of a member info at the start of a raw template.
-const TEMPLATE_MEMBER_INFO_LEN: usize = 8;
 
 /// Symbol lists by scope: the controller (None) or a program.
 pub(super) type SymbolLists = Vec<(Option<String>, Vec<Symbol>)>;
@@ -254,7 +250,7 @@ impl Logix {
             .map_err(|_| Error::data(format!("Error packing {instance} as UDINT")))?;
         segments.push(Segment::logical(
             LogicalType::ClassId,
-            LogicalValue::Int(SYMBOL_CLASS),
+            LogicalValue::Int(class::SYMBOL.into()),
         ));
         segments.push(Segment::logical(
             LogicalType::InstanceId,
@@ -266,7 +262,7 @@ impl Logix {
             attributes.push(10);
         }
         let mut message = Vec::with_capacity(path.len() + 3 + 2 * attributes.len());
-        message.push(GET_INSTANCE_ATTRIBUTE_LIST);
+        message.push(service::GET_INSTANCE_ATTRIBUTE_LIST);
         message.extend(path);
         message.extend((attributes.len() as u16).to_le_bytes());
         for a in attributes {
@@ -391,8 +387,8 @@ impl Logix {
         let mut requests = Vec::with_capacity(ids.len());
         for &id in ids {
             let message = packets::generic_message(
-                GET_ATTRIBUTE_LIST,
-                LogicalValue::Int(TEMPLATE_CLASS),
+                service::GET_ATTRIBUTE_LIST,
+                LogicalValue::Int(class::TEMPLATE.into()),
                 LogicalValue::Int(id.into()),
                 None,
                 &MAKEUP_ATTRIBUTES,
@@ -419,8 +415,8 @@ impl Logix {
             return Ok(*makeup);
         }
         let reply = self.conn.generic_message(&GenericMessage {
-            service: GET_ATTRIBUTE_LIST,
-            class_code: LogicalValue::Int(TEMPLATE_CLASS),
+            service: service::GET_ATTRIBUTE_LIST,
+            class_code: LogicalValue::Int(class::TEMPLATE.into()),
             instance: LogicalValue::Int(id.into()),
             request_data: MAKEUP_ATTRIBUTES.to_vec(),
             name: format!("_get_structure_makeup(instance_id={id})"),
@@ -472,8 +468,8 @@ impl Logix {
             loop {
                 let request_data = template_read_request(object_definition_size, offset)?;
                 let reply = self.conn.generic_message(&GenericMessage {
-                    service: READ_TAG,
-                    class_code: LogicalValue::Int(TEMPLATE_CLASS),
+                    service: service::READ_TAG,
+                    class_code: LogicalValue::Int(class::TEMPLATE.into()),
                     instance: LogicalValue::Int(id.into()),
                     request_data,
                     name: format!(
@@ -485,13 +481,13 @@ impl Logix {
                 let status = reply.reply.service_status;
                 if !matches!(
                     status,
-                    Some(packets::SUCCESS | packets::INSUFFICIENT_PACKETS)
+                    Some(general_status::SUCCESS | general_status::INSUFFICIENT_PACKETS)
                 ) {
                     return Err(Error::response("Error reading template"));
                 }
                 let data = reply.reply.data.unwrap_or_default();
                 raw.extend_from_slice(&data);
-                if status == Some(packets::SUCCESS) {
+                if status == Some(general_status::SUCCESS) {
                     return Ok(raw);
                 }
                 if data.is_empty() {

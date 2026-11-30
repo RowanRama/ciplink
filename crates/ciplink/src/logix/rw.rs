@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use crate::cip::TagResult;
+use crate::codes::STRUCTURE_TYPE;
 use crate::epath::tag_request_path;
 use crate::logix::driver::{AOI_LOCAL, Logix, LogixDriver, Packet, Request};
 use crate::logix::types::{
@@ -1094,7 +1095,7 @@ impl Logix {
             let raw = self.conn.send_connected(sequence, &message)?;
             let mut reply = Reply::parse(ReplyKind::SendUnitData, &raw);
             let data = reply.data.clone().unwrap_or_default();
-            let split = if data.starts_with(&[0xA0, 0x02]) {
+            let split = if data.starts_with(&STRUCTURE_TYPE) {
                 4
             } else {
                 2

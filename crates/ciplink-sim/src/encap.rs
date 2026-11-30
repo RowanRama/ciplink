@@ -6,6 +6,15 @@ use crate::identity::Identity;
 use crate::logix::Logix;
 use crate::path::{Seg, attribute, class_instance, parse_path, parse_request};
 use crate::slc::Slc;
+use ciplink::codes::command::{
+    LIST_IDENTITY, LIST_INTERFACES, LIST_SERVICES, REGISTER_SESSION, SEND_RR_DATA, SEND_UNIT_DATA,
+    UNREGISTER_SESSION,
+};
+use ciplink::codes::encap_status::{
+    BAD_DATA, INVALID_COMMAND, INVALID_LENGTH, INVALID_SESSION, UNSUPPORTED_VERSION,
+};
+use ciplink::codes::item::{CONNECTED_ADDRESS, CONNECTED_DATA, NULL_ADDRESS, UNCONNECTED_DATA};
+use ciplink::codes::service::{FORWARD_CLOSE, FORWARD_OPEN, LARGE_FORWARD_OPEN, UNCONNECTED_SEND};
 use std::time::Duration;
 
 /// Reply size limit of unconnected (UCMM) messages.
@@ -14,21 +23,6 @@ const HEADER: usize = 24;
 /// The most bytes of a connected reply message that fit an encapsulation frame, whose length is 16 bits: the
 /// common packet format around it (header 8, address item 8, data item header 4) and the sequence count 2.
 const MAX_CONNECTED_REPLY: usize = u16::MAX as usize - 22;
-
-const LIST_SERVICES: u16 = 0x0004;
-const LIST_IDENTITY: u16 = 0x0063;
-const LIST_INTERFACES: u16 = 0x0064;
-const REGISTER_SESSION: u16 = 0x0065;
-const UNREGISTER_SESSION: u16 = 0x0066;
-const SEND_RR_DATA: u16 = 0x006F;
-const SEND_UNIT_DATA: u16 = 0x0070;
-
-/// Encapsulation status: invalid or unsupported command, bad data, invalid session, invalid length, version.
-const INVALID_COMMAND: u32 = 0x01;
-const BAD_DATA: u32 = 0x03;
-const INVALID_SESSION: u32 = 0x64;
-const INVALID_LENGTH: u32 = 0x65;
-const UNSUPPORTED_VERSION: u32 = 0x69;
 
 pub(crate) enum Device {
     Logix(Box<Logix>),
@@ -342,7 +336,7 @@ impl Inner {
                 item.extend(0x0120u16.to_le_bytes()); // supports CIP over TCP and UDP class 0/1
                 item.extend(b"Communications\0\0");
                 let mut out = 1u16.to_le_bytes().to_vec();
-                out.extend(0x0100u16.to_le_bytes());
+                out.extend(ciplink::codes::item::LIST_SERVICES.to_le_bytes());
                 out.extend((item.len() as u16).to_le_bytes());
                 out.extend(item);
                 answer(0, &out)
@@ -377,15 +371,15 @@ impl Inner {
                 };
                 let body = if command == SEND_RR_DATA {
                     match items.as_slice() {
-                        [(0x0000, []), (0x00B2, message)] => {
+                        [(NULL_ADDRESS, []), (UNCONNECTED_DATA, message)] => {
                             let out = self.unconnected(session, message);
-                            cpf(&[(0x0000, &[]), (0x00B2, &out)])
+                            cpf(&[(NULL_ADDRESS, &[]), (UNCONNECTED_DATA, &out)])
                         }
                         _ => return answer(BAD_DATA, &[]),
                     }
                 } else {
                     match items.as_slice() {
-                        [(0x00A1, id), (0x00B1, message)]
+                        [(CONNECTED_ADDRESS, id), (CONNECTED_DATA, message)]
                             if id.len() == 4 && message.len() >= 2 =>
                         {
                             let o_t = u32::from_le_bytes([id[0], id[1], id[2], id[3]]);
@@ -393,7 +387,10 @@ impl Inner {
                             let (t_o, out) = self.connected(session, o_t, sequence, &message[2..]);
                             let mut data = message[..2].to_vec(); // the sequence count is echoed
                             data.extend(out);
-                            cpf(&[(0x00A1, &t_o.to_le_bytes()), (0x00B1, &data)])
+                            cpf(&[
+                                (CONNECTED_ADDRESS, &t_o.to_le_bytes()),
+                                (CONNECTED_DATA, &data),
+                            ])
                         }
                         _ => return answer(BAD_DATA, &[]),
                     }
@@ -447,9 +444,11 @@ impl Inner {
             return reply(service, general, &extended, &[]);
         }
         let result = match service {
-            0x54 | 0x5B => self.forward_open(session, service == 0x5B, request.data),
-            0x4E => self.forward_close(session, request.data),
-            0x52 => return self.unconnected_send(request.data),
+            FORWARD_OPEN | LARGE_FORWARD_OPEN => {
+                self.forward_open(session, service == LARGE_FORWARD_OPEN, request.data)
+            }
+            FORWARD_CLOSE => self.forward_close(session, request.data),
+            UNCONNECTED_SEND => return self.unconnected_send(request.data),
             _ => Err((0x08, Vec::new())),
         };
         match result {
@@ -567,7 +566,7 @@ impl Inner {
 
     /// Unconnected Send: the embedded message is answered by the device in the slot its route names.
     fn unconnected_send(&mut self, data: &[u8]) -> Vec<u8> {
-        let fail = |general, extended: &[u16]| reply(0x52, general, extended, &[]);
+        let fail = |general, extended: &[u16]| reply(UNCONNECTED_SEND, general, extended, &[]);
         let Some(size) = u16_at(data, 2).map(usize::from) else {
             return fail(0x13, &[]);
         };

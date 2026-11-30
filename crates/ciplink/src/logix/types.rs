@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 
+use crate::codes::STRUCTURE_TYPE;
+use crate::codes::general_status::{INSUFFICIENT_PACKETS, SUCCESS};
 use crate::reader::Reader;
 use crate::status;
 use crate::types::{Elementary, FixedString};
@@ -22,10 +24,8 @@ use crate::{Error, ErrorKind, Result, Value};
 pub const MIN_VER_EXTERNAL_ACCESS: u32 = 18;
 /// Software control bit set on a base tag, clear on an alias.
 pub const BASE_TAG_BIT: u32 = 1 << 26;
-const TEMPLATE_MEMBER_INFO_LEN: usize = 8;
-const STRUCTURE_READ_REPLY: [u8; 2] = [0xA0, 0x02];
-const SUCCESS: u8 = 0x00;
-const INSUFFICIENT_PACKETS: u8 = 0x06;
+/// Bytes of a member info at the start of a raw template.
+pub(crate) const TEMPLATE_MEMBER_INFO_LEN: usize = 8;
 
 /// A Python object, used to render the model as the dicts the Python driver returns.
 #[derive(Clone, Debug, PartialEq)]
@@ -1475,7 +1475,7 @@ pub fn parse_read_reply(
     let type_class = info
         .type_class()
         .ok_or_else(|| Error::data("issubclass() arg 1 must be a class"))?;
-    let is_struct = data.starts_with(&STRUCTURE_READ_REPLY);
+    let is_struct = data.starts_with(&STRUCTURE_TYPE);
     let body = data.get(if is_struct { 4 } else { 2 }..).unwrap_or(&[]);
     let mut r = Reader::new(body);
     let value = match type_class {

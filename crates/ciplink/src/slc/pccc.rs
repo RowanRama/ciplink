@@ -6,6 +6,8 @@
 
 use indexmap::IndexMap;
 
+use crate::cip::{DEFAULT_VSN, VENDOR_ID};
+use crate::codes::pccc_status;
 use crate::reader::Reader;
 use crate::types::Elementary;
 use crate::value::py_bytes_repr;
@@ -623,8 +625,8 @@ impl Default for Requestor {
     /// The Python driver's defaults (`vid` `09 10`, `vsn` `09 10 19 71`).
     fn default() -> Self {
         Requestor {
-            vid: [0x09, 0x10],
-            vsn: [0x09, 0x10, 0x19, 0x71],
+            vid: VENDOR_ID,
+            vsn: DEFAULT_VSN,
         }
     }
 }
@@ -849,7 +851,7 @@ pub fn request_status(raw: &[u8]) -> Option<String> {
         Some(text) => text.to_owned(),
         None => format!("Unknown Status (0x{status:02x})"),
     };
-    if status == 0xF0
+    if status == pccc_status::EXTENDED
         && let Some(ext) = raw.get(SLC_REPLY_START)
     {
         msg.push_str(&format!(" (EXT STS 0x{ext:02x})"));

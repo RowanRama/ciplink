@@ -4,6 +4,7 @@ use crate::cip::{Faults, reply};
 use crate::config::{ConfigError, FileConfig, SlcConfig};
 use crate::identity::Identity;
 use crate::path::{attribute, class_instance, parse_request};
+use ciplink::codes::pccc_status;
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -132,8 +133,6 @@ pub struct Slc {
     datalog: VecDeque<String>,
 }
 
-const STS_ILLEGAL: u8 = 0x10;
-const STS_EXTENDED: u8 = 0xF0;
 /// Extended status: the address does not point to something usable.
 const EXT_BAD_ADDRESS: u8 = 0x06;
 
@@ -279,7 +278,7 @@ impl Slc {
         let result = match (cmd, command.get(4)) {
             (0x0F, Some(&function)) => self.command_0f(function, &command[5..]),
             (0x06, Some(0x03)) => Ok(self.diagnostic_status()),
-            _ => Err((STS_ILLEGAL, None)),
+            _ => Err((pccc_status::ILLEGAL_COMMAND, None)),
         };
         let mut out = requestor.to_vec();
         out.push(cmd | 0x40);
@@ -299,7 +298,7 @@ impl Slc {
     }
 
     fn command_0f(&mut self, function: u8, params: &[u8]) -> Result<Vec<u8>, (u8, Option<u8>)> {
-        let bad = (STS_EXTENDED, Some(EXT_BAD_ADDRESS));
+        let bad = (pccc_status::EXTENDED, Some(EXT_BAD_ADDRESS));
         let mut p = Params {
             data: params,
             pos: 0,
@@ -311,7 +310,10 @@ impl Slc {
         match function {
             0xA1 if file == 0 => self.read_directory(size, type_code, element).ok_or(bad),
             0xA2 if type_code == 0xA5 => {
-                let entry = self.datalog.pop_front().ok_or((STS_ILLEGAL, None))?;
+                let entry = self
+                    .datalog
+                    .pop_front()
+                    .ok_or((pccc_status::ILLEGAL_COMMAND, None))?;
                 Ok(entry.into_bytes())
             }
             0xA1 | 0xA2 => {
@@ -352,7 +354,7 @@ impl Slc {
                 }
                 Ok(Vec::new())
             }
-            _ => Err((STS_ILLEGAL, None)),
+            _ => Err((pccc_status::ILLEGAL_COMMAND, None)),
         }
     }
 

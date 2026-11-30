@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use indexmap::IndexMap;
 
 use crate::cip::{CipConnection, CipOptions, GenericMessage, GenericReply, LinkFlags, TagResult};
+use crate::codes::{class, general_status, service};
 use crate::epath::{LogicalValue, Segment};
 use crate::identity::{ListIdentity, ModuleIdentity};
 use crate::logix::aoi::{AppliedProbes, add_aoi, add_aoi_under};
@@ -57,19 +58,13 @@ pub(crate) const MULTISERVICE_READ_OVERHEAD: usize = 10;
 /// Bytes of a multi-service reply besides its services: sequence, reply header and service count.
 pub(crate) const MULTISERVICE_REPLY_OVERHEAD: usize = 8;
 /// General statuses a controller answers the reads of an AOI's locals with: IOI syntax error, permission denied.
-pub(crate) const AOI_REFUSED: [u8; 2] = [0x04, 0x0F];
+pub(crate) const AOI_REFUSED: [u8; 2] = [
+    general_status::PATH_SEGMENT_ERROR,
+    general_status::PRIVILEGE_VIOLATION,
+];
 
-const GET_ATTRIBUTES_ALL: u8 = 0x01;
-pub(super) const GET_ATTRIBUTE_LIST: u8 = 0x03;
-const SET_ATTRIBUTE_LIST: u8 = 0x04;
-pub(super) const GET_INSTANCE_ATTRIBUTE_LIST: u8 = 0x55;
-pub(super) const READ_TAG: u8 = 0x4C;
-const IDENTITY_CLASS: i64 = 0x01;
-const PROGRAM_NAME_CLASS: i64 = 0x64;
-pub(super) const SYMBOL_CLASS: i64 = 0x6B;
-pub(super) const TEMPLATE_CLASS: i64 = 0x6C;
-const WALL_CLOCK_CLASS: i64 = 0x8B;
 const SCOPE_KEYS: [&str; 3] = ["programs", "tasks", "modules"];
+
 // ------------------------------------------------------------------------------------------------ options
 
 /// Options of a [`LogixDriver`].
@@ -602,8 +597,8 @@ impl Logix {
     /// Reads the identity; returns it and the info entries (identity and keyswitch), merged into `info`.
     fn plc_info(&mut self) -> Result<(PlcInfo, IndexMap<String, PyObj>)> {
         let msg = GenericMessage {
-            service: GET_ATTRIBUTES_ALL,
-            class_code: LogicalValue::Int(IDENTITY_CLASS),
+            service: service::GET_ATTRIBUTES_ALL,
+            class_code: LogicalValue::Int(class::IDENTITY.into()),
             instance: LogicalValue::Raw(vec![0x01]),
             connected: false,
             unconnected_send: !self.micro800,
@@ -639,8 +634,8 @@ impl Logix {
     pub(crate) fn get_plc_name(&mut self) -> Result<String> {
         self.conn.ensure_forward_open("get_plc_name")?;
         let msg = GenericMessage {
-            service: GET_ATTRIBUTES_ALL,
-            class_code: LogicalValue::Int(PROGRAM_NAME_CLASS),
+            service: service::GET_ATTRIBUTES_ALL,
+            class_code: LogicalValue::Int(class::PROGRAM_NAME.into()),
             instance: LogicalValue::Int(1),
             name: "get_plc_name".into(),
             ..GenericMessage::default()
@@ -1523,8 +1518,8 @@ impl LogixDriver {
     pub fn get_plc_time(&self) -> Result<TagResult> {
         let reply = self.run(|state| {
             state.conn.generic_message(&GenericMessage {
-                service: GET_ATTRIBUTE_LIST,
-                class_code: LogicalValue::Int(WALL_CLOCK_CLASS),
+                service: service::GET_ATTRIBUTE_LIST,
+                class_code: LogicalValue::Int(class::WALL_CLOCK.into()),
                 instance: LogicalValue::Raw(vec![0x01]),
                 request_data: vec![0x01, 0x00, 0x06, 0x00],
                 ..GenericMessage::default()
@@ -1580,8 +1575,8 @@ impl LogixDriver {
         data.extend(us.to_le_bytes());
         let reply = self.run(move |state| {
             state.conn.generic_message(&GenericMessage {
-                service: SET_ATTRIBUTE_LIST,
-                class_code: LogicalValue::Int(WALL_CLOCK_CLASS),
+                service: service::SET_ATTRIBUTE_LIST,
+                class_code: LogicalValue::Int(class::WALL_CLOCK.into()),
                 instance: LogicalValue::Raw(vec![0x01]),
                 request_data: data,
                 name: "set_plc_time".into(),

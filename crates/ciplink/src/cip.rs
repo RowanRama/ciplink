@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::browse::{Node, PortInfo};
+use crate::codes::{class, general_status, service};
 use crate::epath::{LogicalValue, Segment, encode_epath, parse_cip_route, parse_connection_path};
 use crate::identity::{ListIdentity, ModuleIdentity};
 use crate::packets::{self, Encap, ForwardOpen, Reply, ReplyKind};
@@ -20,7 +21,10 @@ use crate::{Error, ErrorKind, Result, TagError, Value};
 const DEFAULT_PORT: u16 = 44818;
 const CONTEXT: [u8; 8] = *b"_pycomm_";
 const PROTOCOL_VERSION: u16 = 1;
-const VENDOR_ID: [u8; 2] = [0x09, 0x10];
+/// The originator vendor ID of connections (Rockwell's 0x1009, as pycomm3 sends it).
+pub(crate) const VENDOR_ID: [u8; 2] = [0x09, 0x10];
+/// The originator serial number of connections until a Forward Open picks a random one.
+pub(crate) const DEFAULT_VSN: [u8; 4] = [0x09, 0x10, 0x19, 0x71];
 const NO_SESSION: &str = "A session must be registered before a Forward Open (call open() again after a connection error)";
 /// Python's `with_forward_open` reports the decorated function, a lambda for generic messages.
 const GENERIC_CALLER: &str = "<lambda>";
@@ -252,7 +256,7 @@ impl CipConnection {
             extended_forward_open: options.connection_size > 511,
             socket_timeout: options.socket_timeout,
             csn: [0x27, 0x04],
-            vsn: [0x09, 0x10, 0x19, 0x71],
+            vsn: DEFAULT_VSN,
         })
     }
 
@@ -538,9 +542,9 @@ impl CipConnection {
         };
         let data = packets::forward_open_data(&params, &self.cip_path)?;
         let service = if self.extended_forward_open {
-            packets::LARGE_FORWARD_OPEN
+            service::LARGE_FORWARD_OPEN
         } else {
-            packets::FORWARD_OPEN
+            service::FORWARD_OPEN
         };
         let reply = self.generic_message(&connection_manager(service, data, "forward_open"))?;
         if reply.is_ok() {
@@ -579,7 +583,7 @@ impl CipConnection {
         }
         let data = packets::forward_close_data(&self.csn, &VENDOR_ID, &self.vsn, &self.cip_path)?;
         let reply = self.generic_message(&connection_manager(
-            packets::FORWARD_CLOSE,
+            service::FORWARD_CLOSE,
             data,
             "forward_close",
         ))?;
@@ -751,8 +755,8 @@ impl CipConnection {
         let mut route = self.cip_path[..self.cip_path.len().saturating_sub(1)].to_vec();
         route.push(Segment::port("bp", slot));
         let msg = GenericMessage {
-            service: 0x01,                       // Get_Attributes_All
-            class_code: LogicalValue::Int(0x01), // Identity Object
+            service: service::GET_ATTRIBUTES_ALL,
+            class_code: LogicalValue::Int(class::IDENTITY.into()),
             instance: LogicalValue::Raw(vec![0x01]),
             name: "get_module_info".into(),
             connected: false,
@@ -774,7 +778,7 @@ impl CipConnection {
 fn connection_manager(service: u8, request_data: Vec<u8>, name: &str) -> GenericMessage {
     GenericMessage {
         service,
-        class_code: LogicalValue::Int(packets::CONNECTION_MANAGER.into()),
+        class_code: LogicalValue::Int(class::CONNECTION_MANAGER.into()),
         instance: LogicalValue::Int(1), // the Connection Manager has a single instance
         request_data,
         name: name.into(),
@@ -1060,7 +1064,7 @@ fn local_addresses() -> Vec<Ipv4Addr> {
 /// which fragmented reads (templates, trends) continue from the next offset, error for anything else.
 fn failure_level(reply: &Reply) -> log::Level {
     if reply.command_status == Some(0)
-        && reply.service_status == Some(packets::INSUFFICIENT_PACKETS)
+        && reply.service_status == Some(general_status::INSUFFICIENT_PACKETS)
     {
         log::Level::Debug
     } else {

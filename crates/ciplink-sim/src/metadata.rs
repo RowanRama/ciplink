@@ -3,9 +3,6 @@
 
 use ciplink::reader::Reader;
 
-/// The language of configured Descriptions; another language has none.
-pub(crate) const LANGUAGE: u16 = 0x007F;
-
 /// What a Description request selects.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Selector {

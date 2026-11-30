@@ -33,22 +33,41 @@ pub fn extended_status_code(msg: &[u8], start: usize) -> Option<u16> {
 
 /// The [`ErrorKind`] of a CIP general status and its first extended status word.
 pub fn status_kind(status: u8, ext: Option<u16>) -> ErrorKind {
-    if status == 0xFF {
+    use crate::codes::extended_status::{
+        ADDRESS_OUT_OF_RANGE, BEYOND_END_OF_OBJECT, DATA_IN_USE, DIMENSIONS_CHANGED,
+        INVALID_SYMBOL_NAME, NO_PASSWORD_ISSUED, PRIVILEGE_FAILURE, SYMBOL_DOES_NOT_EXIST,
+        TYPE_MISMATCH, UPLOAD_DOWNLOAD_MODE, WRONG_DATA_TYPE,
+    };
+    use crate::codes::general_status::{
+        DEVICE_STATE_CONFLICT, GENERAL_ERROR, INVALID_ATTRIBUTE_VALUE, INVALID_IOI,
+        INVALID_PARAMETER, INVALID_VALUE, NOT_ENOUGH_DATA, OBJECT_DOES_NOT_EXIST,
+        OBJECT_STATE_CONFLICT, PATH_DESTINATION_UNKNOWN, PATH_SEGMENT_ERROR, PRIVILEGE_VIOLATION,
+        RESOURCE_UNAVAILABLE, SERVICE_NOT_SUPPORTED, TOO_MUCH_DATA,
+    };
+    if status == GENERAL_ERROR {
         return match ext {
-            Some(0x2104 | 0x2105 | 0x210B) => ErrorKind::NotFound,
-            Some(0x2107 | 0x2109 | 0x7) => ErrorKind::BadValue,
-            Some(0x2100..=0x2103) => ErrorKind::Access,
-            Some(0x2108 | 0x2106) => ErrorKind::Refused,
-            Some(0x210A) => ErrorKind::BadRequest,
+            Some(ADDRESS_OUT_OF_RANGE | BEYOND_END_OF_OBJECT | SYMBOL_DOES_NOT_EXIST) => {
+                ErrorKind::NotFound
+            }
+            Some(TYPE_MISMATCH | DIMENSIONS_CHANGED | WRONG_DATA_TYPE) => ErrorKind::BadValue,
+            Some(PRIVILEGE_FAILURE..=NO_PASSWORD_ISSUED) => ErrorKind::Access,
+            Some(UPLOAD_DOWNLOAD_MODE | DATA_IN_USE) => ErrorKind::Refused,
+            Some(INVALID_SYMBOL_NAME) => ErrorKind::BadRequest,
             _ => ErrorKind::Device,
         };
     }
     match status {
-        0x04 | 0x05 | 0x16 => ErrorKind::NotFound,
-        0x0F => ErrorKind::Access,
-        0x0C | 0x10 | 0x02 => ErrorKind::Refused,
-        0x03 | 0x09 | 0x13 | 0x15 | 0x20 => ErrorKind::BadValue,
-        0x08 | 0x26 => ErrorKind::BadRequest,
+        PATH_SEGMENT_ERROR | PATH_DESTINATION_UNKNOWN | OBJECT_DOES_NOT_EXIST => {
+            ErrorKind::NotFound
+        }
+        PRIVILEGE_VIOLATION => ErrorKind::Access,
+        OBJECT_STATE_CONFLICT | DEVICE_STATE_CONFLICT | RESOURCE_UNAVAILABLE => ErrorKind::Refused,
+        INVALID_VALUE
+        | INVALID_ATTRIBUTE_VALUE
+        | NOT_ENOUGH_DATA
+        | TOO_MUCH_DATA
+        | INVALID_PARAMETER => ErrorKind::BadValue,
+        SERVICE_NOT_SUPPORTED | INVALID_IOI => ErrorKind::BadRequest,
         _ => ErrorKind::Device,
     }
 }
