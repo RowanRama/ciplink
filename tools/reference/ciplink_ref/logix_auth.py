@@ -128,7 +128,7 @@ class LogixMetadataCredentials:
     Keep unwrapped keys out of logs. The credential alone cannot complete the
     handshake. The optional sealed bundle uses reversible obfuscation.
     RSA blinding is used because Python integer
-    operations are not constant-time.
+    operations are not constant-time. Tested against a Logix controller.
     """
 
     __slots__ = ("_certificate", "_n", "_e", "_d")
