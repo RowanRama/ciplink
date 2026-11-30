@@ -751,7 +751,7 @@ async fn audit_off_and_the_audit_thread_survives_any_error() {
     let (id, outbox) = h.session("op");
     h.write((id, &outbox), json!("SpeedSP"), json!(1)).await;
     let path = h.dir.path().join("missing/audit.log");
-    std::thread::sleep(Duration::from_millis(100));
+    wait_for(|| h.hub.shared.audit_errors.load(Ordering::Relaxed) == 1);
     assert!(!path.exists());
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     h.write((id, &outbox), json!("SpeedSP"), json!(2)).await;

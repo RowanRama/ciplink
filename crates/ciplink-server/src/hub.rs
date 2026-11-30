@@ -58,6 +58,8 @@ pub struct Outbox {
     notify: Notify,
     /// Client messages handed to the hub and not handled yet.
     pub inflight: AtomicUsize,
+    /// Their size in bytes.
+    pub inflight_bytes: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -207,6 +209,8 @@ pub struct Shared {
     pub write_rejects: AtomicU64,
     /// Buttons released by their watchdog.
     pub momentary_timeouts: AtomicU64,
+    /// Audit log lines that could not be written (and are lost).
+    pub audit_errors: AtomicU64,
 }
 
 impl Shared {
@@ -380,9 +384,10 @@ impl Hub {
         let (audit, audit_thread) = match config.audit_log.clone() {
             Some(path) => {
                 let (tx, rx) = std::sync::mpsc::channel::<String>();
+                let errors = Arc::clone(&shared);
                 let thread = std::thread::Builder::new()
                     .name("audit".into())
-                    .spawn(move || write_audit(&path, &rx))
+                    .spawn(move || write_audit(&path, &rx, &errors.audit_errors))
                     .ok();
                 (Some(tx), thread)
             }
@@ -446,6 +451,10 @@ impl Hub {
             Msg::Text(id, text) => {
                 if let Some(session) = self.sessions.get(&id) {
                     session.outbox.inflight.fetch_sub(1, Ordering::Relaxed);
+                    session
+                        .outbox
+                        .inflight_bytes
+                        .fetch_sub(text.len(), Ordering::Relaxed);
                 }
                 self.handle(id, &text);
             }
@@ -1119,17 +1128,17 @@ impl Hub {
         value: &Json,
         momentary: Option<&'static str>,
     ) -> (String, bool) {
-        let (qname, old, mut rejection) = self.check_write(token, name, value, momentary.is_some());
+        let (qname, old, mut checked) = self.check_write(token, name, value, momentary.is_some());
         // a release always goes out; other writes wait their turn behind the session's queued ones
         let release = momentary.is_some_and(|m| RELEASES.contains(&m));
         let max = self.shared.config.max_writes_per_session;
-        if rejection.is_none()
+        if checked.is_ok()
             && !release
             && self.sessions.get(&session).is_some_and(|s| s.writes >= max)
         {
-            rejection = Some(self.reject("too many writes queued", "busy"));
+            checked = Err(self.reject("too many writes queued", "busy"));
         }
-        let queued = rejection.is_none();
+        let queued = checked.is_ok();
         if queued {
             if let Some(s) = self.sessions.get_mut(&session) {
                 s.writes += 1;
@@ -1165,18 +1174,17 @@ impl Hub {
             }
             let _ = tx.send(Msg::WriteDone(Box::new(WriteDone { result, ..done_msg })));
         };
-        match rejection {
-            Some(result) => {
+        match checked {
+            Err(result) => {
                 done(result);
                 (qname, false)
             }
-            None => {
+            Ok(converted) => {
                 self.shared.writes.fetch_add(1, Ordering::Relaxed);
                 let (plc, tag) = qname.split_once('/').unwrap_or_default();
-                match (self.worker(plc), from_json(value)) {
-                    (Some(worker), Some(value)) => worker.write(tag, value, Box::new(done)),
-                    (None, _) => done(WriteResult::failed("unknown PLC", "bad_request")),
-                    (_, None) => done(WriteResult::failed("null is not a value", "bad_value")),
+                match self.worker(plc) {
+                    Some(worker) => worker.write(tag, converted, Box::new(done)),
+                    None => done(WriteResult::failed("unknown PLC", "bad_request")),
                 }
                 (qname, true)
             }
@@ -1189,14 +1197,14 @@ impl Hub {
         name: &Json,
         value: &Json,
         momentary: bool,
-    ) -> (String, Json, Option<WriteResult>) {
+    ) -> (String, Json, Result<ciplink::Value, WriteResult>) {
         let (plc, sent, tag) = match self.qualify(name) {
             Ok(q) => q,
             Err(err) => {
                 return (
                     py_str(name),
                     Json::Null,
-                    Some(self.reject(&err, "bad_request")),
+                    Err(self.reject(&err, "bad_request")),
                 );
             }
         };
@@ -1205,7 +1213,7 @@ impl Hub {
             return (
                 qname,
                 Json::Null,
-                Some(self.reject("missing value", "bad_request")),
+                Err(self.reject("missing value", "bad_request")),
             );
         }
         if sent.contains('{') {
@@ -1213,7 +1221,7 @@ impl Hub {
             return (
                 qname,
                 Json::Null,
-                Some(self.reject("element counts are not allowed in writes", "bad_request")),
+                Err(self.reject("element counts are not allowed in writes", "bad_request")),
             );
         }
         let worker = self.worker(&plc);
@@ -1226,44 +1234,36 @@ impl Hub {
             return (
                 qname,
                 old,
-                Some(self.reject("write an element of the array", "bad_request")),
+                Err(self.reject("write an element of the array", "bad_request")),
             );
         }
         if momentary && type_info.type_.as_deref().is_some_and(|t| t != "BOOL") {
             return (
                 qname,
                 old,
-                Some(self.reject("momentary needs a BOOL tag or a bit", "bad_request")),
+                Err(self.reject("momentary needs a BOOL tag or a bit", "bad_request")),
             );
         }
         if !Self::allowed(token, &[&format!("{plc}/{sent}"), &qname]) {
-            return (qname, old, Some(self.reject("not allowed", "not_allowed")));
+            return (qname, old, Err(self.reject("not allowed", "not_allowed")));
         }
         let rule = self.shared.rules.effective(&plc, &tag);
         if !truthy(rule.get("writable")) {
-            return (
-                qname,
-                old,
-                Some(self.reject("not writable", "not_writable")),
-            );
+            return (qname, old, Err(self.reject("not writable", "not_writable")));
         }
         let bound = |key: &str| rule.get(key).and_then(Json::as_f64);
         if !in_range(value, bound("min"), bound("max")) {
-            return (
-                qname,
-                old,
-                Some(self.reject("out of range", "out_of_range")),
-            );
+            return (qname, old, Err(self.reject("out of range", "out_of_range")));
         }
-        if from_json(value).is_none() {
+        match from_json(value) {
+            Some(converted) => (qname, old, Ok(converted)),
             // a null inside a list or struct ([null], {"x": null}) has no PLC value
-            return (
+            None => (
                 qname,
                 old,
-                Some(self.reject("null is not a value", "bad_value")),
-            );
+                Err(self.reject("null is not a value", "bad_value")),
+            ),
         }
-        (qname, old, None)
     }
 
     /// A write, press or release from a client; `momentary` is press or release.
@@ -1412,8 +1412,8 @@ fn py_value_repr(value: &Json) -> String {
 }
 
 /// The audit thread: appends the queued lines, so a slow disk never blocks the hub. The file stays open; after an
-/// error it is opened again for the next line.
-fn write_audit(path: &Path, rx: &std::sync::mpsc::Receiver<String>) {
+/// error it is opened again for the next line, and `errors` counts the lost one.
+fn write_audit(path: &Path, rx: &std::sync::mpsc::Receiver<String>, errors: &AtomicU64) {
     use std::io::Write as _;
     let mut file: Option<std::fs::File> = None;
     while let Ok(mut line) = rx.recv() {
@@ -1432,6 +1432,7 @@ fn write_audit(path: &Path, rx: &std::sync::mpsc::Receiver<String>) {
         };
         if let Err(err) = result {
             log::warn!("cannot write {}: {err}", path.display());
+            errors.fetch_add(1, Ordering::Relaxed);
             file = None;
         }
     }

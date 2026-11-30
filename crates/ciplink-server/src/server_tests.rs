@@ -545,9 +545,10 @@ async fn write_checks_readback_and_audit() {
         json!([
             stats["writes"],
             stats["write_rejects"],
-            stats["momentary_timeouts"]
+            stats["momentary_timeouts"],
+            stats["audit_errors"]
         ]),
-        json!([2, 4, 0])
+        json!([2, 4, 0, 0])
     );
 }
 
@@ -1537,7 +1538,7 @@ async fn no_hello_in_time_closes_1008() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_client_is_dropped_and_its_subscriptions_released() {
     let server = Make {
-        server: "grace_s = 0\nidle_timeout_ms = 300",
+        server: "grace_s = 0\nidle_timeout_ms = 2000",
         ..make()
     }
     .start(|f| f["PLC1"].lock().set("A", Value::DInt(1)));
@@ -1635,6 +1636,26 @@ async fn a_client_flooding_a_busy_hub_is_closed_1008() {
     ws.send(json!({"op": "sub", "id": 1, "tags": ["A"]})).await;
     for _ in 0..crate::server::MAX_INFLIGHT + 10 {
         if !ws.try_send_text(r#"{"op": "unsub", "id": 9}"#).await {
+            break;
+        }
+    }
+    assert_eq!(ws.recv().await, Err(Closed::Code(1008)));
+    drop(held);
+    server.wait_get("/stats", |s| s["sessions"] == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_flooding_a_busy_hub_with_big_messages_is_closed_1008() {
+    let server = make().start(|_| {});
+    let worker = server.worker("PLC1");
+    let mut ws = server.ws().await;
+    ws.hello("view").await;
+    let held = worker.hold_lock();
+    ws.send(json!({"op": "sub", "id": 1, "tags": ["A"]})).await;
+    // far fewer messages than MAX_INFLIGHT, but more bytes than MAX_INFLIGHT_BYTES
+    let big = format!("\"{}\"", "x".repeat(crate::server::MAX_MESSAGE_BYTES - 10));
+    for _ in 0..crate::server::MAX_INFLIGHT_BYTES / crate::server::MAX_MESSAGE_BYTES + 2 {
+        if !ws.try_send_text(&big).await {
             break;
         }
     }

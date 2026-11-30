@@ -169,8 +169,8 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
     parse_config(&data, base).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-const TOP_KEYS: [&str; 4] = ["server", "plc", "token", "decorator"];
-const SERVER_KEYS: [&str; 20] = [
+const TOP_KEYS: &[&str] = &["server", "plc", "token", "decorator"];
+const SERVER_KEYS: &[&str] = &[
     "host",
     "port",
     "cycle_ms",
@@ -192,7 +192,7 @@ const SERVER_KEYS: [&str; 20] = [
     "tls_key",
     "stats_token",
 ];
-const PLC_KEYS: [&str; 11] = [
+const PLC_KEYS: &[&str] = &[
     "path",
     "protocol",
     "tls_fingerprint",
@@ -205,7 +205,7 @@ const PLC_KEYS: [&str; 11] = [
     "map_file",
     "modbus",
 ];
-const TOKEN_KEYS: [&str; 2] = ["secret", "write"];
+const TOKEN_KEYS: &[&str] = &["secret", "write"];
 
 /// An error naming the first key of `table` not in `known`; `where_` is the table's name with its dot.
 fn known_keys(table: &Map<String, Json>, known: &[&str], where_: &str) -> Result<(), String> {
@@ -225,13 +225,13 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
     };
     let empty = Map::new();
     if let Some(top) = data.as_object() {
-        known_keys(top, &TOP_KEYS, "")?;
+        known_keys(top, TOP_KEYS, "")?;
     }
     let server = data
         .get("server")
         .and_then(Json::as_object)
         .unwrap_or(&empty);
-    known_keys(server, &SERVER_KEYS, "server.")?;
+    known_keys(server, SERVER_KEYS, "server.")?;
     let defaults = Config::default();
     let int = |key: &str, default: u64| -> Result<u64, String> {
         match server.get(key) {
@@ -308,7 +308,7 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
         let plc = plc
             .as_object()
             .ok_or_else(|| format!("{where_} must be a table"))?;
-        known_keys(plc, &PLC_KEYS, &format!("{where_}."))?;
+        known_keys(plc, PLC_KEYS, &format!("{where_}."))?;
         let path = plc
             .get("path")
             .and_then(Json::as_str)
@@ -382,7 +382,7 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
         let token = token
             .as_object()
             .ok_or_else(|| format!("token.{name} must be a table"))?;
-        known_keys(token, &TOKEN_KEYS, &format!("token.{name}."))?;
+        known_keys(token, TOKEN_KEYS, &format!("token.{name}."))?;
         let secret = token
             .get("secret")
             .and_then(Json::as_str)

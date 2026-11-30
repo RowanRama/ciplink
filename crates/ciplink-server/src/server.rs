@@ -82,6 +82,7 @@ pub(crate) fn build(
         writes: AtomicU64::new(0),
         write_rejects: AtomicU64::new(0),
         momentary_timeouts: AtomicU64::new(0),
+        audit_errors: AtomicU64::new(0),
     }))
 }
 
@@ -433,6 +434,7 @@ async fn stats(State(state): State<AppState>, headers: HeaderMap) -> Response {
         "writes": shared.writes.load(Ordering::Relaxed),
         "write_rejects": shared.write_rejects.load(Ordering::Relaxed),
         "momentary_timeouts": shared.momentary_timeouts.load(Ordering::Relaxed),
+        "audit_errors": shared.audit_errors.load(Ordering::Relaxed),
         "plcs": plcs,
     }))
     .into_response()
@@ -489,6 +491,8 @@ async fn tags(
 pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
 /// Client messages of one connection the hub may have queued; one more closes the connection with 1008.
 pub const MAX_INFLIGHT: usize = 256;
+/// Their total size: one more byte closes the connection with 1008.
+pub const MAX_INFLIGHT_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
 
 /// Completes once the server is closing.
 async fn closed(mut closing: watch::Receiver<bool>) {
@@ -635,7 +639,10 @@ async fn session(socket: WebSocket, state: AppState) {
                 heard = tokio::time::Instant::now();
                 match message {
                     Some(Ok(Message::Text(text))) => {
-                        if outbox.inflight.fetch_add(1, Ordering::Relaxed) >= MAX_INFLIGHT {
+                        let bytes = outbox.inflight_bytes.fetch_add(text.len(), Ordering::Relaxed);
+                        if outbox.inflight.fetch_add(1, Ordering::Relaxed) >= MAX_INFLIGHT
+                            || bytes + text.len() > MAX_INFLIGHT_BYTES
+                        {
                             outbox.close(1008, "too many requests");
                             break;
                         }
@@ -657,9 +664,9 @@ async fn session(socket: WebSocket, state: AppState) {
         }
     }
     let _ = state.tx.send(Msg::Close(id));
-    if !sender_done && (*state.closing.borrow() || outbox.closing()) {
-        // the sender sends the close frame; reading on until the client answers it (dropping what it still sends)
-        // lets the client see the code, where closing with unread data would reset the connection
+    if *state.closing.borrow() || outbox.closing() {
+        // the sender sends the close frame (or has sent it); reading on until the client answers it (dropping what
+        // it still sends) lets the client see the code, where closing with unread data would reset the connection
         let answered = async {
             while let Some(Ok(message)) = stream.next().await {
                 if matches!(message, Message::Close(_)) {
@@ -667,8 +674,14 @@ async fn session(socket: WebSocket, state: AppState) {
                 }
             }
         };
-        let _ =
-            tokio::time::timeout(send_timeout, async { tokio::join!(&mut sender, answered) }).await;
+        let _ = tokio::time::timeout(send_timeout, async {
+            if sender_done {
+                answered.await;
+            } else {
+                let _ = tokio::join!(&mut sender, answered);
+            }
+        })
+        .await;
     }
     sender.abort();
 }

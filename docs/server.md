@@ -174,8 +174,9 @@ An `s7plus` PLC serves its data blocks and I/Q/M tags by their TIA names (`Line2
 tags have no descriptions, and the read planner is not used for it (reads are batched by the PLC's item limit).
 
 The config is checked at startup, and a mistake stops the server with a message naming it: an unknown key in
-`[server]`, `[plc.X]` or `[token.X]` (a typo would otherwise be silently ignored), an empty token secret, two
-tokens with the same secret, a zero `cycle_ms`, `momentary_timeout_ms` or limit, or a negative `grace_s`.
+`[server]`, `[plc.X]` or `[token.X]` or an unknown top-level table such as `[plcs.X]` (a typo would otherwise be
+silently ignored), an empty token secret, two tokens with the same secret, a zero `cycle_ms`,
+`momentary_timeout_ms` or limit, or a negative `grace_s`.
 
 Relative file paths are relative to the config file. A complete example is
 the Test Bench example of [ciplink-tagserver](https://github.com/RowanRama/ciplink-tagserver/tree/main/examples/bench).
@@ -328,7 +329,8 @@ cycle, and a flood of writes never stops the polling), then reads the written ta
 connected fails at once with `refused`; a connection lost during the write gives `comm`. Writes are never
 retried. Every attempt, allowed or not, is one JSON line in `audit_log` (`time`, `token`, `tag`, `old`,
 `value`, `ok`, `error`, `kind`, and `momentary` for buttons), written by a background thread that keeps the
-file open: rotate it by copying and truncating it, or move it and restart the server.
+file open: rotate it by copying and truncating it, or move it and restart the server. A line that cannot be
+written is lost and counted in `/stats` `audit_errors`.
 
 ## Momentary buttons
 
@@ -476,7 +478,7 @@ The server is meant to face a plant network, so one client cannot take it over:
 | client not heard from (the server pings every third of it; a pong counts) | `idle_timeout_ms` | closed with **1001**, its subscriptions released and buttons let go |
 | client does not take a message (it stopped reading) | `send_timeout_ms` | dropped, as above |
 | message or frame over 1 MiB | | closed |
-| more than 256 messages waiting for the server, or 1000 replies waiting for the client | | closed with **1008** |
+| more than 256 messages or 4 MiB waiting for the server, or 1000 replies waiting for the client | | closed with **1008** |
 | WebSockets open at once | `max_sessions` | `/ws` answers **503** |
 | subscriptions per connection, tags per subscription | `max_subs_per_session`, `max_tags_per_sub` | an `error` reply |
 | writes waiting for the PLC per connection | `max_writes_per_session` | the ack has kind `busy` |
@@ -487,9 +489,9 @@ The server is meant to face a plant network, so one client cannot take it over:
   while every PLC is connected and **503** otherwise (same body), so a load balancer or monitor can use it. It
   needs no token.
 - `GET /stats`: with `stats_token` set in `[server]`, only with `Authorization: Bearer <stats_token>` (else 401);
-  open without it. `sessions`, `writes`, `write_rejects`, `momentary_timeouts`, and per PLC `reads_per_cycle`,
-  `tags_per_cycle`, `last_cycle_ms`, `cycle_ms`, `overruns`, `subscriptions`, `tier1`, `tier2`, `tier3`,
-  `group_fallbacks` and `groups`.
+  open without it. `sessions`, `writes`, `write_rejects`, `momentary_timeouts`, `audit_errors`, and per PLC
+  `reads_per_cycle`, `tags_per_cycle`, `last_cycle_ms`, `cycle_ms`, `overruns`, `subscriptions`, `tier1`,
+  `tier2`, `tier3`, `group_fallbacks` and `groups`.
 - `GET /tags?plc=NAME` with `Authorization: Bearer <secret>`: `{plc, state, version, tags: [{name, type,
   dims?, aoi_readable?}], types: {UDT: {members: {m: {type, dims?}}}}, rules, groups, decorators, udt,
   tag_settings}` (`tag_settings` is the PLC's `[plc.P.tags]` table). Strings show as type
