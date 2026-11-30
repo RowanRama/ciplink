@@ -38,6 +38,12 @@
   Python code; the names, import paths and values are unchanged. `get_extended_status` of a truncated reply now
   returns None instead of raising, so `generic_message` of an error reply with a truncated extended status now
   returns a Tag whose error is the general status text (it used to raise). See [Python API](api-python.md#lookup-tables-and-low-level-modules).
+- :recycle: tag server: the hub is split into a protocol-neutral tag service (subscriptions, writes, momentary
+  buttons, page learning, the audit log) and the WebSocket protocol on top of it, so more northbound protocols can
+  be added; connection states, qualities and error kinds are enums inside the server, tag paths have one parser.
+  No change to the WebSocket protocol, the HTTP endpoints, the limits, the audit log or `pages.json`. Rust: the
+  `ciplink_server::hub` module is replaced by `tagservice` (`TagService`, `Sink`) and `ws`.
+  See [The tag server](server.md).
 - :fire: Python: removed the internal modules `ciplink.socket_` (the Rust core does the transport; nothing used
   it), `ciplink._logix_bundle_codec` and `ciplink._logix_metadata_bundle` (the bundle is sealed into the core).
   They were importable but never documented. `examples/bundle_logix_metadata.py` runs against the reference

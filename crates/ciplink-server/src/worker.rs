@@ -63,7 +63,7 @@ trait FakeTime: Send + Sync {
     fn wait(&self, shared: &Shared, seconds: f64) -> bool;
 }
 
-/// What a worker tells the hub, from its thread.
+/// What a worker tells the tag service, from its thread.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Changed cache entries of the PLC's tags.
@@ -210,7 +210,7 @@ struct Inner {
     new_tier2: HashSet<String>,
     /// tag -> the latest entry
     cache: HashMap<String, Entry>,
-    /// tag -> the entry last given to the hub (deadband reference)
+    /// tag -> the entry last given to the tag service (deadband reference)
     published: HashMap<String, Entry>,
     /// tag -> clock time to ask for it again; skipped until then
     missing: HashMap<String, f64>,
@@ -256,7 +256,7 @@ struct Shared {
     hooks: Mutex<Hooks>,
 }
 
-/// The poller of one PLC; methods are called from the hub, the thread does the I/O.
+/// The poller of one PLC; methods are called from the tag service, the thread does the I/O.
 pub struct PlcWorker {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -508,7 +508,7 @@ impl PlcWorker {
     }
 }
 
-/// Test hooks for the hub's tests, which drive a worker without its thread (as the Python tests' fake worker).
+/// Test hooks for the tag service's tests, which drive a worker without its thread (as the Python tests' fake worker).
 #[cfg(test)]
 impl PlcWorker {
     /// Tag -> tier.
@@ -542,7 +542,7 @@ impl PlcWorker {
         self.shared.run_writes(plc)
     }
 
-    /// Holds the worker's lock until dropped: the hub stalls at its next subscription.
+    /// Holds the worker's lock until dropped: the service stalls at its next subscription.
     pub(crate) fn hold_lock(&self) -> impl Sized + '_ {
         lock(&self.shared.inner)
     }
@@ -1132,7 +1132,7 @@ impl Shared {
         Ok(())
     }
 
-    /// Reads the controller descriptions of tags that entered tiers, in one call, and tells the hub.
+    /// Reads the controller descriptions of tags that entered tiers, in one call, and tells the tag service.
     fn describe(&self, plc: &mut dyn Plc) {
         let mut tags: Vec<String> = {
             let mut inner = lock(&self.inner);
