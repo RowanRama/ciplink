@@ -30,9 +30,9 @@ const DEFAULT_LIMIT: usize = 100;
 const MAX_WRITE_BYTES: usize = 60_000;
 /// At most one browse caused by item errors per this long (a browse of a mid-size program takes seconds).
 const ERROR_BROWSE_INTERVAL: Duration = Duration::from_secs(60);
-/// Resolved names kept at most; the cache starts over when full (a program has about 20,000 symbols, but indexed
-/// names are unbounded).
-const RESOLVED_CAP: usize = 10_000;
+/// Resolved names kept at most; the cache starts over when full. Well above a large program's symbol count (about
+/// 20,000), so a client polling every symbol still hits, while indexed names stay bounded.
+const RESOLVED_CAP: usize = 100_000;
 
 /// Options of an [`S7PlusDriver`]: start from [`S7PlusOptions::default`] and change what differs, with the
 /// `with_*` builders or by setting the fields.
@@ -315,8 +315,10 @@ pub(crate) struct S7Plus {
     /// A write saw a CRC / LID error: browse before the next request.
     stale: bool,
     last_error_browse: Option<Instant>,
-    /// Names resolved with the current tree (misses are not kept), at most `RESOLVED_CAP`.
+    /// Names resolved with the current tree (misses are not kept), at most `resolved_cap`.
     resolved: HashMap<String, Address>,
+    /// `RESOLVED_CAP` (smaller in tests).
+    resolved_cap: usize,
     max_read: usize,
     max_write: usize,
     info: CpuInfo,
@@ -324,6 +326,30 @@ pub(crate) struct S7Plus {
 }
 
 impl S7Plus {
+    fn new(host: String, port: u16, options: S7PlusOptions, pin: Option<Fingerprint>) -> Self {
+        S7Plus {
+            host,
+            port,
+            options,
+            pin,
+            link: None,
+            up: Arc::new(AtomicBool::new(false)),
+            session_version: None,
+            browsed_version: None,
+            checked: false,
+            tree: None,
+            tree_generation: 0,
+            stale: false,
+            last_error_browse: None,
+            resolved: HashMap::new(),
+            resolved_cap: RESOLVED_CAP,
+            max_read: DEFAULT_LIMIT,
+            max_write: DEFAULT_LIMIT,
+            info: CpuInfo::default(),
+            fingerprint: Arc::new(Mutex::new(None)),
+        }
+    }
+
     fn set_link(&mut self, link: Option<Link>) {
         self.up.store(link.is_some(), Ordering::SeqCst);
         self.link = link;
@@ -501,7 +527,7 @@ impl S7Plus {
             return Ok(cached.clone());
         }
         let resolved = tree.resolve(name)?;
-        if self.resolved.len() >= RESOLVED_CAP {
+        if self.resolved.len() >= self.resolved_cap {
             self.resolved.clear();
         }
         self.resolved.insert(name.to_string(), resolved.clone());
@@ -897,28 +923,9 @@ impl S7PlusDriver {
             .as_deref()
             .map(tls::parse_fingerprint)
             .transpose()?;
-        let up = Arc::new(AtomicBool::new(false));
-        let fingerprint: SeenFingerprint = Arc::new(Mutex::new(None));
-        let state = S7Plus {
-            host: host.clone(),
-            port,
-            options,
-            pin,
-            link: None,
-            up: Arc::clone(&up),
-            session_version: None,
-            browsed_version: None,
-            checked: false,
-            tree: None,
-            tree_generation: 0,
-            stale: false,
-            last_error_browse: None,
-            resolved: HashMap::new(),
-            max_read: DEFAULT_LIMIT,
-            max_write: DEFAULT_LIMIT,
-            info: CpuInfo::default(),
-            fingerprint: Arc::clone(&fingerprint),
-        };
+        let state = S7Plus::new(host.clone(), port, options, pin);
+        let up = Arc::clone(&state.up);
+        let fingerprint = Arc::clone(&state.fingerprint);
         Ok(S7PlusDriver {
             session: Session::new(state, session),
             up,
@@ -1143,6 +1150,30 @@ mod tests {
             S7PlusDriver::new("127.0.0.1", options),
             Err(Error::Request { .. })
         ));
+    }
+
+    #[test]
+    fn a_reply_item_number_outside_the_request_is_a_comm_error() {
+        let mut state = S7Plus::new("plc".into(), DEFAULT_PORT, S7PlusOptions::default(), None);
+        assert_eq!(state.reply_index(3, 1).expect("first"), 0);
+        assert_eq!(state.reply_index(3, 3).expect("last"), 2);
+        for n in [0, 4] {
+            assert!(matches!(state.reply_index(3, n), Err(Error::Comm(_))));
+        }
+    }
+
+    #[test]
+    fn the_resolved_cache_starts_over_when_full() {
+        let tree = crate::s7plus::browse::tests::sample_tree();
+        let mut state = S7Plus::new("plc".into(), DEFAULT_PORT, S7PlusOptions::default(), None);
+        state.resolved_cap = 3;
+        for i in 1..=10 {
+            state
+                .resolve(&tree, &format!("Line1.Items[{i}]"))
+                .expect("item");
+            assert!(state.resolved.len() <= 3);
+        }
+        assert!(state.resolved.contains_key("Line1.Items[10]"));
     }
 
     #[test]

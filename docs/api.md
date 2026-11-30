@@ -301,7 +301,7 @@ their own: `ciplink_s7plus_new` in C, `ciplink::S7Plus` in C++ and `S7PlusDriver
 session core as the Logix driver, so everything above applies: one handle shared by threads, merged reads (at most
 the PLC's limit, usually 100 items, per request), async calls, subscriptions, connection events, reconnect and
 keep-alive (every 15 s by default). Tag names are TIA style: `Line1.Conveyor.Speed`, `Line1.Items[3]`, and PLC
-tags of the I, Q and M areas by their bare name (`StartButton`). Tag comments are not read, and the CIP-only calls
+tags of the I, Q and M areas by their bare name (`StartButton`). Only data block comments are read (the `description` of a data block in `tags`); member comments are not. The CIP-only calls
 (generic messages, device browsing, trends, PLC time, connection size) return `CIPLINK_STATUS_UNSUPPORTED`.
 
 Options (C keys; C# properties of `S7PlusOptions` in brackets):

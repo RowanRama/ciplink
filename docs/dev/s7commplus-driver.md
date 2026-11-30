@@ -324,7 +324,8 @@ pub struct S7Tag {
 #[derive(Clone, Debug, PartialEq)]
 pub struct S7Type {
     /// The type-info name (attribute 233) when the PLC gives one, else "DTL", "IEC_TIMER" ... for known system
-    /// types, else the type RID as "0x91000005". The PLC does not send UDT names.
+    /// types, else the type RID as "0x91000005". The PLC does not send UDT names. (Superseded: UDT names now come
+    /// from the block list, see "Finishing the simulator-testable gaps".)
     pub name: String,
     pub rid: u32,
     pub interface_timestamp: u64,      // attribute 529
@@ -370,8 +371,8 @@ appended for a whole array), `error`.
 
 Browse, all three requests as captured:
 
-1. Explore RID 3 with the DB class filter and attribute 233 (spec 13.2, DB-only variant). Keep objects of class
-   2574; the DB number is RID − 0x8A0E0000. Ignore class 4600 and everything else.
+1. Explore RID 3 with the DB class filter and attribute 233 (spec 13.2, DB-only variant; superseded by the full
+   block list, see "Finishing the simulator-testable gaps"). Keep objects of class 2574; the DB number is RID − 0x8A0E0000. Ignore class 4600 and everything else.
 2. GetMultiVariables of LID 1 for every DB (area 0x8A0E0000 + n, sub-area 2550, CRC 0), in batches of `max_read`.
    Each value is the DB's type RID. A DB with an item error (load-memory-only DBs) is left out.
 3. Explore RID 537, children, no attributes (spec 13.4). Parse every class-511 object into a `TypeInfo`: RID,
@@ -827,14 +828,17 @@ Done after the bench run, from the spec only and tested against the simulator (n
   `descriptions()` for the DB's own name). Member comments stay out of scope (spec 14.3: dictionaries needed).
 - **UDT names: a guess, guarded.** The block list has PLC data type objects (class 3932, RID 0x89FD0000 + n,
   attribute 233 = name). The spec does **not** say that n is the number of the type RID 0x9100nnnn (or its DB-form
-  variants 0x91FD/FE/FFnnnn); the driver assumes it, and uses a name only when it is unambiguous: exactly one
-  UDT object for n, a type-info object 0x9100nnnn exists and has no name of its own, no other UDT object has the
-  same name (case-insensitive), and the name is not a system type's (`DTL`, `IEC_TIMER`) or an RID-style name.
-  Anything else keeps today's RID naming (`0x91000005`). Bench check to add: compare the guessed names with TIA
+  variants 0x91FD/FE/FFnnnn); the driver assumes it, all or nothing: the names are used only if every UDT object
+  has its own n and a type-info object 0x9100nnnn without a name of its own (a mapping shifted by one fails this
+  at its ends); otherwise every UDT keeps today's RID naming (`0x91000005`). Then a single name is skipped (RID
+  name) when another UDT object has the same name (case-insensitive) or it is a system type's (`DTL`,
+  `IEC_TIMER`) or an RID-style name. `data_types` keys a UDT by its struct form when a DB-form variant
+  (a DB declared with the UDT) has the same name. Bench check to add: compare the guessed names with TIA
   on a program with several UDTs. The simulator numbers its UDTs that way (0x9100_0001 + i, 0x89FD_0001 + i).
 - **Robustness.** Reply item numbers are mapped with a checked lookup (a reply naming an item that was not
   requested drops the link with a CommError instead of panicking); the resolved-name cache keeps only hits and
-  starts over at 10,000 names. The tree signature (and so `tags_version`) includes UDT names and DB comments.
+  starts over at 100,000 names (well above a large program's ~20,000 symbols). The tree signature (and so
+  `tags_version`) includes UDT names and DB comments.
 - **API.** `S7Tag`, `S7Type`, `S7Symbol`, `CpuInfo`, `S7PlusOptions` are `#[non_exhaustive]`; options have
   `with_*` builders. Softdatatype codes are named constants (`types::sdt`). `tags_version()` is in every
   binding.

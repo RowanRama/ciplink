@@ -68,6 +68,8 @@ pub mod ids {
     /// A PLC data type (UDT) in the block list; its RID is `UDT_OBJECT_BASE` + n.
     pub const CLASS_UDT: u32 = 3932;
     pub const UDT_OBJECT_BASE: u32 = 0x89FD_0000;
+    /// Type RIDs of a PLC data type n: its struct form (0x9100nnnn) and DB-form variants, each + n (spec 13.5).
+    pub const UDT_RID_FORMS: [u32; 4] = [0x9100_0000, 0x91FD_0000, 0x91FE_0000, 0x91FF_0000];
     pub const ATTR_BLOCK_NUMBER: u32 = 2521;
     pub const ATTR_COMMENT: u32 = 4288;
     pub const CLASS_TYPE_INFO: u32 = 511;
@@ -588,7 +590,8 @@ impl Explore {
         )
     }
 
-    /// The DB-only Explore of the PLC program (spec 13.2): filter "instance of class 2574", attribute 233.
+    /// The DB-only Explore of the PLC program (spec 13.2): filter "instance of class 2574", attribute 233. Not
+    /// used by the driver (it browses `block_list`); kept to pin the spec's request bytes and the simulator's filter.
     pub fn data_blocks() -> Self {
         let element = |id, v| (id, v);
         let filter = Scalar::Struct(Box::new(super::codec::Struct::Normal {

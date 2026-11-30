@@ -112,12 +112,22 @@ impl Plc for S7PlusPlc {
         true
     }
 
-    /// The block comment of a data block named exactly; None for everything else (member comments are not read).
+    /// The block comment of a data block's own name (as the driver matches it: quotes stripped, any case); None
+    /// for everything else (member comments are not read).
     fn descriptions(&mut self, tags: &[&str]) -> Result<Vec<Option<String>>, String> {
         let top = self.driver.tags();
         Ok(tags
             .iter()
-            .map(|t| top.get(*t).and_then(|tag| tag.description.clone()))
+            .map(|t| {
+                let t = t.trim_matches('"');
+                top.get(t)
+                    .or_else(|| {
+                        top.iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(t))
+                            .map(|(_, tag)| tag)
+                    })
+                    .and_then(|tag| tag.description.clone())
+            })
             .collect())
     }
 }
@@ -158,8 +168,14 @@ mod tests {
         plc.open().unwrap();
         assert!(plc.describes());
         assert_eq!(
-            plc.descriptions(&["Line1", "Line1.Speed", "Mode"]).unwrap(),
-            vec![Some("Line one".to_owned()), None, None]
+            plc.descriptions(&["Line1", "\"line1\"", "Line1.Speed", "Mode"])
+                .unwrap(),
+            vec![
+                Some("Line one".to_owned()),
+                Some("Line one".to_owned()),
+                None,
+                None
+            ]
         );
         assert_eq!(plc.connection_size(), 0);
 

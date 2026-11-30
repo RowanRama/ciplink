@@ -104,8 +104,8 @@ request that needs it). Then, without further I/O:
 
 - `tags` holds the data blocks and the I, Q and M PLC tags, `data_types` the structure types they use. A data
   block's comment is its tag's `description` (None without one; member comments are not read). A PLC data type
-  (UDT) has its TIA name, taken from the PLC's block list; a type the driver cannot match to a name for sure
-  keeps its type ID (`0x91000005`), as do STRUCT members and FB interfaces;
+  (UDT) has its TIA name, taken from the PLC's block list; if any of the list's UDTs cannot be matched to a type
+  for sure, all UDTs keep their type IDs (`0x91000005`), as do STRUCT members and FB interfaces;
 - `tag_list()` is the flat list an HMI tag browser shows: every member of every structure, elementary arrays as
   one entry, with type, dimensions, access path, CRC and the HMI flags (visible, accessible, read-only);
 - `get_tag_info(name)` resolves one name the same way.

@@ -10,9 +10,6 @@ use super::pdu::{ItemAddress, Object, VarType, ids};
 use super::types::{S7Kind, S7Symbol, S7Tag, S7Type, sdt, softdatatype_name, system_type_name};
 use crate::{ErrorKind, TagError};
 
-/// Struct-form type RIDs of PLC data types: this + n (spec 13.5).
-const UDT_RID_BASE: u32 = 0x9100_0000;
-
 /// The fixed type RIDs of the I, Q and M areas (spec 13.3), with their access areas.
 pub(crate) const AREAS: [(u32, u32); 3] = [
     (ids::AREA_I, 0x9001_0000),
@@ -631,9 +628,10 @@ impl SymbolTree {
 
     /// Takes the DB comments and the PLC data type names from the block list (spec 13.2). A UDT object has RID
     /// 0x89FD0000 + n; that n is also the number of its type RID 0x9100nnnn is an assumption the spec does not
-    /// confirm, so a name is only used when it is unambiguous: one object for n, a type 0x9100nnnn that has no
-    /// name of its own, and a name no other UDT object or system type has. Every other type keeps its RID
-    /// name (`0x91000005`).
+    /// confirm, so the names are used all or nothing: only if every UDT object has its own n and a type
+    /// 0x9100nnnn without a name of its own (a shifted mapping fails that at its ends). Then a name is skipped
+    /// only if another UDT object or a system type has it. Otherwise every type keeps its RID name
+    /// (`0x91000005`).
     pub fn name_blocks(&mut self, objects: &[Object]) {
         let mut udts: Vec<(u32, String)> = Vec::new();
         for o in objects {
@@ -654,24 +652,32 @@ impl SymbolTree {
             });
         }
         self.udt_names.clear();
+        let mapped = udts.iter().all(|(n, _)| {
+            udts.iter().filter(|(m, _)| m == n).count() == 1
+                && self
+                    .types
+                    .get(&(ids::UDT_RID_FORMS[0] + n))
+                    .is_some_and(|t| t.name.is_empty())
+        });
+        if !mapped {
+            log::debug!(
+                "S7comm-plus: UDT objects do not map onto type RIDs; UDTs keep their RID names"
+            );
+            return;
+        }
         for (n, name) in &udts {
-            let unique = udts.iter().filter(|(m, _)| m == n).count() == 1
-                && udts
-                    .iter()
-                    .filter(|(_, other)| other.eq_ignore_ascii_case(name))
-                    .count()
-                    == 1;
-            let unnamed_type = self
-                .types
-                .get(&(UDT_RID_BASE + n))
-                .is_some_and(|t| t.name.is_empty());
+            let shared = udts
+                .iter()
+                .filter(|(_, other)| other.eq_ignore_ascii_case(name))
+                .count()
+                > 1;
             let taken = matches!(name.to_ascii_uppercase().as_str(), "DTL" | "IEC_TIMER")
                 || name.starts_with("0x")
                 || self
                     .types
                     .values()
                     .any(|t| t.name.eq_ignore_ascii_case(name));
-            if !name.is_empty() && unique && unnamed_type && !taken {
+            if !name.is_empty() && !shared && !taken {
                 self.udt_names.insert(*n, name.clone());
             }
         }
@@ -829,7 +835,7 @@ impl SymbolTree {
         {
             return Some(t.name.clone());
         }
-        if matches!(rid >> 16, 0x9100 | 0x91FD | 0x91FE | 0x91FF) {
+        if ids::UDT_RID_FORMS.contains(&(rid & 0xFFFF_0000)) {
             return self.udt_names.get(&(rid & 0xFFFF)).cloned();
         }
         None
@@ -946,18 +952,26 @@ impl SymbolTree {
                 }
             }
         }
-        let mut out = IndexMap::new();
+        let mut out: IndexMap<String, S7Type> = IndexMap::new();
         for rid in order {
             let t = &self.types[&rid];
+            let name = self.type_name_of(rid);
+            // a UDT's struct form and its DB-form variants share a name: keep the struct form, else the first
+            if out.get(&name).is_some_and(|e| {
+                e.rid & 0xFFFF_0000 == ids::UDT_RID_FORMS[0]
+                    || rid & 0xFFFF_0000 != ids::UDT_RID_FORMS[0]
+            }) {
+                continue;
+            }
             let members = t
                 .members
                 .iter()
                 .map(|m| (m.name.clone(), self.tag(m)))
                 .collect();
             out.insert(
-                self.type_name_of(rid),
+                name.clone(),
                 S7Type {
-                    name: self.type_name_of(rid),
+                    name,
                     rid,
                     interface_timestamp: t.timestamp,
                     members,
@@ -1557,9 +1571,23 @@ pub(crate) mod tests {
     #[test]
     fn udt_names_and_db_comments_come_from_the_block_list() {
         let mut tree = sample_tree();
-        let mut twin = tree.types[&0x9100_0001].clone();
-        twin.rid = 0x9100_0003;
-        tree.types.insert(twin.rid, twin);
+        for n in [3, 4] {
+            let mut twin = tree.types[&0x9100_0001].clone();
+            twin.rid = 0x9100_0000 + n;
+            tree.types.insert(twin.rid, twin);
+        }
+        // a DB declared with the UDT: its type is the optimized DB-form variant (spec 13.5)
+        let mut variant = tree.types[&0x9100_0001].clone();
+        variant.rid = 0x91FD_0001;
+        tree.types.insert(variant.rid, variant);
+        tree.dbs.insert(
+            0,
+            Db {
+                name: "OnePart".into(),
+                number: 6,
+                type_rid: 0x91FD_0001,
+            },
+        );
         let name = |n: &str| (ids::ATTR_NAME, WireValue::scalar(Scalar::WString(n.into())));
         let udt = |n: u32, text: &str| Object {
             rid: ids::UDT_OBJECT_BASE + n,
@@ -1588,31 +1616,39 @@ pub(crate) mod tests {
             ],
             ..Object::default()
         };
-        let program = Object {
+        let program = |udts: Vec<Object>| Object {
             rid: ids::PLC_PROGRAM,
             class: 2520,
             flags: 0x30,
-            children: vec![
-                db,
-                udt(1, "Part"),
-                udt(2, "Ghost"),
-                udt(3, "Twin"),
-                udt(4, "TWIN"),
-            ],
+            children: [vec![db.clone()], udts].concat(),
             ..Object::default()
         };
-        tree.name_blocks(&[program]);
+        // a UDT object with no type for its n (a shifted mapping would show this): no UDT names at all
+        tree.name_blocks(&[program(vec![
+            udt(1, "Part"),
+            udt(2, "Ghost"),
+            udt(3, "Twin"),
+        ])]);
+        assert!(tree.udt_names.is_empty());
+        assert_eq!(tree.type_name_of(0x9100_0001), "0x91000001");
         assert_eq!(
             tree.tags()["Line1"].description.as_deref(),
             Some("Line one")
         );
+        tree.name_blocks(&[program(vec![
+            udt(1, "Part"),
+            udt(3, "Twin"),
+            udt(4, "TWIN"),
+        ])]);
         let types = tree.data_types();
         assert!(types.contains_key("Part"), "{:?}", types.keys());
+        assert_eq!(types["Part"].rid, 0x9100_0001, "the struct form wins");
+        assert!(!types.contains_key("0x91FD0001"));
+        assert_eq!(tree.tags()["OnePart"].type_name, "Part");
         assert_eq!(types["0x92000005"].members["Parts"].type_name, "Part");
         let parts = tree.resolve("Line1.Parts").expect("parts");
         assert_eq!(tree.data_type(&parts), "Part[3]");
-        // no type for n = 2, and a name two UDT objects share: the RID name stays
-        assert!(!tree.udt_names.contains_key(&2));
+        // a name two UDT objects share: the RID name stays
         assert_eq!(tree.type_name_of(0x9100_0003), "0x91000003");
         // a tree without a block list has neither
         assert_eq!(sample_tree().tags()["Line1"].description, None);
