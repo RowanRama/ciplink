@@ -381,6 +381,23 @@ fn request_paths_match_python() {
 }
 
 #[test]
+fn tag_index_ending_in_a_multibyte_character_is_an_error_not_a_panic() {
+    // found by fuzzing: the index text was cut one byte, not one character, before the end
+    for tag in ["[\u{622}", "Tag.Member[\u{1F600}"] {
+        let err = tag_request_path(tag, None, false).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid literal for int()"),
+            "{tag}: {err}"
+        );
+    }
+    // as in Python, the last character is dropped whatever it is
+    assert_eq!(
+        tag_request_path("Tag[1\u{e9}", None, false).unwrap(),
+        tag_request_path("Tag[1]", None, false).unwrap()
+    );
+}
+
+#[test]
 fn status_text_and_kinds_match_python() {
     let fixture = load("codec.json");
     for case in cases(&fixture, "status") {
