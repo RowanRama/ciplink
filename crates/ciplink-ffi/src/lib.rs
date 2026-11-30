@@ -395,7 +395,7 @@ fn json_value(j: &Json) -> FfiResult<Value> {
 
 fn parse_hex(hex: &str) -> FfiResult<Vec<u8>> {
     let bad = || FfiError::Invalid(format!("bad $bytes hex {hex:?}"));
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(bad());
     }
     (0..hex.len())

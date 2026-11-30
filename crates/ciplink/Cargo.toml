@@ -30,6 +30,7 @@ socket2 = "0.6"
 thiserror = "2"
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 

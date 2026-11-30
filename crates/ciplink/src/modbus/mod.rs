@@ -24,3 +24,10 @@ pub use address::{Address, Area, DataType, WordOrder};
 pub use driver::{DeviceInfo, ModbusDriver, ModbusOptions};
 pub use link::{Endpoint, Link, ModbusConnector, Parity, modbus_connector};
 pub use map::{MapTag, TagMap};
+
+/// The framing and PDU codecs, for the fuzz targets and the tests. Not a stable API.
+#[doc(hidden)]
+pub mod wire {
+    pub use super::frame::*;
+    pub use super::pdu::*;
+}

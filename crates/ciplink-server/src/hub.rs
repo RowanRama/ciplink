@@ -595,10 +595,10 @@ impl Hub {
                 };
                 let mut tags = old_tags.clone();
                 for (name, qname) in &old_tags {
-                    if qname.split_once('/').is_some_and(|(p, _)| p == plc) {
-                        if let Ok((p, _, tag)) = self.qualify_str(name) {
-                            tags.insert(name.clone(), format!("{p}/{tag}"));
-                        }
+                    if qname.split_once('/').is_some_and(|(p, _)| p == plc)
+                        && let Ok((p, _, tag)) = self.qualify_str(name)
+                    {
+                        tags.insert(name.clone(), format!("{p}/{tag}"));
                     }
                 }
                 if tags == old_tags {
@@ -943,12 +943,11 @@ impl Hub {
     /// One more reference at `tier`; the worker reads the tag at the lowest tier held.
     fn hold(&mut self, qname: &str, tier: u8) {
         let counts = self.refs.entry(qname.to_owned()).or_default();
-        if counts.keys().next().is_none_or(|&min| tier < min) {
-            if let Some((plc, tag)) = qname.split_once('/') {
-                if let Some(worker) = self.shared.workers.get(plc) {
-                    worker.set_tier(tag, Some(tier));
-                }
-            }
+        if counts.keys().next().is_none_or(|&min| tier < min)
+            && let Some((plc, tag)) = qname.split_once('/')
+            && let Some(worker) = self.shared.workers.get(plc)
+        {
+            worker.set_tier(tag, Some(tier));
         }
         *counts.entry(tier).or_default() += 1;
     }
@@ -969,12 +968,11 @@ impl Hub {
             if counts.is_empty() {
                 self.refs.remove(qname);
             }
-            if after != before {
-                if let Some((plc, tag)) = qname.split_once('/') {
-                    if let Some(worker) = self.shared.workers.get(plc) {
-                        worker.set_tier(tag, after);
-                    }
-                }
+            if after != before
+                && let Some((plc, tag)) = qname.split_once('/')
+                && let Some(worker) = self.shared.workers.get(plc)
+            {
+                worker.set_tier(tag, after);
             }
         }
     }
@@ -1073,10 +1071,10 @@ impl Hub {
 
     fn save_pages(&mut self) {
         self.save_scheduled = false;
-        if let Some(path) = &self.shared.config.pages_file {
-            if let Err(err) = save_pages(path, &self.pages) {
-                log::warn!("cannot write {}: {err}", path.display());
-            }
+        if let Some(path) = &self.shared.config.pages_file
+            && let Err(err) = save_pages(path, &self.pages)
+        {
+            log::warn!("cannot write {}: {err}", path.display());
         }
     }
 

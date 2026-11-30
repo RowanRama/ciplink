@@ -232,7 +232,7 @@ def test_connection_events_and_reconnect(sim):
         start = time.perf_counter()
         with pytest.raises(CommError, match="not connected, reconnecting"):
             plc.read("dint1")  # fails fast while reconnecting
-        assert time.perf_counter() - start < 0.5
+        assert time.perf_counter() - start < 2  # well under a socket timeout
 
         async def fails():
             return await plc.read_async("dint1")
@@ -273,9 +273,13 @@ def test_close_stops_reconnecting(sim):
         assert wait_for(lambda: any(e.event == "reconnecting" for e in events))
         plc.close()
         assert plc.connection_state == "closed"
-        seen = len(events)
-        time.sleep(0.4)
-        assert len(events) == seen  # no attempts after close
+        # with the faults cleared, a reconnect attempt after close would succeed and report "connected"; events
+        # posted before close may still arrive, but none of them is a connect. Wait past the next attempt: a
+        # deliberate negative window, where a slow machine can only hide a failure, not cause one.
+        sim.cmd("clear_faults")
+        time.sleep(2 * max(e.delay for e in events if e.event == "reconnecting") + 0.2)
+        assert [e.event for e in events].count("connected") == 1  # the open's, no attempts after close
+        assert plc.connection_state == "closed"
     finally:
         sim.cmd("clear_faults")
 

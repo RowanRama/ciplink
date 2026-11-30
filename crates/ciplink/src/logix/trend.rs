@@ -248,7 +248,7 @@ impl Ticks {
 /// Decodes the samples of an upload reply.
 fn decode(data: &[u8], pens: &[Pen], start_us: u64, ticks: &mut Ticks) -> Result<Vec<TrendSample>> {
     let size = record_size(pens.len());
-    if data.len() % size != 0 {
+    if !data.len().is_multiple_of(size) {
         return Err(Error::data(format!(
             "Trend upload of {} bytes is not a whole number of {size} byte samples",
             data.len()

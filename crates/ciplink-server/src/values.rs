@@ -138,10 +138,10 @@ pub fn to_value(result: &TagResult) -> (Json, &'static str, Json) {
 /// The cache entry of a read result; `bad` keeps the value of `old`, so a screen shows the last value marked bad.
 pub fn merge(old: Option<&Entry>, result: &TagResult, t: i64) -> Entry {
     let (mut value, quality, error) = to_value(result);
-    if quality == "bad" {
-        if let Some(old) = old {
-            value = old.value.clone();
-        }
+    if quality == "bad"
+        && let Some(old) = old
+    {
+        value = old.value.clone();
     }
     Entry {
         value,

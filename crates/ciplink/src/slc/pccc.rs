@@ -469,7 +469,7 @@ pub fn slc_string_swap(data: &[u8]) -> Vec<u8> {
     if out.len() % 2 == 1 {
         out.push(0);
     }
-    for pair in out.chunks_exact_mut(2) {
+    for pair in out.as_chunks_mut::<2>().0 {
         pair.swap(0, 1);
     }
     out

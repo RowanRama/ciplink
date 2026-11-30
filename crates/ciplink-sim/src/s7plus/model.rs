@@ -427,7 +427,7 @@ fn s5time_ms(word: u16) -> u32 {
 /// The finest time base that holds `ms` exactly.
 fn s5time_word(ms: u32) -> Option<u16> {
     for (base, unit) in [10u32, 100, 1000, 10_000].into_iter().enumerate() {
-        if ms % unit == 0 && ms / unit <= 999 {
+        if ms.is_multiple_of(unit) && ms / unit <= 999 {
             let v = ms / unit;
             let bcd = ((v / 100) << 8) | (((v / 10) % 10) << 4) | (v % 10);
             return Some(((base as u16) << 12) | bcd as u16);

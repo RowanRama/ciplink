@@ -388,10 +388,10 @@ fn logical(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<LogicalValue> {
 }
 
 fn service_code(obj: &Bound<'_, PyAny>) -> PyResult<u8> {
-    if let Ok(b) = obj.cast::<PyBytes>() {
-        if let [code] = b.as_bytes() {
-            return Ok(*code);
-        }
+    if let Ok(b) = obj.cast::<PyBytes>()
+        && let [code] = b.as_bytes()
+    {
+        return Ok(*code);
     }
     obj.extract::<u8>()
         .map_err(|_| PyValueError::new_err("service must be a single byte"))
@@ -1574,15 +1574,13 @@ impl PyLogixDriver {
             })
             .py()?;
         let mut defs = Self::defs(slf)?;
-        if cache {
-            if let Some(cached) = defs.tags(py) {
-                let found = tags
-                    .iter()
-                    .map(|t| cached.get_item(&t.tag_name))
-                    .collect::<PyResult<Option<Vec<_>>>>()?;
-                if let Some(found) = found {
-                    return PyList::new(py, found);
-                }
+        if cache && let Some(cached) = defs.tags(py) {
+            let found = tags
+                .iter()
+                .map(|t| cached.get_item(&t.tag_name))
+                .collect::<PyResult<Option<Vec<_>>>>()?;
+            if let Some(found) = found {
+                return PyList::new(py, found);
             }
         }
         defs.tag_dicts(py, &tags, &[])
@@ -1646,13 +1644,12 @@ impl PyLogixDriver {
         let info = py.detach(|| self.inner.info_py());
         let dict = pyobj_to_py(py, &info)?;
         // PyObj has no bytes: the status word is rendered as a list of its two byte values
-        if let Ok(d) = dict.cast::<PyDict>() {
-            if let Some(status) = d.get_item(pyo3::intern!(py, "status"))? {
-                if let Ok(list) = status.cast::<PyList>() {
-                    let bytes: Vec<u8> = list.extract()?;
-                    d.set_item(pyo3::intern!(py, "status"), PyBytes::new(py, &bytes))?;
-                }
-            }
+        if let Ok(d) = dict.cast::<PyDict>()
+            && let Some(status) = d.get_item(pyo3::intern!(py, "status"))?
+            && let Ok(list) = status.cast::<PyList>()
+        {
+            let bytes: Vec<u8> = list.extract()?;
+            d.set_item(pyo3::intern!(py, "status"), PyBytes::new(py, &bytes))?;
         }
         Ok(dict)
     }

@@ -45,6 +45,21 @@
   are shared from a cache that forgets one entry at a time instead of clearing itself at 10,000.
 - :zap: `ciplink-server` keeps the audit log open instead of opening it for every line (rotate it by copy and
   truncate, or move it and restart the server); lines it cannot write are counted in `/stats` `audit_errors`.
+- :bug: a Logix tag name whose index ends in a character of more than one byte, such as `Tag[😀`, no longer
+  panics the Rust core: as in Python, the last character (meant to be the `]`) is dropped, so this is a bad index
+  (`RequestError`).
+- :arrow_up: the Rust crates need Rust 1.88 or newer (`rust-version`), the first release with the let chains they
+  use; 1.85 never built them.
+- :construction_worker: CI also checks that `tools/reference/ciplink_ref` is still v0.2.0's driver and passes its
+  tests, that every fixture, `tables.rs` and `ciplink.h` regenerate unchanged (`tools/fixtures/gen_all.py`,
+  cbindgen), the minimum Rust version, the Python suites on macOS and the C++ suite under ASan and UBSan; the
+  differential test fails instead of skipping when it cannot start the reference (`CIPLINK_DIFF_REQUIRED=1`). The
+  aarch64 manylinux wheel is built and tested on an arm runner.
+- :white_check_mark: fuzz targets (`fuzz/`, run for a minute each in CI) for the CIP, S7comm-plus and Modbus
+  decoders and for paths and tag names, and property tests of the S7comm-plus and Modbus codecs. Tests that
+  counted keep-alives in fixed windows or assumed a request was in flight after a sleep now poll or hold the
+  request in the simulator (`S7PlusSimulator::on_request` is new).
+- :fire: removed `tox.ini` (unused) and `examples/lgx_gui_test.py`; every example is compile-checked.
 
 ## ciplink 0.3.7
 

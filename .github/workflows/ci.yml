@@ -24,6 +24,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      CIPLINK_DIFF_REQUIRED: "1"  # the differential harness fails, rather than skips, without the reference Python
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -40,6 +42,60 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
+  # the oldest Rust the workspace builds with: keep it in step with rust-version in Cargo.toml
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets
+
+  # the frozen reference driver, the fixtures and tables generated from it, and the generated C header
+  generated:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # for the v0.2.0 tag
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10.3.0
+      - name: the reference driver is v0.2.0's ciplink package, unchanged
+        run: git diff --exit-code v0.2.0:ciplink HEAD:tools/reference/ciplink_ref
+      - name: reference driver tests
+        run: uv run --no-project --isolated -p 3.12 --with pytest python -m pytest tools/reference/tests -q -p no:cacheprovider
+      - name: the fixtures and tables regenerate unchanged
+        run: |
+          uv run --no-project --isolated -p 3.12 --with pytest python tools/fixtures/gen_all.py
+          git diff --text --exit-code crates/ciplink/tests/fixtures crates/ciplink/src/tables.rs crates/ciplink/src/logix/bundle_data.rs
+          test -z "$(git ls-files --others --exclude-standard crates/ciplink/tests/fixtures crates/ciplink/src)"
+      - name: ciplink.h is cbindgen's output
+        run: |
+          cargo install cbindgen --version 0.29.4 --locked
+          cd crates/ciplink-ffi
+          cbindgen --config cbindgen.toml --crate ciplink-ffi --output include/ciplink.h
+          git diff --exit-code include/ciplink.h
+
+  # each fuzz target for a minute (cargo-fuzz needs nightly)
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - name: cargo fuzz
+        working-directory: fuzz
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" -- -max_total_time=60
+          done
+
   python:
     name: python ${{ matrix.python }} (${{ matrix.os }})
     strategy:
@@ -52,6 +108,7 @@ jobs:
           - { os: ubuntu-latest, python: "3.9" }
         include:
           - { os: ubuntu-24.04, python: "3.9" }
+          - { os: macos-latest, python: "3.13" }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -84,6 +141,7 @@ jobs:
       matrix:
         include:
           - { name: g++, os: ubuntu-latest, build: cxx }
+          - { name: g++ asan+ubsan, os: ubuntu-latest, build: cxx, sanitize: "1" }
           - { name: msvc, os: windows-latest, build: cmake }
     runs-on: ${{ matrix.os }}
     steps:
@@ -94,6 +152,7 @@ jobs:
         shell: bash
         env:
           BUILD: ${{ matrix.build }}
+          SANITIZE: ${{ matrix.sanitize }}
         run: bash bindings/cpp/build_and_test.sh
 
   dotnet:

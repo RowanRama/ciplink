@@ -1340,10 +1340,10 @@ impl Logix {
 
     /// The raw template, read again only if its makeup changed since it was read or loaded from the file.
     fn template_data(&mut self, id: u16, makeup: TemplateMakeup) -> Result<Arc<Vec<u8>>> {
-        if let Some(cached) = self.cache.templates.get(&id) {
-            if cached.makeup == makeup {
-                return Ok(Arc::clone(&cached.data));
-            }
+        if let Some(cached) = self.cache.templates.get(&id)
+            && cached.makeup == makeup
+        {
+            return Ok(Arc::clone(&cached.data));
         }
         let data = Arc::new(self.read_template(id, makeup.object_definition_size)?);
         self.cache.templates.insert(
@@ -1572,10 +1572,10 @@ impl Logix {
                 let is_refused = reply
                     .service_status
                     .is_some_and(|s| AOI_REFUSED.contains(&s));
-                if let (Some(index), true) = (request.key, is_refused) {
-                    if let Some(flag) = refused.get_mut(index) {
-                        *flag = true;
-                    }
+                if let (Some(index), true) = (request.key, is_refused)
+                    && let Some(flag) = refused.get_mut(index)
+                {
+                    *flag = true;
                 }
             }
         }
@@ -1857,24 +1857,25 @@ impl Logix {
     /// controller first. Errors are RequestErrors (NotFound for a missing name) or CommErrors.
     pub(crate) fn resolve_tag_info(&mut self, base: &str, attrs: &[String]) -> Result<TagInfo<'_>> {
         let name = tag_key(&self.tags, base);
-        if !self.tags.contains_key(&name) && self.args.lazy_tags {
-            if let Err(err) = self.load_tag_definition(&name) {
-                return Err(match err {
-                    Error::Request { .. } | Error::Comm(_) => err,
-                    other => {
-                        let attrs: Vec<String> = attrs.iter().map(|a| py_str_repr(a)).collect();
-                        let kind = match other {
-                            Error::Response { .. } => ErrorKind::Comm,
-                            _ => ErrorKind::BadRequest,
-                        };
-                        log::error!("failed to get tag data for: {base}: {other}");
-                        Error::request_kind(
-                            format!("failed to get tag data for: {base}, [{}]", attrs.join(", ")),
-                            kind,
-                        )
-                    }
-                });
-            }
+        if !self.tags.contains_key(&name)
+            && self.args.lazy_tags
+            && let Err(err) = self.load_tag_definition(&name)
+        {
+            return Err(match err {
+                Error::Request { .. } | Error::Comm(_) => err,
+                other => {
+                    let attrs: Vec<String> = attrs.iter().map(|a| py_str_repr(a)).collect();
+                    let kind = match other {
+                        Error::Response { .. } => ErrorKind::Comm,
+                        _ => ErrorKind::BadRequest,
+                    };
+                    log::error!("failed to get tag data for: {base}: {other}");
+                    Error::request_kind(
+                        format!("failed to get tag data for: {base}, [{}]", attrs.join(", ")),
+                        kind,
+                    )
+                }
+            });
         }
         tag_info(&self.tags, base, attrs)
     }

@@ -376,7 +376,9 @@ fn split_index(part: &str) -> Result<(&str, Vec<LogicalValue>)> {
     let Some(open) = part.find('[') else {
         return Ok((part, Vec::new()));
     };
-    let inner = &part[open + 1..part.len().saturating_sub(1).max(open + 1)];
+    // as Python's part[open + 1:-1]: without the last character (`]`), which need not be one byte
+    let last = part.char_indices().last().map_or(0, |(i, _)| i);
+    let inner = &part[open + 1..last.max(open + 1)];
     let mut index = Vec::new();
     for idx in inner.split(',') {
         let text = idx.trim();

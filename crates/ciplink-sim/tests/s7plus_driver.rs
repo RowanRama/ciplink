@@ -579,15 +579,26 @@ fn concurrent_async_reads_share_requests_and_writes_keep_their_order() {
     let (sim, server) = start(CONFIG);
     let d = open(&server);
     sim.record(true);
-    sim.inject(S7PlusFault::Delay(Duration::from_millis(200)));
+    // hold the first read in the simulator until the others are queued behind it
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held) = std::sync::mpsc::channel();
+    let mut armed = true;
+    sim.on_request(move |_| {
+        if std::mem::take(&mut armed) {
+            let _ = held_tx.send(());
+            let _ = gate.recv();
+        }
+    });
     let first = d.read_async(&["Line1.Count"]);
-    std::thread::sleep(Duration::from_millis(50));
+    held.recv_timeout(Duration::from_secs(5))
+        .expect("first read held");
     let handles: Vec<_> = ["Line1.Conveyor.Speed", "Mode", "Line1.Count"]
         .iter()
         .map(|t| d.read_async(&[t]))
         .collect();
     let write = d.write_async(&[("Line1.Count", Value::DInt(5))]);
     let after = d.read_async(&["Line1.Count"]);
+    release.send(()).expect("release");
     assert_eq!(
         first.wait().expect("first")[0].value,
         Some(Value::DInt(-300))
@@ -652,9 +663,11 @@ fn keep_alive_requests_go_out_when_idle() {
     let d = driver(&server, session);
     assert!(d.open().expect("open"));
     sim.record(true);
-    std::thread::sleep(Duration::from_millis(400));
-    let keep_alives = requests(&sim, function::GET_VAR_SUB_STREAMED).len();
-    assert!(keep_alives >= 3, "{keep_alives}");
+    let mut keep_alives = 0;
+    wait_for("three keep-alives", || {
+        keep_alives += requests(&sim, function::GET_VAR_SUB_STREAMED).len();
+        keep_alives >= 3
+    });
     assert!(d.connected());
     assert_eq!(value(&d, "Line1.Count"), Value::DInt(-300));
 }

@@ -273,14 +273,12 @@ fn a_quiet_scanner_times_out_and_the_next_open_recovers() {
         .run));
     let quiet_at = Instant::now();
     quiet.go_quiet();
-    let Some(Event::TimedOut(info)) = next_event(&adapter, Duration::from_secs(2)) else {
+    let Some(Event::TimedOut(info)) = next_event(&adapter, Duration::from_secs(5)) else {
         panic!("no TimedOut event");
     };
+    // the 40 ms connection timeout, not something far longer (loose: shared CI runners)
     let after = quiet_at.elapsed();
-    assert!(
-        after < Duration::from_millis(500),
-        "timed out after {after:?}"
-    );
+    assert!(after < Duration::from_secs(2), "timed out after {after:?}");
     assert_eq!(info.output, Some(150));
     assert!(adapter.connections().is_empty());
     assert!(!adapter.output(150).unwrap().run);

@@ -94,10 +94,10 @@ impl Node {
     /// The dims as clients see them: a BOOL array's words as BOOLs.
     pub fn client_dims(&self) -> Vec<u64> {
         let mut dims = self.dims.clone();
-        if self.bool_array() {
-            if let Some(last) = dims.last_mut() {
-                *last *= 32;
-            }
+        if self.bool_array()
+            && let Some(last) = dims.last_mut()
+        {
+            *last *= 32;
         }
         dims
     }
@@ -238,11 +238,10 @@ impl Catalog {
                 if !node.dims.is_empty() {
                     entry.insert("dims".into(), json!(node.client_dims()));
                 }
-                if node.kind == Kind::Struct {
-                    if let Some(aoi) = self.types.get(&node.type_name).and_then(|t| t.aoi.as_ref())
-                    {
-                        entry.insert("aoi_readable".into(), json!(aoi.readable));
-                    }
+                if node.kind == Kind::Struct
+                    && let Some(aoi) = self.types.get(&node.type_name).and_then(|t| t.aoi.as_ref())
+                {
+                    entry.insert("aoi_readable".into(), json!(aoi.readable));
                 }
                 Json::Object(entry)
             })

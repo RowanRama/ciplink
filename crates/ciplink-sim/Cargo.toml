@@ -1,6 +1,6 @@
 [package]
 name = "ciplink-sim"
-description = "Simulated Logix, SLC and S7comm-plus controllers for testing ciplink in any language"
+description = "Simulated Logix, SLC, S7comm-plus and Modbus devices for testing ciplink in any language"
 publish = false
 version.workspace = true
 edition.workspace = true
