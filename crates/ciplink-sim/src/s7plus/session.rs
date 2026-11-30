@@ -583,6 +583,13 @@ impl Device {
                         for db in &m.dbs {
                             db_object(db, &wanted, &mut objects);
                         }
+                        // PLC data types: class 3932, RID 0x89FD0000 + n for type 0x9100nnnn (spec 13.2)
+                        for (name, rid) in &m.udts {
+                            open_object(&mut objects, 0x89FD_0000 + (rid & 0xFFFF), 3932, 0x20);
+                            let attrs = [(233, Value::WString(name.clone())), (4288, comment(""))];
+                            model::put_attributes(&mut objects, &attrs, &wanted);
+                            objects.push(0xA2);
+                        }
                         for (area, class) in m.areas.iter().zip(AREA_CLASSES) {
                             open_object(&mut objects, area.rid, class, 0);
                             model::put_attributes(
@@ -694,16 +701,24 @@ fn db_object(db: &model::Block, wanted: &[u32], out: &mut Vec<u8>) {
     let attrs = [
         (233, Value::WString(db.name.clone())),
         (2521, Value::UInt((db.rid - DB_AREA) as u16)),
-        (
-            4288,
-            Value::Sparse {
-                datatype: dt::WSTRING,
-                items: Vec::new(),
-            },
-        ),
+        (4288, comment(&db.comment)),
     ];
     model::put_attributes(out, &attrs, wanted);
     out.push(0xA2);
+}
+
+/// A block comment (attribute 4288): a sparse WString array, keyed 1034 as seen on a CPU (spec 13.2), empty for
+/// none.
+fn comment(text: &str) -> Value {
+    let items = if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![(1034, Value::WString(text.to_owned()))]
+    };
+    Value::Sparse {
+        datatype: dt::WSTRING,
+        items,
+    }
 }
 
 /// The 60-byte identification blob (spec 13.7).

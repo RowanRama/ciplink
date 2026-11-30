@@ -26,7 +26,8 @@ class S7PlusDriver(_Session):
     Tag names are TIA style: ``Line1.Conveyor.Speed``, ``Line1.Items[3]``, PLC tags of the I, Q and M areas by their
     bare name (``StartButton``); quotes around a segment are accepted (``"Line1".Speed``).  Values are those of
     :class:`~ciplink.LogixDriver` (structures as dicts, arrays as lists); a result's ``type`` is the S7 type name
-    (``"WORD"``, ``"DTL"``, ``"REAL[50]"``).  Tag comments are not read.
+    (``"WORD"``, ``"DTL"``, ``"REAL[50]"``).  Data block comments are the ``description`` of the blocks in
+    :attr:`tags`; member comments are not read.
 
     The TLS certificate of the PLC is not verified by default: :attr:`certificate_fingerprint` shows the SHA-256
     fingerprint seen at the latest handshake, and ``tls_fingerprint`` pins it (the connection is refused when the
@@ -152,10 +153,19 @@ class S7PlusDriver(_Session):
     @property
     def tags(self) -> Dict[str, Dict[str, Any]]:
         """
-        Top-level tags by name: every data block (``kind`` ``'data_block'``, ``type`` its structure type) and every
-        PLC tag of the I, Q and M areas.  Empty before the first browse.
+        Top-level tags by name: every data block (``kind`` ``'data_block'``, ``type`` its structure type,
+        ``description`` its block comment or None) and every PLC tag of the I, Q and M areas.  Empty before the
+        first browse.
         """
         return self._core.tags
+
+    @property
+    def tags_version(self) -> int:
+        """
+        the number of browses whose result differed (0 before the first browse): it changes when the tags or types
+        change, for example after a download or a :meth:`refresh_tags` that found a change
+        """
+        return self._core.tags_version
 
     @property
     def data_types(self) -> Dict[str, Dict[str, Any]]:

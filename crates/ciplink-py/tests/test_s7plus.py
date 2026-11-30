@@ -26,7 +26,7 @@ CONFIG = {"s7plus": {
     "name": "PLC_Line1",
     "types": {"Recipe": {"members": {"Speed": "REAL", "Count": "DINT", "Name": "STRING[10]"}}},
     "dbs": [
-        {"name": "Line1", "number": 5, "members": {
+        {"name": "Line1", "number": 5, "comment": "Main line", "members": {
             "Conveyor": {"type": "STRUCT", "members": {
                 "Speed": {"type": "REAL", "value": 1.5}, "Running": {"type": "BOOL", "value": True}}},
             "Count": {"type": "DINT", "value": -300},
@@ -95,11 +95,13 @@ def test_tags_types_and_tag_list(plc):
     tags = plc.tags
     assert list(tags) == ["Line1", "StartButton", "Motor", "Mode"]
     assert tags["Line1"]["kind"] == "data_block" and tags["Line1"]["lid"] == 5
+    assert tags["Line1"]["description"] == "Main line" and tags["Mode"]["description"] is None
     assert tags["Mode"]["type"] == "INT" and tags["Mode"]["kind"] == "elementary"
     line1 = plc.data_types[tags["Line1"]["type"]]["members"]
     assert line1["Items"]["dims"] == [250] and line1["Items"]["lower_bounds"] == [1]
     assert line1["Label"]["kind"] == "string" and line1["Label"]["string_length"] == 4
-    assert line1["Recipe"]["kind"] == "struct"
+    assert line1["Recipe"]["kind"] == "struct" and line1["Recipe"]["type"] == "Recipe"
+    assert "Recipe" in plc.data_types
     assert line1["Hidden"]["hmi_accessible"] is False
 
     names = [s["name"] for s in plc.tag_list()]
@@ -109,7 +111,9 @@ def test_tags_types_and_tag_list(plc):
     assert plc.get_tag_info("Line1.Items")["dims"] == [250]
     with pytest.raises(RequestError):
         plc.get_tag_info("Line1.Nope")
+    assert plc.tags_version == 1
     assert plc.refresh_tags() is False
+    assert plc.tags_version == 1
 
 
 # ---- reads and writes

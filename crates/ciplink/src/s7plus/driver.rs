@@ -30,9 +30,14 @@ const DEFAULT_LIMIT: usize = 100;
 const MAX_WRITE_BYTES: usize = 60_000;
 /// At most one browse caused by item errors per this long (a browse of a mid-size program takes seconds).
 const ERROR_BROWSE_INTERVAL: Duration = Duration::from_secs(60);
+/// Resolved names kept at most; the cache starts over when full. Well above a large program's symbol count (about
+/// 20,000), so a client polling every symbol still hits, while indexed names stay bounded.
+const RESOLVED_CAP: usize = 100_000;
 
-/// Options of an [`S7PlusDriver`].
+/// Options of an [`S7PlusDriver`]: start from [`S7PlusOptions::default`] and change what differs, with the
+/// `with_*` builders or by setting the fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct S7PlusOptions {
     /// Timeout of the TCP connect and of each socket read and write; None blocks forever. Default 10 s (a large
     /// browse reply arrives over several seconds, but never 10 s without a byte).
@@ -56,6 +61,24 @@ impl Default for S7PlusOptions {
 }
 
 impl S7PlusOptions {
+    /// With this socket timeout (None blocks forever).
+    pub fn with_socket_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.socket_timeout = timeout;
+        self
+    }
+
+    /// Browsing on `open` on or off.
+    pub fn with_init_tags(mut self, init_tags: bool) -> Self {
+        self.init_tags = init_tags;
+        self
+    }
+
+    /// With this certificate pin (None accepts any certificate).
+    pub fn with_tls_fingerprint(mut self, fingerprint: Option<String>) -> Self {
+        self.tls_fingerprint = fingerprint;
+        self
+    }
+
     /// The session options an S7 driver uses by default: [`SessionOptions::default`] with a 15 s keep-alive
     /// (the PLC's idle timeout is unknown; spec 10.7 suggests 10 to 20 s).
     pub fn default_session() -> SessionOptions {
@@ -153,6 +176,123 @@ fn session_firmware(version: &[u8]) -> Option<String> {
     text.rsplit(';').next().map(str::to_string)
 }
 
+/// Low 16 bits of the item error a CPU gives for a whole array of structures it will not send in one piece,
+/// while its elements read (spec 11.6).
+const TOO_LARGE: i16 = -47;
+/// FB instances inside FB instances are read member by member this deep at most.
+const MAX_FB_DEPTH: usize = 8;
+
+/// Why an item, or a part of a name read in pieces, failed: its item error and where below the name
+/// (`.Member`, `[3]`, empty for the name itself).
+#[derive(Clone, Debug)]
+struct Failure {
+    code: u64,
+    at: String,
+}
+
+impl Failure {
+    fn new(code: u64) -> Self {
+        Failure {
+            code,
+            at: String::new(),
+        }
+    }
+
+    /// The same failure seen one step up, from the part `step` names.
+    fn at(self, step: &str) -> Self {
+        Failure {
+            code: self.code,
+            at: format!("{step}{}", self.at),
+        }
+    }
+
+    fn error(&self, tag: &str) -> TagError {
+        let mut e = item_error(self.code);
+        if !self.at.is_empty() {
+            e.message = format!("{tag}{}: {}", self.at, e.message);
+        }
+        e
+    }
+}
+
+/// One item's value and data type, or why it failed.
+type ItemRead = std::result::Result<(Value, String), Failure>;
+
+/// What a name reads: one item, or the members of an FB instance read one by one and assembled into a structure
+/// by member name (a whole FB instance comes back as a structure of numbered elements, spec 13.5 offset-info
+/// type 15 and the bench notes).
+enum Plan {
+    Item(Address),
+    Members {
+        data_type: String,
+        members: Vec<(String, Plan)>,
+    },
+}
+
+impl Plan {
+    fn new(tree: &SymbolTree, a: Address, depth: usize) -> Plan {
+        if a.leaf.layout.is_fb_instance()
+            && !a.element
+            && depth < MAX_FB_DEPTH
+            && let Some(members) = tree.members_of(&a)
+        {
+            return Plan::Members {
+                data_type: tree.data_type(&a),
+                members: members
+                    .into_iter()
+                    .map(|(name, m)| (name, Plan::new(tree, m, depth + 1)))
+                    .collect(),
+            };
+        }
+        Plan::Item(a)
+    }
+
+    /// The items to read, in the order `assemble` takes their results.
+    fn addresses(&self, out: &mut Vec<Address>) {
+        match self {
+            Plan::Item(a) => out.push(a.clone()),
+            Plan::Members { members, .. } => {
+                for (_, plan) in members {
+                    plan.addresses(out);
+                }
+            }
+        }
+    }
+
+    fn data_type(&self, tree: &SymbolTree) -> String {
+        match self {
+            Plan::Item(a) => tree.data_type(a),
+            Plan::Members { data_type, .. } => data_type.clone(),
+        }
+    }
+
+    /// The value from the results of `addresses`, in order. A failed member fails the whole name.
+    fn assemble(&self, reads: &mut impl Iterator<Item = ItemRead>) -> ItemRead {
+        match self {
+            // read_addresses returns one result per address, so this always has one
+            Plan::Item(_) => reads.next().unwrap_or_else(|| Err(Failure::new(0))),
+            Plan::Members { data_type, members } => {
+                let mut values = IndexMap::new();
+                let mut failure = None;
+                for (name, plan) in members {
+                    match plan.assemble(reads) {
+                        Ok((value, _)) => {
+                            values.insert(name.clone(), value);
+                        }
+                        Err(f) => {
+                            failure.get_or_insert(f.at(&format!(".{name}")));
+                        }
+                    }
+                }
+                match failure {
+                    Some(f) => Err(f),
+                    None => Ok((Value::Struct(values), data_type.clone())),
+                }
+            }
+        }
+    }
+}
+
 /// The S7comm-plus driver's state: the link, the symbol tree and what `open` read.
 pub(crate) struct S7Plus {
     host: String,
@@ -175,7 +315,10 @@ pub(crate) struct S7Plus {
     /// A write saw a CRC / LID error: browse before the next request.
     stale: bool,
     last_error_browse: Option<Instant>,
-    resolved: HashMap<String, std::result::Result<Address, TagError>>,
+    /// Names resolved with the current tree (misses are not kept), at most `resolved_cap`.
+    resolved: HashMap<String, Address>,
+    /// `RESOLVED_CAP` (smaller in tests).
+    resolved_cap: usize,
     max_read: usize,
     max_write: usize,
     info: CpuInfo,
@@ -183,6 +326,30 @@ pub(crate) struct S7Plus {
 }
 
 impl S7Plus {
+    fn new(host: String, port: u16, options: S7PlusOptions, pin: Option<Fingerprint>) -> Self {
+        S7Plus {
+            host,
+            port,
+            options,
+            pin,
+            link: None,
+            up: Arc::new(AtomicBool::new(false)),
+            session_version: None,
+            browsed_version: None,
+            checked: false,
+            tree: None,
+            tree_generation: 0,
+            stale: false,
+            last_error_browse: None,
+            resolved: HashMap::new(),
+            resolved_cap: RESOLVED_CAP,
+            max_read: DEFAULT_LIMIT,
+            max_write: DEFAULT_LIMIT,
+            info: CpuInfo::default(),
+            fingerprint: Arc::new(Mutex::new(None)),
+        }
+    }
+
     fn set_link(&mut self, link: Option<Link>) {
         self.up.store(link.is_some(), Ordering::SeqCst);
         self.link = link;
@@ -295,7 +462,7 @@ impl S7Plus {
     /// Reads the symbol table (spec 13.2 to 13.4). Returns true if it differs from the one before.
     fn browse(&mut self) -> Result<bool> {
         let started = Instant::now();
-        let blocks = self.io(|l| l.explore(&Explore::data_blocks()))?;
+        let blocks = self.io(|l| l.explore(&Explore::block_list()))?;
         let dbs = browse::data_blocks(&blocks.objects);
         let mut db_types = HashMap::new();
         let items: Vec<ItemAddress> = dbs
@@ -310,16 +477,16 @@ impl S7Plus {
         for chunk in items.chunks(self.max_read.max(1)) {
             let reply = self.io(|l| l.get_multi(chunk))?;
             for (n, v) in reply.values {
-                if let (Some(item), Some(Scalar::Rid(rid))) =
-                    (chunk.get(n as usize - 1), v.as_scalar())
-                {
+                let item = &chunk[self.reply_index(chunk.len(), n)?];
+                if let Some(Scalar::Rid(rid)) = v.as_scalar() {
                     db_types.insert(item.area - ids::DB_AREA_BASE, *rid);
                 }
             }
         }
         let info = self.io(|l| l.explore(&Explore::children(ids::TYPE_INFO_CONTAINER, &[])))?;
         let types = browse::type_infos(&info.objects);
-        let tree = SymbolTree::new(dbs, &db_types, types);
+        let mut tree = SymbolTree::new(dbs, &db_types, types);
+        tree.name_blocks(&blocks.objects);
         log::info!(
             "S7comm-plus browse: {} data blocks, {} types in {:.1} s",
             tree.dbs.len(),
@@ -357,48 +524,144 @@ impl S7Plus {
 
     fn resolve(&mut self, tree: &SymbolTree, name: &str) -> std::result::Result<Address, TagError> {
         if let Some(cached) = self.resolved.get(name) {
-            return cached.clone();
+            return Ok(cached.clone());
         }
-        let resolved = tree.resolve(name);
+        let resolved = tree.resolve(name)?;
+        if self.resolved.len() >= self.resolved_cap {
+            self.resolved.clear();
+        }
         self.resolved.insert(name.to_string(), resolved.clone());
-        resolved
+        Ok(resolved)
     }
 
-    /// Reads resolved items in requests of at most `max_read`; results go to `out` by position. Returns the
-    /// positions whose item error means the program changed.
-    fn read_items(
+    /// Position of item number `n` (1-based) in a request of `len` items. The link checks that each item number
+    /// appears once; a reply that still names another item is fatal here too.
+    fn reply_index(&mut self, len: usize, n: u32) -> Result<usize> {
+        match (n as usize).checked_sub(1).filter(|&i| i < len) {
+            Some(i) => Ok(i),
+            None => {
+                self.set_link(None);
+                Err(Error::comm(format!(
+                    "S7comm-plus reply names item {n} of a request of {len} items"
+                )))
+            }
+        }
+    }
+
+    /// Reads `addresses` in requests of at most `max_read`, one result per address in order. A whole array of
+    /// structures the PLC refuses as too large (item error -47, spec 11.6) is read element by element and
+    /// assembled.
+    fn read_addresses(
+        &mut self,
+        tree: &SymbolTree,
+        addresses: &[Address],
+    ) -> Result<Vec<ItemRead>> {
+        let mut reads: Vec<Option<ItemRead>> = vec![None; addresses.len()];
+        let limit = self.max_read.max(1);
+        for (k, chunk) in addresses.chunks(limit).enumerate() {
+            let items: Vec<ItemAddress> = chunk.iter().map(|a| a.item.clone()).collect();
+            let reply = self.io(|l| l.get_multi(&items))?;
+            for (n, v) in reply.values {
+                let i = self.reply_index(chunk.len(), n)?;
+                reads[k * limit + i] = Some(Ok(values::decode(tree, &chunk[i], &v)));
+            }
+            for (n, code) in reply.errors {
+                let i = self.reply_index(chunk.len(), n)?;
+                reads[k * limit + i] = Some(Err(Failure::new(code)));
+            }
+        }
+        let refused: Vec<usize> = (0..addresses.len())
+            .filter(|&i| {
+                let a = &addresses[i];
+                matches!(&reads[i], Some(Err(f)) if error_code(f.code) == TOO_LARGE)
+                    && a.leaf.layout.is_struct_array()
+                    && a.leaf.layout.counts.len() == 1
+                    && !a.element
+            })
+            .collect();
+        if !refused.is_empty() {
+            let elements: Vec<Address> = refused
+                .iter()
+                .flat_map(|&i| {
+                    let a = &addresses[i];
+                    (0..a.leaf.layout.total()).map(move |e| tree.element_of(a, e as u32))
+                })
+                .collect();
+            log::debug!(
+                "S7comm-plus: {} arrays of structures refused whole, reading their {} elements",
+                refused.len(),
+                elements.len()
+            );
+            let mut element_reads = self.read_addresses(tree, &elements)?.into_iter();
+            for i in refused {
+                let a = &addresses[i];
+                let low = i64::from(a.leaf.layout.lower.first().copied().unwrap_or(0));
+                let mut values = Vec::new();
+                let mut failure = None;
+                for e in 0..a.leaf.layout.total() {
+                    match element_reads.next() {
+                        Some(Ok((value, _))) => values.push(value),
+                        Some(Err(f)) => {
+                            failure.get_or_insert(f.at(&format!("[{}]", low + e as i64)));
+                        }
+                        None => break,
+                    }
+                }
+                reads[i] = Some(match failure {
+                    Some(f) => Err(f),
+                    None => Ok((Value::Array(values), tree.data_type(a))),
+                });
+            }
+        }
+        reads
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Error::comm("S7comm-plus read reply left out an item"))
+    }
+
+    /// Reads the names at `positions` into `out`. Returns the positions whose item error means the program
+    /// changed.
+    fn read_positions(
         &mut self,
         tree: &SymbolTree,
         tags: &[&str],
-        items: &[(usize, Address)],
+        positions: &[usize],
         out: &mut [Option<TagResult>],
     ) -> Result<Vec<usize>> {
+        let mut plans = Vec::with_capacity(positions.len());
+        for &pos in positions {
+            match self.resolve(tree, tags[pos]) {
+                Ok(a) => plans.push((pos, Plan::new(tree, a, 0))),
+                Err(e) => out[pos] = Some(failed(tags[pos], e)),
+            }
+        }
+        let mut addresses = Vec::new();
+        for (_, plan) in &plans {
+            plan.addresses(&mut addresses);
+        }
+        let mut reads = self.read_addresses(tree, &addresses)?.into_iter();
         let mut changed = Vec::new();
-        for chunk in items.chunks(self.max_read.max(1)) {
-            let addresses: Vec<ItemAddress> = chunk.iter().map(|(_, a)| a.item.clone()).collect();
-            let reply = self.io(|l| l.get_multi(&addresses))?;
-            for (n, v) in reply.values {
-                let (pos, address) = &chunk[n as usize - 1];
-                let (value, data_type) = values::decode(tree, address, &v);
-                out[*pos] = Some(TagResult {
-                    tag: tags[*pos].to_string(),
+        for (pos, plan) in plans {
+            let tag = tags[pos].to_string();
+            out[pos] = Some(match plan.assemble(&mut reads) {
+                Ok((value, data_type)) => TagResult {
+                    tag,
                     value: Some(value),
                     data_type: Some(data_type),
                     error: None,
-                });
-            }
-            for (n, code) in reply.errors {
-                let (pos, address) = &chunk[n as usize - 1];
-                if program_changed(code) {
-                    changed.push(*pos);
+                },
+                Err(f) => {
+                    if program_changed(f.code) {
+                        changed.push(pos);
+                    }
+                    TagResult {
+                        tag,
+                        value: None,
+                        data_type: Some(plan.data_type(tree)),
+                        error: Some(f.error(tags[pos])),
+                    }
                 }
-                out[*pos] = Some(TagResult {
-                    tag: tags[*pos].to_string(),
-                    value: None,
-                    data_type: Some(tree.data_type(address)),
-                    error: Some(item_error(code)),
-                });
-            }
+            });
         }
         Ok(changed)
     }
@@ -409,14 +672,8 @@ impl S7Plus {
         }
         let tree = self.tree_for(tags)?;
         let mut out: Vec<Option<TagResult>> = vec![None; tags.len()];
-        let mut items = Vec::with_capacity(tags.len());
-        for (pos, tag) in tags.iter().enumerate() {
-            match self.resolve(&tree, tag) {
-                Ok(a) => items.push((pos, a)),
-                Err(e) => out[pos] = Some(failed(tag, e)),
-            }
-        }
-        let changed = self.read_items(&tree, tags, &items, &mut out)?;
+        let all: Vec<usize> = (0..tags.len()).collect();
+        let changed = self.read_positions(&tree, tags, &all, &mut out)?;
         let due = self
             .last_error_browse
             .is_none_or(|t| t.elapsed() >= ERROR_BROWSE_INTERVAL);
@@ -428,14 +685,7 @@ impl S7Plus {
             self.last_error_browse = Some(Instant::now());
             self.browse()?;
             let tree = self.tree()?;
-            let mut again = Vec::with_capacity(changed.len());
-            for pos in changed {
-                match self.resolve(&tree, tags[pos]) {
-                    Ok(a) => again.push((pos, a)),
-                    Err(e) => out[pos] = Some(failed(tags[pos], e)),
-                }
-            }
-            self.read_items(&tree, tags, &again, &mut out)?;
+            self.read_positions(&tree, tags, &changed, &mut out)?;
         }
         Ok(out
             .into_iter()
@@ -501,7 +751,7 @@ impl S7Plus {
                 .collect();
             let reply = self.io(|l| l.set_multi(&request))?;
             for (n, code) in reply.errors {
-                let pos = chunk[n as usize - 1].0;
+                let pos = chunk[self.reply_index(chunk.len(), n)?].0;
                 if program_changed(code) {
                     self.stale = true;
                 }
@@ -699,28 +949,9 @@ impl S7PlusDriver {
             .as_deref()
             .map(tls::parse_fingerprint)
             .transpose()?;
-        let up = Arc::new(AtomicBool::new(false));
-        let fingerprint: SeenFingerprint = Arc::new(Mutex::new(None));
-        let state = S7Plus {
-            host: host.clone(),
-            port,
-            options,
-            pin,
-            link: None,
-            up: Arc::clone(&up),
-            session_version: None,
-            browsed_version: None,
-            checked: false,
-            tree: None,
-            tree_generation: 0,
-            stale: false,
-            last_error_browse: None,
-            resolved: HashMap::new(),
-            max_read: DEFAULT_LIMIT,
-            max_write: DEFAULT_LIMIT,
-            info: CpuInfo::default(),
-            fingerprint: Arc::clone(&fingerprint),
-        };
+        let state = S7Plus::new(host.clone(), port, options, pin);
+        let up = Arc::clone(&state.up);
+        let fingerprint = Arc::clone(&state.fingerprint);
         Ok(S7PlusDriver {
             session: Session::new(state, session),
             up,
@@ -947,6 +1178,30 @@ mod tests {
             S7PlusDriver::new("127.0.0.1", options),
             Err(Error::Request { .. })
         ));
+    }
+
+    #[test]
+    fn a_reply_item_number_outside_the_request_is_a_comm_error() {
+        let mut state = S7Plus::new("plc".into(), DEFAULT_PORT, S7PlusOptions::default(), None);
+        assert_eq!(state.reply_index(3, 1).expect("first"), 0);
+        assert_eq!(state.reply_index(3, 3).expect("last"), 2);
+        for n in [0, 4] {
+            assert!(matches!(state.reply_index(3, n), Err(Error::Comm(_))));
+        }
+    }
+
+    #[test]
+    fn the_resolved_cache_starts_over_when_full() {
+        let tree = crate::s7plus::browse::tests::sample_tree();
+        let mut state = S7Plus::new("plc".into(), DEFAULT_PORT, S7PlusOptions::default(), None);
+        state.resolved_cap = 3;
+        for i in 1..=10 {
+            state
+                .resolve(&tree, &format!("Line1.Items[{i}]"))
+                .expect("item");
+            assert!(state.resolved.len() <= 3);
+        }
+        assert!(state.resolved.contains_key("Line1.Items[10]"));
     }
 
     #[test]

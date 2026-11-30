@@ -90,7 +90,8 @@ with S7PlusDriver("10.20.30.40") as plc:
 - Reads are batched by the PLC's item limit (100 items per request on most CPUs); a tag that fails has its
   `error` set and the others are unaffected.
 - `tags` holds the data blocks and the I, Q and M PLC tags; `data_types` the structure types they use.
-  Descriptions (tag comments) are not read.
+  A data block's comment is its `description` in `tags` (None without one); member comments are not read.
+  `tags_version` changes whenever a browse finds a different symbol table.
 - The certificate is not verified by default. To pin it, pass the fingerprint seen once:
   `S7PlusDriver("10.20.30.40", tls_fingerprint="AB:CD:...")`; another certificate fails `open` with a
   `CommError`.

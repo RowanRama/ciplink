@@ -158,8 +158,11 @@ fn reads_writes_and_browses_through_the_generic_calls() {
     // SAFETY (all calls below): a live handle and writable out pointers.
     let tags = h.json(|o| unsafe { ciplink_tags(h.0, o) });
     assert_eq!(tags["Line1"]["kind"], "data_block");
+    assert_eq!(tags["Line1"]["description"], "Main line");
     assert_eq!(tags["StartButton"]["type"], "BOOL");
+    assert_eq!(tags["StartButton"]["description"], Json::Null);
     let types = h.json(|o| unsafe { ciplink_data_types(h.0, o) });
+    assert_eq!(types["Recipe"]["members"]["Speed"]["type"], "REAL");
     assert!(
         types
             .as_object()
@@ -200,6 +203,14 @@ fn reads_writes_and_browses_through_the_generic_calls() {
     let st = unsafe { ciplink_s7plus_refresh_tags(h.0, &mut changed) };
     assert_eq!(st, CiplinkStatus::Ok, "{}", thread_error());
     assert!(!changed);
+    let mut version = 0u64;
+    // SAFETY: a live handle and a writable u64.
+    let st = unsafe { ciplink_s7plus_tags_version(h.0, &mut version) };
+    assert_eq!(st, CiplinkStatus::Ok, "{}", thread_error());
+    assert_eq!(version, 1, "one browse, unchanged by the refresh");
+    // SAFETY: a NULL output pointer is refused.
+    let st = unsafe { ciplink_s7plus_tags_version(h.0, ptr::null_mut()) };
+    assert_eq!(st, CiplinkStatus::InvalidArgument);
 }
 
 #[test]
@@ -245,6 +256,9 @@ fn cip_calls_are_unsupported() {
     let st = cip.status(|o| unsafe { ciplink_s7plus_fingerprint(cip.0, o) });
     assert_eq!(st, CiplinkStatus::Unsupported);
     let st = unsafe { ciplink_s7plus_refresh_tags(cip.0, &mut changed) };
+    assert_eq!(st, CiplinkStatus::Unsupported);
+    let mut version = 0u64;
+    let st = unsafe { ciplink_s7plus_tags_version(cip.0, &mut version) };
     assert_eq!(st, CiplinkStatus::Unsupported);
 }
 

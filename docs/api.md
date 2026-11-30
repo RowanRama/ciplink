@@ -306,7 +306,7 @@ their own: `ciplink_s7plus_new` in C, `ciplink::S7Plus` in C++ and `S7PlusDriver
 session core as the Logix driver, so everything above applies: one handle shared by threads, merged reads (at most
 the PLC's limit, usually 100 items, per request), async calls, subscriptions, connection events, reconnect and
 keep-alive (every 15 s by default). Tag names are TIA style: `Line1.Conveyor.Speed`, `Line1.Items[3]`, and PLC
-tags of the I, Q and M areas by their bare name (`StartButton`). Tag comments are not read, and the CIP-only calls
+tags of the I, Q and M areas by their bare name (`StartButton`). Only data block comments are read (the `description` of a data block in `tags`); member comments are not. The CIP-only calls
 (generic messages, device browsing, trends, PLC time, connection size) return `CIPLINK_STATUS_UNSUPPORTED`.
 
 Options (C keys; C# properties of `S7PlusOptions` in brackets):
@@ -324,7 +324,7 @@ The certificate is not checked by default. To pin it, connect once, read the fin
 
 | C | C++ | C# | What it does |
 |---|---|---|---|
-| `ciplink_tags` | `tags()` | `Tags()` | data blocks and I/Q/M tags by name (type, kind, dims, HMI flags); no I/O |
+| `ciplink_tags` | `tags()` | `Tags()` | data blocks and I/Q/M tags by name (type, kind, dims, HMI flags, a data block's comment as `description`); no I/O |
 | `ciplink_data_types` | `data_types()` | `DataTypes()` | structure types by name, with their members |
 | `ciplink_tag_list` (other arguments ignored) | `tag_list()` | `TagList()` | every symbol, flat: name, type, dims, access, crc, HMI flags |
 | `ciplink_tag_info` | `tag_info(name)` | `TagInfo(name)` | one name resolved; an unknown name is `CIPLINK_STATUS_REQUEST` |
@@ -332,6 +332,7 @@ The certificate is not checked by default. To pin it, connect once, read the fin
 | `ciplink_info` | | | `ciplink_get_plc_info` plus `fingerprint` |
 | `ciplink_s7plus_fingerprint` | `fingerprint()` | `CertificateFingerprint` | `"AB:CD:..."` of the latest handshake, null before one |
 | `ciplink_s7plus_refresh_tags` | `refresh_tags()` | `RefreshTags()` | browse again; true if the tags or types changed |
+| `ciplink_s7plus_tags_version` | `tags_version()` | `TagsVersion` | browses whose result differed (0 before the first); no I/O |
 
 Values follow [Values and results](values.md): BYTE, WORD, DWORD and LWORD are unsigned integers, TIME and S5TIME
 milliseconds, LTIME nanoseconds, the date and time types (DATE, TOD, DT, DTL, LDT) ISO 8601 strings, structures

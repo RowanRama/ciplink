@@ -26,8 +26,20 @@ pub(crate) const ERR_CRC: u64 = 0x8009_8900_12C9_FFEF;
 pub(crate) const ERR_VALUE: u64 = 0x8104_8800_0000_FFD8;
 /// Item error (invented): access not supported by the simulator, e.g. a whole array of structs (-41).
 pub(crate) const ERR_UNSUPPORTED: u64 = 0x8104_8800_0000_FFD7;
+/// Item error: a whole array of structures too large to send in one piece; its elements read (-47, spec 11.6).
+pub(crate) const ERR_TOO_LARGE: u64 = 0x8009_8900_0C18_FFD1;
 /// Softdatatype of a plain STRUCT / UDT member.
 const STRUCT_SDT: u8 = 17;
+/// Softdatatype of an FB instance member (its CRC type code, spec 11.7).
+const FB_SDT: u8 = 21;
+/// Type RIDs of PLC data types (struct form) and of FBs (instance types): base + n, n = 1, 2, ...
+pub(crate) const UDT_BASE: u32 = 0x9100_0000;
+const FB_BASE: u32 = 0x9300_0000;
+
+/// An FB type (its instances are members of offset-info type 15).
+fn is_fb(rid: u32) -> bool {
+    rid & 0xFFFF_0000 == FB_BASE
+}
 
 const SUB_DB: u32 = 2550;
 const SUB_AREA: u32 = 3736;
@@ -604,6 +616,8 @@ enum Form {
     Struct,
     /// DB form (1503 = 1): blocks and areas, offset-info types 8 to 13.
     Db,
+    /// FB / instance type (1503 = 2): offset-info types 8 to 13 and 15 (FB instances).
+    Fb,
 }
 
 #[derive(Clone, Debug)]
@@ -664,6 +678,8 @@ impl Data {
 #[derive(Clone, Debug)]
 pub(crate) struct Block {
     pub name: String,
+    /// Block comment (attribute 4288); empty for none.
+    pub comment: String,
     /// Object RID (DB: 0x8A0E0000 + number, area: 80 / 81 / 82); also the access area.
     pub rid: u32,
     pub type_rid: u32,
@@ -676,6 +692,10 @@ pub(crate) struct Model {
     pub types: IndexMap<u32, TypeDef>,
     pub dbs: Vec<Block>,
     pub areas: Vec<Block>,
+    /// PLC data types by name, with their type RIDs (the block list names them).
+    pub udts: Vec<(String, u32)>,
+    /// A whole array of structures larger than this many bytes is refused with -47.
+    pub max_struct_array_bytes: Option<u32>,
 }
 
 /// A resolved address.
@@ -748,6 +768,7 @@ fn type_code(sdt: u8) -> u8 {
 struct Builder {
     types: IndexMap<u32, TypeDef>,
     udts: Vec<(String, u32)>,
+    fbs: Vec<(String, u32)>,
 }
 
 impl Builder {
@@ -776,7 +797,8 @@ impl Builder {
             Shape::Leaf(e) => e.sdt(optimized),
             Shape::Struct(DTL_RID) => 67,
             Shape::Struct(TIMER_RID) => 31,
-            Shape::Struct(_) => 17,
+            Shape::Struct(rid) if is_fb(*rid) => FB_SDT,
+            Shape::Struct(_) => STRUCT_SDT,
             Shape::Array { elem, .. } => Self::sdt(elem, optimized),
         }
     }
@@ -851,11 +873,14 @@ impl Builder {
             _ => self
                 .udts
                 .iter()
+                .chain(&self.fbs)
                 .find(|(name, _)| name.eq_ignore_ascii_case(text))
                 .map(|&(_, rid)| rid)
                 .filter(|rid| self.types.contains_key(rid))
                 .map(Shape::Struct)
-                .ok_or_else(|| err("unknown type (a UDT can only use UDTs declared before it)")),
+                .ok_or_else(|| {
+                    err("unknown type (a UDT or FB can only use types declared before it)")
+                }),
         }
     }
 
@@ -879,6 +904,20 @@ impl Builder {
                 return Err(ConfigError::new(format!("bad member name {member_name:?}")));
             }
             let shape = self.shape(&detail.data_type, &detail.members, ids, !area, classic)?;
+            let fb = |s: &Shape| matches!(s, Shape::Struct(rid) if is_fb(*rid));
+            match &shape {
+                Shape::Struct(_) if fb(&shape) && form == Form::Struct => {
+                    return Err(ConfigError::new(format!(
+                        "member {member_name}: FB instances only in blocks and FBs"
+                    )));
+                }
+                Shape::Array { elem, .. } if fb(elem) => {
+                    return Err(ConfigError::new(format!(
+                        "member {member_name}: arrays of FB instances are not simulated"
+                    )));
+                }
+                _ => {}
+            }
             let lid = detail.lid.unwrap_or(next);
             if lid < 2 || built.iter().any(|m| m.lid == lid) {
                 return Err(ConfigError::new(format!(
@@ -1096,14 +1135,22 @@ impl Model {
         let mut builder = Builder {
             types: IndexMap::new(),
             udts: Vec::new(),
+            fbs: Vec::new(),
         };
         for (i, name) in config.types.keys().enumerate() {
-            builder.udts.push((name.clone(), 0x9100_0001 + i as u32));
+            builder.udts.push((name.clone(), UDT_BASE + 1 + i as u32));
         }
         for (i, (_, udt)) in config.types.iter().enumerate() {
-            let rid = 0x9100_0001 + i as u32;
+            let rid = UDT_BASE + 1 + i as u32;
             let mut ids = StructIds { base: rid, next: 1 };
             builder.build(rid, "", Form::Struct, false, &udt.members, &mut ids)?;
+        }
+        // FBs after the UDTs they use; an FB uses the FBs declared before it (multi-instances)
+        for (i, (name, fb)) in config.fbs.iter().enumerate() {
+            let rid = FB_BASE + 1 + i as u32;
+            let mut ids = StructIds { base: rid, next: 1 };
+            builder.build(rid, "", Form::Fb, false, &fb.members, &mut ids)?;
+            builder.fbs.push((name.clone(), rid));
         }
         let mut dbs = Vec::new();
         for db in &config.dbs {
@@ -1144,12 +1191,15 @@ impl Model {
             types: builder.types,
             dbs: Vec::new(),
             areas: Vec::new(),
+            udts: builder.udts,
+            max_struct_array_bytes: config.max_struct_array_bytes,
         };
         for (db, rid) in dbs {
             let mut data = model.default_data(&Shape::Struct(rid));
             model.apply_values(rid, &mut data, &db.members)?;
             model.dbs.push(Block {
                 name: db.name.clone(),
+                comment: db.comment.clone(),
                 rid: DB_AREA + u32::from(db.number),
                 type_rid: rid,
                 data,
@@ -1160,6 +1210,7 @@ impl Model {
             model.apply_values(rid, &mut data, members)?;
             model.areas.push(Block {
                 name: name.to_owned(),
+                comment: String::new(),
                 rid: area,
                 type_rid: rid,
                 data,
@@ -1327,6 +1378,15 @@ impl Model {
         match (&target.shape, target.element) {
             // an element of an array of structs comes as a one-element array of structs
             (Shape::Struct(rid), true) => self.packed_array(*rid, std::slice::from_ref(data)),
+            // a real CPU refuses a large whole array of structs while its elements read (spec 11.6)
+            (Shape::Array { elem, counts, .. }, false)
+                if matches!(elem.as_ref(), Shape::Struct(_))
+                    && self.max_struct_array_bytes.is_some_and(|max| {
+                        u64::from(self.elem_size(elem).0) * total(counts) > u64::from(max)
+                    }) =>
+            {
+                Err(ERR_TOO_LARGE)
+            }
             _ => self.wire_value(&target.shape, data),
         }
     }
@@ -1352,6 +1412,15 @@ impl Model {
     fn wire_value(&self, shape: &Shape, data: &Data) -> Result<Value, u64> {
         match (shape, data) {
             (Shape::Leaf(_), Data::Leaf(value)) => Ok(value.clone()),
+            // a whole FB instance comes as a normal struct of its members by LID (bench notes)
+            (Shape::Struct(rid), Data::Node(items)) if is_fb(*rid) => {
+                let t = self.types.get(rid).ok_or(ERR_NO_LID)?;
+                let mut elements = Vec::with_capacity(items.len());
+                for (m, item) in t.members.iter().zip(items) {
+                    elements.push((m.lid, self.wire_value(&m.shape, item)?));
+                }
+                Ok(Value::Struct(*rid, elements))
+            }
             (Shape::Struct(rid), _) => {
                 let t = self.types.get(rid).ok_or(ERR_NO_LID)?;
                 let mut bytes = vec![0u8; t.size as usize];
@@ -1818,7 +1887,14 @@ impl Model {
             (404, Value::UDInt(0)),
             (529, Value::ULInt(t.timestamp)),
             (1502, Value::UDInt(t.size)),
-            (1503, Value::DInt(i32::from(t.form == Form::Db))),
+            (
+                1503,
+                Value::DInt(match t.form {
+                    Form::Struct => 0,
+                    Form::Db => 1,
+                    Form::Fb => 2,
+                }),
+            ),
             (
                 611,
                 Value::Struct(
@@ -1857,7 +1933,7 @@ impl Model {
     }
 
     fn vartype(&self, t: &TypeDef, m: &Member) -> Vec<u8> {
-        let db = t.form == Form::Db;
+        let db = t.form != Form::Struct;
         let mut out = Vec::with_capacity(32);
         out.extend_from_slice(&m.lid.to_le_bytes());
         out.extend_from_slice(&m.crc.to_le_bytes());
@@ -1878,6 +1954,16 @@ impl Model {
                 u16le(&mut info, off);
                 u16le(&mut info, off);
                 1
+            }
+            // FB instance (type 15): u16, u16, opt, non-opt, relation ID, 4 u32, retain and volatile offsets
+            Shape::Struct(rid) if is_fb(*rid) => {
+                u16le(&mut info, 0);
+                u16le(&mut info, 0);
+                u32le(&mut info, off);
+                u32le(&mut info, off);
+                u32le(&mut info, *rid);
+                info.extend_from_slice(&[0; 24]);
+                8 // + 7 below
             }
             Shape::Struct(rid) => {
                 u16le(&mut info, 0);

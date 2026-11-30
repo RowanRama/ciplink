@@ -1110,7 +1110,8 @@ public:
     }
 
     /// Top-level tags (data blocks and I/Q/M PLC tags) by name: {name, type, kind, softdatatype, dims,
-    /// lower_bounds, string_length, lid, member_crc, hmi_visible, hmi_accessible, hmi_read_only}. No I/O.
+    /// lower_bounds, string_length, lid, member_crc, hmi_visible, hmi_accessible, hmi_read_only, description
+    /// (a data block's comment, else null)}. No I/O.
     Value tags() { return parse_json(json_call([&](char** o) { return ciplink_tags(h(), o); })); }
     /// Structure types by name: {name, rid, interface_timestamp, members}. No I/O.
     Value data_types() { return parse_json(json_call([&](char** o) { return ciplink_data_types(h(), o); })); }
@@ -1137,6 +1138,13 @@ public:
         bool changed = false;
         detail::check(ciplink_s7plus_refresh_tags(h(), &changed));
         return changed;
+    }
+    /// The number of browses whose result differed (0 before the first browse); it changes when the tags or
+    /// types change. No I/O.
+    uint64_t tags_version() {
+        uint64_t version = 0;
+        detail::check(ciplink_s7plus_tags_version(h(), &version));
+        return version;
     }
 };
 

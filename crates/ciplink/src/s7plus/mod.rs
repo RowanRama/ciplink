@@ -13,8 +13,11 @@
 //! `String`, structures as `Struct`, arrays as `Array`. A result's `data_type` is the S7 type name (`"WORD"`,
 //! `"DTL"`, `"REAL[50]"`).
 //!
-//! Not supported: the legacy non-TLS login, password login, tag comments (descriptions), hardware trends,
-//! alarms and CPU start / stop.
+//! A whole FB instance reads as a `Struct` of its members (read one by one); a whole array of structures the
+//! PLC refuses as too large is read element by element. A data block's comment is its tag's `description`.
+//!
+//! Not supported: the legacy non-TLS login, password login, member comments, elements of multi-dimensional
+//! arrays, hardware trends, alarms and CPU start / stop.
 
 mod browse;
 mod codec;
