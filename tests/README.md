@@ -9,7 +9,7 @@ uv run --no-project --isolated -p 3.12 --with target/wheels/<wheel> --with pytes
 
 | Directory | What | Needs |
 |---|---|---|
-| `offline/` | path parsing, data types and custom types, packets, tags, credentials and metadata helpers, the examples, connection lifecycle, and that every documented import path still imports (`test_public_api.py`) | nothing |
+| `offline/` | path parsing, data types and custom types, packets, tags, credentials and metadata helpers, the examples, connection lifecycle, and that every documented import path still imports (`test_public_api.py`); the read-only hardware runners of `tools/hw` (against `ciplink-sim`) and the hardware page being in sync with its results | nothing; cargo for the runner tests, which build and start the simulator (skipped without it) |
 | `online/` | reads and writes of every kind of tag in `pycomm3.L5X` | a PLC loaded with `pycomm3.L5X`, its path in `PLCPATH`; or `tools/sim/run_online_tests.py`, which loads the project into the simulator |
 
 ## Where the other tests went

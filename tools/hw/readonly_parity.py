@@ -7,11 +7,19 @@ Every request frame passes through a write guard first. Anything that is not a r
 sent: Write Tag (fragmented), Read-Modify-Write, Set_Attribute*, wall clock set, metadata authentication, and any
 other unknown service.
 
-    python tools/hw/readonly_parity.py --address 192.0.2.10 --wheel target/wheels/ciplink-...whl [--out DIR]
+    python tools/hw/readonly_parity.py --address 192.0.2.10 [--wheel target/wheels/ciplink-...whl] [--out DIR]
     python tools/hw/readonly_parity.py --self-test-guard        # proves the guard blocks writes, no network
 
 Internally it runs itself as ``--run ref|rust`` in a subprocess per implementation (both packages are named
-ciplink, so they cannot share a process).
+ciplink, so they cannot share a process): with ``--wheel`` in throwaway uv environments, else with this
+interpreter and its installed ``ciplink``.
+
+The run lands in target/hw/<YYYY-MM-DD>_<product>/: ref.json and rust.json (every step's frames and results),
+report.json (the comparison) and summary.json (see hwlib.py: device identity without serial or controller name,
+pass/fail and timings per step).  It exits 1 if any step's frames or results differ, or if the package raised in
+any step (an unreachable controller fails both drivers the same way).  Values that differ are counted, not failed
+(a live controller changes between the two runs), and so are scalar bit strings, which the reference took for BOOL
+arrays (fixed in 0.3.4).
 """
 
 import argparse
@@ -22,6 +30,9 @@ import subprocess
 import sys
 import tempfile
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hwlib  # noqa: E402  (imports no ciplink: the reference must be registered first)
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -142,7 +153,7 @@ def run(impl, address):
             original(message)
         plc._send = guarded
 
-    out = {"impl": impl, "module": ciplink.__file__, "steps": []}
+    out = {"impl": impl, "module": ciplink.__file__, "version": ciplink.__version__, "steps": []}
 
     def step(name, fn):
         start, cpu = time.perf_counter(), time.process_time()
@@ -220,8 +231,17 @@ def run(impl, address):
 
 # ------------------------------------------------------------------------------------------------- compare
 
+BIT_STRINGS = ("BYTE", "WORD", "DWORD", "LWORD")
+
+
+def known_fix(x, y):
+    """a scalar bit string: the reference took it for a BOOL array (bit 0), the package gives its bits (0.3.4)"""
+    return x["type"] == "BOOL" and y["type"] in BIT_STRINGS and (x["tag"], x["error"]) == (y["tag"], y["error"])
+
+
 def compare(ref, rust):
-    report = {"steps": [], "frame_mismatch_steps": [], "result_mismatches": 0, "value_only_differences": 0}
+    report = {"steps": [], "frame_mismatch_steps": [], "result_mismatches": 0, "value_only_differences": 0,
+              "known_differences": 0}
     for a, b in zip(ref["steps"], rust["steps"]):
         same_frames = a["frames"] == b["frames"]
         first = None
@@ -232,10 +252,12 @@ def compare(ref, rust):
                                                    "ref_frames": len(a["frames"]), "rust_frames": len(b["frames"]),
                                                    "ref": a["frames"][first][:400] if first < len(a["frames"]) else None,
                                                    "rust": b["frames"][first][:400] if first < len(b["frames"]) else None})
-        diff_struct, diff_value = 0, 0
+        diff_struct, diff_value, diff_known = 0, 0, 0
         if isinstance(a["value"], list) and a["value"] and isinstance(a["value"][0], dict) and "tag" in a["value"][0]:
             for x, y in zip(a["value"], b["value"] or []):
-                if (x["tag"], x["type"], x["kind"], x["error"]) != (y["tag"], y["type"], y["kind"], y["error"]):
+                if known_fix(x, y):
+                    diff_known += 1
+                elif (x["tag"], x["type"], x["kind"], x["error"]) != (y["tag"], y["type"], y["kind"], y["error"]):
                     diff_struct += 1
                 elif x["value"] != y["value"]:
                     diff_value += 1  # a live controller: values may change between the two runs
@@ -245,8 +267,10 @@ def compare(ref, rust):
             diff_struct += 1
         report["result_mismatches"] += diff_struct
         report["value_only_differences"] += diff_value
+        report["known_differences"] += diff_known
         report["steps"].append({"step": a["name"], "frames": len(a["frames"]), "frames_identical": same_frames,
                                 "result_mismatches": diff_struct, "value_differences": diff_value,
+                                "known_differences": diff_known,
                                 "ref_wall_ms": a["wall_ms"], "rust_wall_ms": b["wall_ms"],
                                 "ref_cpu_ms": a["cpu_ms"], "rust_cpu_ms": b["cpu_ms"],
                                 "ref_error": a["error"], "rust_error": b["error"]})
@@ -292,46 +316,82 @@ def self_test_guard():
             sys.exit(1)
 
 
-def main():
+def step_ok(s):
+    """a step passes if its frames and results match and the package did not raise"""
+    return s["frames_identical"] and not s["result_mismatches"] and not s["rust_error"]
+
+
+def info_of(rust):
+    return next(s["value"] for s in rust["steps"] if s["name"] == "info") or {}
+
+
+def summarize(report, rust, out):
+    """summary.json of the comparison: the device without its serial or name, each step passed per step_ok"""
+    info = info_of(rust)
+    run = hwlib.Run("Logix", "EtherNet/IP (CIP)")
+    run.extra["scope"] = "read-only parity with the reference driver"
+    run.steps = [{"name": s["step"], "ok": step_ok(s),
+                  "ms": s["rust_wall_ms"], "ref_ms": s["ref_wall_ms"], "frames": s["frames"],
+                  "frames_identical": s["frames_identical"], "result_mismatches": s["result_mismatches"],
+                  "value_differences": s["value_differences"], "known_differences": s["known_differences"],
+                  "error": s["rust_error"]} for s in report["steps"]]
+    run.extra |= {"tag_count": rust["tag_count"], "frames_total": rust["frames_total"],
+                  "result_mismatches": report["result_mismatches"],
+                  "value_only_differences": report["value_only_differences"],
+                  "known_differences": report["known_differences"],
+                  "frame_mismatch_steps": [m["step"] for m in report["frame_mismatch_steps"]]}
+    run.write(out, {"vendor": info.get("vendor"), "product_name": info.get("product_name"),
+                    "product_code": info.get("product_code"),
+                    "firmware": hwlib.firmware(info.get("revision"))}, rust.get("version"))
+    return run.ok
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--address")
-    parser.add_argument("--wheel")
-    parser.add_argument("--out", default=os.path.join(ROOT, "target", "hw"))
+    parser.add_argument("--address", help="the controller to read (required: there is no default)")
+    parser.add_argument("--wheel", help="the ciplink wheel to test (default: this interpreter's ciplink)")
+    parser.add_argument("--out", default=hwlib.OUT)
     parser.add_argument("--run", choices=("ref", "rust"))
     parser.add_argument("--self-test-guard", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.self_test_guard:
         return self_test_guard()
+    if not args.address:
+        parser.error("--address is required")
     if args.run:
         print(json.dumps(run(args.run, args.address)))
-        return
+        return 0
     self_test_guard()
-    os.makedirs(args.out, exist_ok=True)
     me = os.path.abspath(__file__)
-    base = ["uv", "run", "--no-project", "--isolated", "--python", "3.12"]
     runs = {}
-    for impl, extra in (("ref", []), ("rust", ["--with", os.path.abspath(args.wheel)])):
-        proc = subprocess.run(base + extra + ["python", me, "--run", impl, "--address", args.address],
+    for impl in ("ref", "rust"):
+        if args.wheel:
+            extra = ["--with", os.path.abspath(args.wheel)] if impl == "rust" else []
+            cmd = ["uv", "run", "--no-project", "--isolated", "--python", "3.12", *extra, "python"]
+        else:
+            cmd = [sys.executable]
+        proc = subprocess.run(cmd + [me, "--run", impl, "--address", args.address],
                               capture_output=True, text=True, cwd=ROOT)
         if proc.returncode:
             print(proc.stderr[-4000:])
             sys.exit(f"{impl} run failed")
         runs[impl] = json.loads(proc.stdout.strip().splitlines()[-1])
-        with open(os.path.join(args.out, f"{impl}.json"), "w") as file:
-            json.dump(runs[impl], file)
         print(f"{impl}: {runs[impl]['module']}, {runs[impl]['tag_count']} tags, {runs[impl]['frames_total']} frames")
     report = compare(runs["ref"], runs["rust"])
-    with open(os.path.join(args.out, "report.json"), "w") as file:
-        json.dump(report, file, indent=1)
+    out = hwlib.run_dir(args.out, info_of(runs["rust"]).get("product_name"))
+    for name, data in (("ref", runs["ref"]), ("rust", runs["rust"]), ("report", report)):
+        with open(os.path.join(out, f"{name}.json"), "w") as file:
+            json.dump(data, file, indent=1 if name == "report" else None)
     for s in report["steps"]:
-        flag = "ok " if s["frames_identical"] and not s["result_mismatches"] else "DIFF"
+        flag = "ok  " if step_ok(s) else "FAIL"
         print(f"{flag} {s['step']:<20} frames {s['frames']:>4} identical={s['frames_identical']!s:<5} "
               f"mismatch={s['result_mismatches']} values={s['value_differences']}  "
               f"wall {s['ref_wall_ms']:>8} / {s['rust_wall_ms']:>8} ms  cpu {s['ref_cpu_ms']:>7} / {s['rust_cpu_ms']:>7} ms"
               + (f"  ref_err={s['ref_error']}" if s["ref_error"] else "") + (f"  rust_err={s['rust_error']}" if s["rust_error"] else ""))
-    print(json.dumps({k: report[k] for k in ("result_mismatches", "value_only_differences")}),
+    print(json.dumps({k: report[k] for k in ("result_mismatches", "value_only_differences", "known_differences")}),
           f"frame-mismatch steps: {[m['step'] for m in report['frame_mismatch_steps']]}")
+    return 0 if summarize(report, runs["rust"], args.out) else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -8,6 +8,8 @@
 | SLC | SLC 500, MicroLogix | `SLCDriver` | `slc::driver::SlcDriver` | `SlcDriver` | `ciplink::Slc` | `ciplink_slc_new` |
 | CIP | any EtherNet/IP device: generic messages, identity, browsing | `CIPDriver` | `cip::CipDriver` | `CipDriver` | `ciplink::Cip` | `ciplink_cip_new` |
 
+Which models and firmware have been run on real devices is on [Hardware compatibility](hardware.md).
+
 Each driver holds one connection to one device. Create more drivers for more connections.
 
 ## Connect
