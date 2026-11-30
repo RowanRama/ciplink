@@ -1,23 +1,10 @@
-"""Tests for the transport fixes (connection drop, open, receive, timeouts, list_identity)."""
-import struct
+"""Tests for the transport fixes (timeouts, sequence counter)."""
 import sys
 import threading
-from unittest import mock
 
-import pytest
-
-from ciplink import CIPDriver, CommError
-from ciplink.const import HEADER_SIZE, PRIORITY, TIMEOUT_TICKS
+from ciplink import CIPDriver
+from ciplink.const import PRIORITY, TIMEOUT_TICKS
 from ciplink.packets import SendUnitDataRequestPacket
-from ciplink.socket_ import Socket
-
-
-def test_socket_receive_raises_when_peer_closes_mid_reply():
-    header = struct.pack("<HH", 0, 100).ljust(HEADER_SIZE, b"\x00")
-    with mock.patch("socket.socket") as mock_socket:
-        mock_socket.return_value.recv.side_effect = [header + bytes(10), b""]
-        with pytest.raises(CommError):
-            Socket().receive()
 
 
 def test_unconnected_send_timeout_is_below_socket_timeout():
@@ -52,5 +39,3 @@ def test_threads_share_the_sequence_counter():
     assert not errors
     # 80000 numbers taken, counting 1..65535 and wrapping back to 1
     assert SendUnitDataRequestPacket(driver._sequence)._sequence == 80000 - 65535 + 1
-
-

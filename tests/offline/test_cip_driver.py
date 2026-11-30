@@ -19,7 +19,6 @@ from ciplink import (
     RequestError,
     parse_connection_path,
 )
-from ciplink.socket_ import Socket
 
 from . import Mocket
 
@@ -133,10 +132,8 @@ def test_close_raises_no_error_on_close_with_registered_session():
 
 
 def test_open_raises_commerror_on_connect_fail():
-    with mock.patch.object(Socket, "connect") as mock_connect:
-        mock_connect.side_effect = Exception
-        driver = CIPDriver(CONNECT_PATH)
-        with pytest.raises(CommError):
-            driver.open()
+    driver = CIPDriver("127.0.0.1:1", socket_timeout=0.5)  # nothing listens on port 1
+    with pytest.raises(CommError):
+        driver.open()
 
 
