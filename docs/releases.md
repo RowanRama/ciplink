@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- :white_check_mark: [Hardware compatibility](hardware.md): a wiki page of the dated runs on real devices (a
+  GuardLogix 5580 at firmware 37.13, frame-identical to the reference driver; an S7-1500 F-CPU at V3.1) and of the
+  supported families that have only run against the simulator, generated from `docs/hardware/results.jsonl` (CI
+  checks it is in sync). New read-only runners for S7comm-plus, Modbus and SLC/MicroLogix
+  (`tools/hw/*_readonly.py`, with `--soak` and `--watch`); they and `tools/hw/readonly_parity.py` write
+  `target/hw/<date>_<product>/summary.json` and exit non-zero when a step fails or frames differ, and
+  `tools/hw/append_result.py` adds a run to the page.
 - :bug: a successful Forward Open reply too short to hold the target connection ID now fails the open with a
   `ResponseError` instead of opening with a truncated ID.
 - :bug: a TCP connect that fails keeps the OS error: `Failed to open socket to host:port: <reason>` (refused,

@@ -143,6 +143,7 @@ that tag's result rather than thrown, so one bad tag never fails a whole batch.
 | **Throughput** | many tags packed into each packet, with large values fragmented and chunked automatically |
 | **Tag discovery** | the tag list and UDT definitions are uploaded on connect, or loaded on first use with `lazy_tags`; a tag cache file makes restarts near-instant |
 | **Online-edit safe** | tags are addressed by instance ID and checked against the controller's tag-table version, so an online edit never silently returns the wrong tag |
+| **Hardware evidence** | which models and firmware have been run on real devices, and what has only run against the simulator: [Hardware compatibility](hardware.md) |
 | **Extras** | [tag descriptions](descriptions.md), PLC clock, [device discovery and RSWho-style browsing](browsing.md), [controller-side trends](trends.md), a [tag server](server.md) for web apps, an opt-in [adapter](adapter.md) role, and a [simulated controller](simulator.md) for tests |
 
 The C, C++ and C# examples in this wiki are fragments: put them inside `main` (C, C++) or a top-level program

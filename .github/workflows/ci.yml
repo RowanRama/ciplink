@@ -51,7 +51,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
 
-  # the frozen reference driver, the fixtures and tables generated from it, and the generated C header
+  # the frozen reference driver, the fixtures and tables generated from it, the generated C header and hardware page
   generated:
     runs-on: ubuntu-latest
     steps:
@@ -72,6 +72,8 @@ jobs:
           uv run --no-project --isolated -p 3.12 --with pytest python tools/fixtures/gen_all.py
           git diff --text --exit-code crates/ciplink/tests/fixtures crates/ciplink/src/tables.rs crates/ciplink/src/logix/bundle_data.rs
           test -z "$(git ls-files --others --exclude-standard crates/ciplink/tests/fixtures crates/ciplink/src)"
+      - name: the hardware compatibility page is generated from docs/hardware/results.jsonl
+        run: uv run --no-project --isolated -p 3.12 python tools/hw/gen_matrix.py --check
       - name: ciplink.h is cbindgen's output
         run: |
           cargo install cbindgen --version 0.29.4 --locked
