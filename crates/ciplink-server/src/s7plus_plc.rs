@@ -108,6 +108,10 @@ impl Plc for S7PlusPlc {
         0
     }
 
+    fn session_stats(&self) -> Option<ciplink::session::SessionStats> {
+        Some(self.driver.stats())
+    }
+
     fn describes(&self) -> bool {
         true
     }

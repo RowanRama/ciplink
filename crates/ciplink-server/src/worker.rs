@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use ciplink::Value;
 use ciplink::cip::TagResult;
+use ciplink::session::SessionStats;
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json, json};
 
@@ -26,6 +27,10 @@ const MISSING_RETRY: f64 = 10.0;
 const GROUP_RETRY: f64 = 60.0;
 /// Most queued writes run between two packets of a cycle, so a flood of writes never stops the polling.
 const WRITE_BATCH: usize = 4;
+/// Most tags whose read errors are counted one by one; errors of tags past it count in the total only.
+pub const MAX_TAG_ERRORS: usize = 50;
+/// Most missing tags listed by name.
+pub const MAX_MISSING_LISTED: usize = 100;
 
 /// Test hooks: what the Python tests monkeypatch on `PlcWorker` (`backoff`, `missing_retry`, `group_retry`) and the
 /// clock and wait they swap for fake ones.
@@ -123,11 +128,43 @@ pub struct Structure {
     pub types: Map<String, Json>,
 }
 
-/// Counters for `/health` and `/stats`.
+/// The read errors of one tag.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TagErrors {
+    /// Reads of the tag that failed (missing tags not counted).
+    pub count: u64,
+    /// The last error's message.
+    pub error: String,
+}
+
+/// Counters for `/health`, `/stats`, `/metrics` and `/status`.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     /// Duration of the last tick.
     pub last_cycle_ms: Option<f64>,
+    /// Mean duration of the ticks.
+    pub avg_cycle_ms: Option<f64>,
+    /// Longest tick.
+    pub max_cycle_ms: Option<f64>,
+    /// Poll ticks run.
+    pub cycles: u64,
+    /// Tags read by the ticks, in total.
+    pub tags_polled: u64,
+    /// Tag reads that failed (quality `bad`), in total.
+    pub read_errors: u64,
+    /// The read errors of the first [`MAX_TAG_ERRORS`] tags that had one.
+    pub tag_errors: IndexMap<String, TagErrors>,
+    /// Writes that went through.
+    pub writes_ok: u64,
+    /// Writes that failed: refused, rejected by the PLC or lost with the connection.
+    pub writes_failed: u64,
+    /// The last connection error: an open that failed, or the error that lost the link.
+    pub last_error: Option<String>,
+    /// Its time, ms since the epoch.
+    pub last_error_ts: Option<i64>,
+    /// The driver's connection diagnostics, as of the end of the last tick (or the failed open); None for the mock.
+    /// The driver is made again for each connection, so its counters start over at each reconnect.
+    pub session: Option<SessionStats>,
     /// Time of the last good tick, ms since the epoch.
     pub last_ok_ts: Option<i64>,
     /// Read services sent in the last tick, after planning.
@@ -203,6 +240,8 @@ struct Shared {
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     epoch: Instant,
     state: Mutex<&'static str>,
+    /// When `state` last changed.
+    since: Mutex<Instant>,
     inner: Mutex<Inner>,
     writes: Mutex<VecDeque<WriteRequest>>,
     wake: Condvar,
@@ -249,6 +288,7 @@ impl PlcWorker {
                 on_event,
                 epoch: Instant::now(),
                 state: Mutex::new("connecting"),
+                since: Mutex::new(Instant::now()),
                 inner: Mutex::new(Inner::default()),
                 writes: Mutex::new(VecDeque::new()),
                 wake: Condvar::new(),
@@ -290,6 +330,21 @@ impl PlcWorker {
     /// `connecting`, `connected`, `disconnected` or `stopped`.
     pub fn state(&self) -> &'static str {
         *lock(&self.shared.state)
+    }
+
+    /// Seconds in the current state.
+    pub fn state_seconds(&self) -> f64 {
+        lock(&self.shared.since).elapsed().as_secs_f64()
+    }
+
+    /// (tags the PLC does not have or will not let be read, sorted, at most [`MAX_MISSING_LISTED`]; their number).
+    pub fn missing(&self) -> (Vec<String>, usize) {
+        let inner = lock(&self.shared.inner);
+        let mut names: Vec<String> = inner.missing.keys().cloned().collect();
+        let count = names.len();
+        names.sort();
+        names.truncate(MAX_MISSING_LISTED);
+        (names, count)
     }
 
     /// The tag table version, null when unknown.
@@ -405,7 +460,8 @@ impl PlcWorker {
     /// Queues a write, run between the packets of the current tick; `done` gets the result. Never retried.
     pub fn write(&self, tag: &str, value: Value, done: WriteDone) {
         if self.state() != "connected" {
-            done(WriteResult::failed("PLC not connected", "refused"));
+            self.shared
+                .finish(done, WriteResult::failed("PLC not connected", "refused"));
             return;
         }
         let mut writes = lock(&self.shared.writes);
@@ -533,6 +589,7 @@ impl Shared {
             changed
         };
         if changed {
+            *lock(&self.since) = Instant::now();
             log::info!("{}: {state}", self.name);
             self.emit(Event::Status(self.name.clone(), state));
         }
@@ -723,12 +780,14 @@ impl Shared {
         while !self.stop.load(Ordering::SeqCst) {
             match (self.factory)(&self.cfg) {
                 Ok(mut plc) => {
-                    if let Err(err) = self.connected(plc.as_mut(), &mut attempt) {
-                        log::warn!("{}: {err}", self.name);
+                    let result = self.connected(plc.as_mut(), &mut attempt);
+                    lock(&self.stats).session = plc.session_stats();
+                    if let Err(err) = result {
+                        self.failed(err);
                     }
                     plc.close();
                 }
-                Err(err) => log::warn!("{}: {err}", self.name),
+                Err(err) => self.failed(err),
             }
             if self.stop.load(Ordering::SeqCst) {
                 break;
@@ -746,6 +805,27 @@ impl Shared {
         }
         *lock(&self.state) = "stopped"; // later writes are refused
         self.fail_writes("server stopping");
+    }
+
+    /// Logs and records a connection error.
+    fn failed(&self, err: String) {
+        log::warn!("{}: {err}", self.name);
+        let mut stats = lock(&self.stats);
+        stats.last_error = Some(err);
+        stats.last_error_ts = Some(now_ms());
+    }
+
+    /// Counts a write's outcome and hands it to its caller.
+    fn finish(&self, done: WriteDone, result: WriteResult) {
+        {
+            let mut stats = lock(&self.stats);
+            if result.ok {
+                stats.writes_ok += 1;
+            } else {
+                stats.writes_failed += 1;
+            }
+        }
+        done(result);
     }
 
     fn connected(&self, plc: &mut dyn Plc, attempt: &mut usize) -> Result<(), String> {
@@ -771,6 +851,7 @@ impl Shared {
                 let mut stats = lock(&self.stats);
                 stats.reads_per_cycle = services;
                 stats.tags_per_cycle = tags.len();
+                stats.tags_polled += tags.len() as u64;
             }
             self.describe(plc);
             if boundary {
@@ -778,10 +859,17 @@ impl Shared {
             }
             self.run_writes(plc)?;
             let elapsed = self.clock() - start;
+            let session = plc.session_stats();
             {
                 let mut stats = lock(&self.stats);
+                let ms = elapsed * 1000.0;
+                stats.cycles += 1;
+                let avg = stats.avg_cycle_ms.unwrap_or(0.0);
+                stats.avg_cycle_ms = Some(avg + (ms - avg) / stats.cycles as f64);
+                stats.max_cycle_ms = Some(stats.max_cycle_ms.unwrap_or(0.0).max(ms));
                 stats.last_ok_ts = Some(now_ms());
-                stats.last_cycle_ms = Some(round1(elapsed * 1000.0));
+                stats.last_cycle_ms = Some(round1(ms));
+                stats.session = session;
                 if elapsed > tick {
                     stats.overruns += 1;
                 }
@@ -798,6 +886,7 @@ impl Shared {
     fn apply(&self, results: HashMap<String, TagResult>, start: f64, deadband: bool) {
         let t = now_ms();
         let mut changes = Vec::new();
+        let mut errors = Vec::new();
         {
             let mut inner = lock(&self.inner);
             let mut ordered: Vec<(String, TagResult)> = results.into_iter().collect();
@@ -808,6 +897,11 @@ impl Shared {
                 }
                 let old = inner.cache.get(&tag).cloned();
                 let entry = merge(old.as_ref(), &result, t);
+                if entry.quality == "bad"
+                    && let Some(error) = &result.error
+                {
+                    errors.push((tag.clone(), error.message.clone()));
+                }
                 if entry.quality == "missing" {
                     inner
                         .missing
@@ -832,6 +926,17 @@ impl Shared {
                 }
                 inner.published.insert(tag.clone(), entry.clone());
                 changes.push((tag, entry));
+            }
+        }
+        if !errors.is_empty() {
+            let mut stats = lock(&self.stats);
+            stats.read_errors += errors.len() as u64;
+            for (tag, error) in errors {
+                if stats.tag_errors.len() < MAX_TAG_ERRORS || stats.tag_errors.contains_key(&tag) {
+                    let counts = stats.tag_errors.entry(tag).or_default();
+                    counts.count += 1;
+                    counts.error = error;
+                }
             }
         }
         if !changes.is_empty() {
@@ -959,12 +1064,15 @@ impl Shared {
             let result = match plc.write(&tag, &value) {
                 Ok(result) => result,
                 Err(err) => {
-                    done(WriteResult::failed(err.clone(), "comm"));
+                    self.finish(done, WriteResult::failed(err.clone(), "comm"));
                     return Err(err);
                 }
             };
             if let Some(error) = result.error {
-                done(WriteResult::failed(error.message, error.kind.as_str()));
+                self.finish(
+                    done,
+                    WriteResult::failed(error.message, error.kind.as_str()),
+                );
                 continue;
             }
             let mut names = vec![tag.clone()];
@@ -975,12 +1083,15 @@ impl Shared {
             let results = match plc.read(&refs) {
                 Ok(results) => results,
                 Err(err) => {
-                    done(WriteResult {
-                        ok: true,
-                        error: None,
-                        kind: None,
-                        value: Json::Null,
-                    });
+                    self.finish(
+                        done,
+                        WriteResult {
+                            ok: true,
+                            error: None,
+                            kind: None,
+                            value: Json::Null,
+                        },
+                    );
                     return Err(err);
                 }
             };
@@ -989,12 +1100,15 @@ impl Shared {
                 let (value, quality, _) = to_value(r);
                 if quality == "good" { value } else { Json::Null }
             });
-            done(WriteResult {
-                ok: true,
-                error: None,
-                kind: None,
-                value,
-            });
+            self.finish(
+                done,
+                WriteResult {
+                    ok: true,
+                    error: None,
+                    kind: None,
+                    value,
+                },
+            );
             self.apply(results, self.clock(), false);
         }
         Ok(())
@@ -1087,7 +1201,7 @@ impl Shared {
             let Some(request) = lock(&self.writes).pop_front() else {
                 return;
             };
-            (request.done)(WriteResult::failed(error, "comm"));
+            self.finish(request.done, WriteResult::failed(error, "comm"));
         }
     }
 

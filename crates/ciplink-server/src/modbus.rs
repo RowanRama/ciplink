@@ -202,6 +202,10 @@ impl Plc for ModbusPlc {
         0
     }
 
+    fn session_stats(&self) -> Option<ciplink::session::SessionStats> {
+        Some(self.driver.stats())
+    }
+
     fn describes(&self) -> bool {
         true
     }
