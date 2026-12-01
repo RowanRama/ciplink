@@ -45,6 +45,7 @@ nav:
       - SLC 500 and MicroLogix: slc.md
       - Modbus TCP and RTU: modbus.md
       - Siemens S7-1500 and S7-1200: s7plus.md
+      - OPC UA client: opcua-client.md
       - Generic CIP messages: generic-messaging.md
       - Discovering and browsing devices: browsing.md
       - Trends: trends.md

@@ -20,6 +20,7 @@ API is documented and how its calls map to the others.
 | `CIPDriver` | `CipDriver` | `CipDriver` | `ciplink::Cip` | `ciplink_cip_new` |
 | `ModbusDriver(path, map_file)` | `ModbusDriver::new(path, ModbusOptions)` | `new ModbusDriver(path, ModbusOptions)` | `ciplink::Modbus(path, options_json)` | `ciplink_modbus_new` (see [Modbus](#modbus-c-c-and-c)) |
 | `S7PlusDriver(path, **options)` | `S7PlusDriver::new(path, S7PlusOptions)` | `new S7PlusDriver(path, S7PlusOptions)` | `ciplink::S7Plus(path, options_json)` | `ciplink_s7plus_new` (see [S7comm-plus](#s7comm-plus-c-c-and-c)) |
+| `OpcUaDriver(url, **options)` | `OpcUaDriver::new(url, OpcUaOptions)` (feature `opcua`) | `new OpcUaDriver(url, OpcUaOptions)` | `ciplink::OpcUa(url, options_json)` | `ciplink_opcua_new` (see [OPC UA](#opc-ua-c-c-and-c)) |
 | `open()`, `close()` | `open()`, `close()` | `Open()`, `Close()` | `open()`, `close()` | `ciplink_open`, `ciplink_close` |
 | `read(*tags)` | `read(&[tags])` | `Read(params tags)` | `read({tags})`, `read_tag` | `ciplink_read` |
 | `write(*(tag, value))` | `write(&[(tag, Value)])` | `Write(params (tag, value))` | `write({{tag, value}})`, `write_tag` | `ciplink_write` |
@@ -360,4 +361,50 @@ IReadOnlyList<Tag> r = await plc.ReadAsync("Line1.Conveyor.Speed", "Line1.Stamp"
 plc.Write(("Line1.Count", 42), ("Line1.Recipe.Speed", 2.5));
 foreach (JsonNode? s in plc.TagList())
     Console.WriteLine($"{s!["name"]} {s["type"]}");
+```
+
+## OPC UA (C, C++ and C#)
+
+The OPC UA client is `ciplink_opcua_new` in C, `ciplink::OpcUa` in C++ and `OpcUaDriver` in C#; see
+[OPC UA client](opcua-client.md) for the endpoint, security, NodeId syntax and type mapping. It runs on the same
+session core: one handle shared by threads, merged reads (one Read request), async calls, subscriptions (OPC UA
+monitored items: the server reports changes), connection events, reconnect with session reactivation and stats.
+Tags are NodeId strings (`ns=2;s=Line1.Speed`, `i=2258`, `nsu=urn:example;s=Line1.Speed`). The CIP-only calls and
+the socket timeout calls return `CIPLINK_STATUS_UNSUPPORTED`.
+
+Options (C keys; C# properties of `OpcUaOptions` in brackets):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `security_policy` (`SecurityPolicy`) | `"None"` | `"None"`, `"Basic256Sha256"`, `"Aes128_Sha256_RsaOaep"` or `"Aes256_Sha256_RsaPss"` |
+| `security_mode` (`SecurityMode`) | `"None"` | `"None"`, `"Sign"` or `"SignAndEncrypt"` |
+| `username`, `password` (`Username`, `Password`) | `null` | a username identity; anonymous without |
+| `certificate_path`, `private_key_path` (`CertificatePath`, `PrivateKeyPath`) | `null` | the client certificate and key, absolute or relative to `pki_dir`; a self-signed one is made there without |
+| `pki_dir` (`PkiDir`) | temp `ciplink-opcua-pki` | own certificate, trusted and rejected server certificates |
+| `trust_server_certs` (`TrustServerCerts`) | `true` | accept any server certificate; `false` requires it in `pki_dir/trusted` |
+| `timeout` (`SocketTimeout`) | `10` | seconds per request |
+| `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline` | as Logix | see the table above |
+
+| C | C++ | C# | What it does |
+|---|---|---|---|
+| `ciplink_opcua_browse(h, node, &json)` | `browse(node)` | `Browse(node)` | the children of a node (`"i=85"` to start): `node_id`, `browse_name`, `display_name`, `node_class`, `data_type` |
+
+```cpp
+ciplink::OpcUa ua("opc.tcp://192.168.0.20:4840",
+                  "{\"security_policy\": \"Basic256Sha256\", \"security_mode\": \"SignAndEncrypt\"}");
+ua.open();
+auto r = ua.read({"ns=2;s=Line1.Speed", "ns=2;s=Line1.Count"});
+ua.write_tag("ns=2;s=Line1.Speed", 2.5);
+auto sub = ua.subscribe({"ns=2;s=Line1.Count"}, [](const std::vector<ciplink::Tag>& changed) {
+    for (auto& t : changed) std::cout << t.tag << " = " << ciplink::to_json(t.value) << "\n";
+}, 0.5);
+```
+
+```csharp
+using var ua = new OpcUaDriver("opc.tcp://192.168.0.20:4840",
+    new OpcUaOptions { Username = "operator", Password = "...", SecurityPolicy = "Basic256Sha256", SecurityMode = "Sign" });
+ua.Open();
+IReadOnlyList<Tag> r = await ua.ReadAsync("ns=2;s=Line1.Speed", "ns=2;s=Line1.Count");
+foreach (JsonNode? n in ua.Browse("ns=2;s=Line1"))
+    Console.WriteLine($"{n!["browse_name"]} {n["data_type"]}");
 ```

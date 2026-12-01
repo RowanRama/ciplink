@@ -33,6 +33,7 @@ SUPPORTED = [
     ("Siemens S7-1500 / S7-1200", "S7-1200", "S7comm-plus (TLS 1.3)", "simulator only"),
     ("CIP", "Other EtherNet/IP devices (generic messages, identity, browsing)", "EtherNet/IP (CIP)",
      "simulator only"),
+    ("OPC UA", "OPC UA servers (PLCs, gateways)", "OPC UA (opc.tcp)", "simulator only"),
 ]
 
 HOW_TO = """\

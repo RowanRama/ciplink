@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- :sparkles: an OPC UA client: `OpcUaDriver` reads, writes, browses and subscribes to any OPC UA server over
+  `opc.tcp` (security None, Basic256Sha256, Aes128_Sha256_RsaOaep or Aes256_Sha256_RsaPss with Sign or
+  SignAndEncrypt; anonymous or username/password; NodeId strings such as `ns=2;s=Line1.Speed` or
+  `nsu=urn:example;s=Line1.Speed`). Subscriptions are OPC UA monitored items, and a lost connection reconnects by
+  reactivating the session. Python `ciplink.OpcUaDriver`, Rust `ciplink::opcua` (cargo feature `opcua`, built on
+  async-opcua), C `ciplink_opcua_new` and `ciplink_opcua_browse`, C++ `ciplink::OpcUa`, C# `OpcUaDriver`. The
+  simulator serves an OPC UA server for a config with an `"opcua"` key. See [OPC UA client](opcua-client.md).
 - :recycle: Rust: the core no longer builds Python objects. `PyObj` and `LogixDriver::tags_py`, `data_types_py`,
   `tag_list_py` and `get_tag_info_py` are gone: the tag model (`TagDef`, `DataType`, `MemberInfo`,
   `TagDefinition`) implements serde, and `WithProbes::new(&tags, &driver.aoi_probes())` adds the AOI probes. Python
