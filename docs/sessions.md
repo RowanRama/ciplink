@@ -128,6 +128,7 @@ the driver's other callbacks wait for them. An error raised by a callback is rep
 
     ```rust
     use std::time::Duration;
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::logix::driver::{LogixDriver, LogixOptions};
     use ciplink::session::{ConnectionEvent, SessionOptions, SubscribeOptions};
     use ciplink::transport::tcp_connector;
@@ -156,7 +157,8 @@ the driver's other callbacks wait for them. An error raised by a callback is rep
     }
     ```
 
-    The session types are in `ciplink::session`; `SlcDriver` has the same methods. `with_connector` builds a
+    The session types are in `ciplink::session`; the methods above are the `ciplink::Driver` trait's, so
+    `SlcDriver`, `ModbusDriver` and `S7PlusDriver` have them too. `with_connector` builds a
     driver without reconnect or keep-alive (`SessionOptions::off()`). The crate has no async runtime dependency:
     a `Handle` is a plain `Future` that stores its waker.
 

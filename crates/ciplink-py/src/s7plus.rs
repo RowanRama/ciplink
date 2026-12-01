@@ -1,5 +1,6 @@
 //! The S7comm-plus driver for Python (`ciplink.S7PlusDriver`'s core): Siemens S7-1500 / S7-1200 over TLS.
 
+use ciplink::prelude::*;
 use ciplink::s7plus::{CpuInfo, S7Kind, S7PlusDriver, S7PlusOptions, S7Symbol, S7Tag, S7Type};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};

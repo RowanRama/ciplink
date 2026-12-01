@@ -55,6 +55,7 @@ use ciplink_core::logix::metadata::TextEncoding;
 use ciplink_core::logix::trend::{Trend, TrendOptions};
 use ciplink_core::logix::types::WithProbes;
 use ciplink_core::modbus::ModbusDriver;
+use ciplink_core::prelude::*;
 use ciplink_core::s7plus::S7PlusDriver;
 use ciplink_core::slc::driver::SlcDriver;
 use ciplink_core::transport::tcp_connector;

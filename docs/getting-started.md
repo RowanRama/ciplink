@@ -39,6 +39,7 @@ done; every binding also closes it when the driver is released.
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::logix::driver::{LogixDriver, LogixOptions};
 
     let plc = LogixDriver::new("192.0.2.10", LogixOptions::default())?;
@@ -208,6 +209,7 @@ raise an exception (Python, C#, C++), return `Err` (Rust) or return a status cod
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::ErrorKind;
 
     for tag in plc.read(&["Counter", "NoSuchTag"])? {

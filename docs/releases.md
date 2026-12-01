@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- :recycle: Rust: the methods the drivers share are written once, in two traits: `ciplink::Driver` (open, close,
+  stop, read, write, their `_async` forms, subscribe, connected, connection state, stats, the connection callback;
+  Logix, SLC, Modbus and S7comm-plus) and `ciplink::Cip` (connection size, socket timeout, generic and raw
+  messages, module identity, browsing; `CipDriver`, Logix and SLC). The calls are unchanged; add
+  `use ciplink::prelude::*;` to bring them into scope. Python, C, C++ and C# are unchanged.
 - :recycle: Rust: the core no longer builds Python objects. `PyObj` and `LogixDriver::tags_py`, `data_types_py`,
   `tag_list_py` and `get_tag_info_py` are gone: the tag model (`TagDef`, `DataType`, `MemberInfo`,
   `TagDefinition`) implements serde, and `WithProbes::new(&tags, &driver.aoi_probes())` adds the AOI probes. Python

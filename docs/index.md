@@ -72,6 +72,7 @@ that tag's result rather than thrown, so one bad tag never fails a whole batch.
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::logix::driver::{LogixDriver, LogixOptions};
     use ciplink::Value;
 

@@ -6,6 +6,7 @@ use ciplink::Error;
 use ciplink::cip::CipOptions;
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::modbus::{ModbusDriver, ModbusOptions};
+use ciplink::prelude::*;
 use ciplink::s7plus::{S7PlusDriver, S7PlusOptions};
 use ciplink::session::{ConnectionState, SessionOptions, SessionStats};
 use ciplink::slc::driver::SlcDriver;

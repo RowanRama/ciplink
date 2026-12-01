@@ -1,6 +1,7 @@
 //! The PLC side of the server: the driver calls it makes ([`Plc`], a real controller or the mock) and the
 //! controller structure it serves ([`Catalog`]).
 
+use ciplink::prelude::*;
 use std::collections::HashMap;
 
 use ciplink::Value;

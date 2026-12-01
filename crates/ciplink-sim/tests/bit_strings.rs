@@ -2,6 +2,7 @@
 //! a scalar bit string is a value of its own, a DWORD with dimensions (or a member array of DWORDs) a BOOL array.
 #![allow(clippy::unwrap_used)]
 
+use ciplink::prelude::*;
 use std::time::Duration;
 
 use ciplink::Value;

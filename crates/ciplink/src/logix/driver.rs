@@ -34,10 +34,7 @@ use crate::packets::{
     TAG_TABLE_VERSION_SERVICE, TagTableVersion, parse_multi_service_reply, parse_tag_table_version,
 };
 use crate::reader::Reader;
-use crate::session::{
-    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions, SessionStats,
-    SubscribeOptions, Subscription, Traffic,
-};
+use crate::session::{Protocol, Session, SessionOptions, Traffic};
 use crate::status;
 use crate::transport::{Connector, tcp_connector};
 use crate::types::Elementary;
@@ -1062,14 +1059,32 @@ pub fn format_plc_time_utc(microseconds: u64) -> String {
 /// controller's tag table version.
 ///
 /// Thread-safe, on a [session](crate::session): one session thread does every request, in queue order.
-/// Reads queued together from several threads (or with [`read_async`](Self::read_async) and subscriptions)
+/// Reads queued together from several threads (or with [`read_async`](crate::Driver::read_async) and subscriptions)
 /// go out as one read; a caller alone sends exactly what it sent before sessions. A driver from
 /// [`new`](Self::new) reconnects in the background after a lost link and sends a keep-alive when idle (see
 /// [`SessionOptions`]); one from [`with_connector`](Self::with_connector) does neither.
 ///
-/// [`connected`](Self::connected) and [`connection_state`](Self::connection_state) never wait. The accessors of
-/// the driver's state ([`tags`](Self::tags), [`info_py`](Self::info_py), [`connection_size`](Self::connection_size),
-/// ...) wait for the request in flight, a background reconnect included.
+/// [`connected`](crate::Driver::connected), [`connection_state`](crate::Driver::connection_state) and the
+/// accessors of the driver's state ([`tags`](Self::tags), [`info`](Self::info),
+/// [`connection_size`](crate::Cip::connection_size), ...) never wait for I/O. Open, read, write, subscribe and
+/// the connection state are the [`Driver`](crate::Driver) trait's, the CIP connection's settings, generic
+/// messages and browsing the [`Cip`](crate::Cip) trait's (`use ciplink::prelude::*;`).
+///
+/// **Open** connects and initializes the driver (identity, program name, tag table version, tag list).
+///
+/// **Reads** take tags such as `["Tag", "Array{10}", "Udt.Member", "Dint.3", "BoolArray[40]",
+/// "Program:Main.Tag"]`. Reads are packed in multi-service packets, a reply too big for the connection is read
+/// fragmented, more than 65535 elements are read in chunks; a structure's value has its members, an AOI whose
+/// whole read is refused the members readable. With instance IDs, every packet starts with a tag table version
+/// check: if the table changed, the tag definitions are loaded again and the tags read once more; a second
+/// change gives every result an error. If the version is not read, or the reload fails, every result is refused
+/// for the next 2 seconds. Err only for a connection failure (CommError) or a CIP connection that could not be
+/// opened.
+///
+/// **Writes** of bits of integers and BOOL array elements use Read-Modify-Write masks, in the caller's order
+/// with the other writes; values that do not fit the tag's type are refused before anything is sent. With
+/// instance IDs, the tag table version is checked right before the writes (a change loads the tag definitions
+/// again first) and right after them (a change gives every result an error).
 pub struct LogixDriver {
     pub(crate) session: Session<Logix>,
     definitions: Arc<AtomicU64>,
@@ -1184,8 +1199,42 @@ impl Protocol for Logix {
     }
 }
 
+impl crate::Driver for LogixDriver {
+    fn session(&self) -> &dyn crate::driver::SessionCore {
+        &self.session
+    }
+
+    fn connected(&self) -> bool {
+        if self.session.poisoned() {
+            return self.lock().conn.connected(); // drops the link a panic may have left half-read
+        }
+        self.link.opened()
+    }
+}
+
+impl crate::Cip for LogixDriver {
+    fn with_connection<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut CipConnection) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        self.run(move |state| f(&mut state.conn))
+    }
+
+    fn update_connection<R>(&self, f: impl FnOnce(&mut CipConnection) -> R) -> R {
+        self.session.update(|state| f(&mut state.conn))
+    }
+
+    fn connection_size(&self) -> u16 {
+        self.session.facts().connection_size
+    }
+
+    fn socket_timeout(&self) -> Option<Duration> {
+        self.session.facts().socket_timeout
+    }
+}
+
 impl LogixDriver {
-    /// A driver for `path` (`ip`, `ip/slot` or a CIP route) over TCP; not connected until [`open`](Self::open).
+    /// A driver for `path` (`ip`, `ip/slot` or a CIP route) over TCP; not connected until [`open`](crate::Driver::open).
     /// It reconnects and keeps the link alive ([`SessionOptions::default`]).
     pub fn new(path: &str, options: LogixOptions) -> Result<Self> {
         Self::with_session(path, options, SessionOptions::default(), tcp_connector())
@@ -1226,180 +1275,6 @@ impl LogixDriver {
         self.session.call(f).wait()
     }
 
-    /// Opens the connection and initializes the driver (identity, program name, tag table version, tag list).
-    /// Ok(false) if the session was refused; a failed initialization closes the connection and is returned.
-    /// During a reconnect it tries at once; success ends the outage.
-    pub fn open(&self) -> Result<bool> {
-        self.session.open().wait()
-    }
-
-    /// Closes the CIP connection and the session. Requests still queued fail with `CommError("driver
-    /// closed")`, subscriptions end and reconnecting stops; the request in flight finishes first. The driver
-    /// can be opened again. Do not call it while holding a lock one of this driver's callbacks waits for.
-    pub fn close(&self) -> Result<()> {
-        self.session.close()
-    }
-
-    /// Stops the session and callback threads and fails pending requests without closing the connection (what
-    /// drop does); reconnecting stops and subscriptions end. Every callback already queued runs before it
-    /// returns (unless called from a callback). The next request starts the session thread again.
-    pub fn stop(&self) {
-        self.session.stop();
-    }
-
-    /// True while a session is registered. Never waits for a request or a reconnect.
-    pub fn connected(&self) -> bool {
-        if self.session.poisoned() {
-            return self.lock().conn.connected(); // drops the link a panic may have left half-read
-        }
-        self.link.opened()
-    }
-
-    /// Where the link is: closed, connected, or reconnecting in the background. Never blocks on I/O.
-    pub fn connection_state(&self) -> ConnectionState {
-        self.session.state()
-    }
-
-    /// The connection diagnostics: request, reply, error and timeout counts, reconnects, round trips, the queue
-    /// and the last error (see [`SessionStats`]). Never waits for I/O.
-    pub fn stats(&self) -> SessionStats {
-        self.session.stats()
-    }
-
-    /// Zeroes the counters of [`stats`](Self::stats) and forgets the last error and reconnect cause.
-    pub fn reset_stats(&self) {
-        self.session.reset_stats();
-    }
-
-    /// Sets (or with None removes) the callback told of connection changes (connected, disconnected,
-    /// reconnecting), on the driver's callback thread. Once this returns, the old callback is not running
-    /// and will not be called again, unless this is called from the callback thread.
-    pub fn set_connection_callback(&self, callback: Option<ConnectionCallback>) {
-        self.session.set_connection_callback(callback);
-    }
-
-    /// [`read`](Self::read) without waiting: the handle completes on the session thread. Reads queued
-    /// together, from any thread, are sent as one read.
-    pub fn read_async(&self, tags: &[&str]) -> Handle<Vec<TagResult>> {
-        self.session.read(tags)
-    }
-
-    /// [`write`](Self::write) without waiting. Writes run in queue order and are never merged or sent again.
-    pub fn write_async(&self, items: &[(&str, Value)]) -> Handle<Vec<TagResult>> {
-        self.session.write(items)
-    }
-
-    /// Reads `tags` every `options.interval` (packed with the other reads) and delivers those that changed
-    /// (see [`Subscription`]). Errors for no tags or a zero interval; no I/O here.
-    pub fn subscribe(&self, tags: &[&str], options: SubscribeOptions) -> Result<Subscription> {
-        self.session.subscribe(tags, options)
-    }
-
-    /// Maximum connected message size. Never waits for I/O.
-    pub fn connection_size(&self) -> u16 {
-        self.session.facts().connection_size
-    }
-
-    /// Sets the connection size used by the next Forward Open.
-    pub fn set_connection_size(&self, size: u16) -> Result<()> {
-        self.session
-            .update(|state| state.conn.set_connection_size(size))
-    }
-
-    /// The socket timeout. Never waits for I/O.
-    pub fn socket_timeout(&self) -> Option<Duration> {
-        self.session.facts().socket_timeout
-    }
-
-    /// Sets the socket timeout.
-    pub fn set_socket_timeout(&self, timeout: Option<Duration>) -> Result<()> {
-        self.session
-            .update(|state| state.conn.set_socket_timeout(timeout))
-    }
-
-    /// Sends a generic CIP message.
-    pub fn generic_message(&self, msg: &GenericMessage) -> Result<GenericReply> {
-        let msg = msg.clone();
-        self.run(move |state| state.conn.generic_message(&msg))
-    }
-
-    /// Sends a connected CIP message (without sequence count) with the next sequence count and returns the
-    /// raw reply frame. Does not open the CIP connection.
-    pub fn send_connected_raw(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let message = message.to_vec();
-        self.run(move |state| {
-            let sequence = state.conn.next_sequence();
-            state.conn.send_connected(sequence, &message)
-        })
-    }
-
-    /// Sends an unconnected CIP message and returns the raw reply frame.
-    pub fn send_unconnected_raw(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let message = message.to_vec();
-        self.run(move |state| state.conn.send_unconnected(&message))
-    }
-
-    /// The identity of the module in `slot` of the rack at the end of the connection path.
-    pub fn get_module_info(&self, slot: i64) -> Result<ModuleIdentity> {
-        self.run(move |state| state.conn.get_module_info(slot))
-    }
-
-    /// The identity of the device at `route` (see [`crate::browse`]).
-    pub fn identity_at(&self, route: &str) -> Result<ModuleIdentity> {
-        let route = route.to_owned();
-        self.run(move |state| state.conn.identity_at(&route))
-    }
-
-    /// What the ciplink device at `route` runs, None for any other device (see [`crate::browse::AppInfo`]).
-    pub fn app_at(&self, route: &str) -> Result<Option<crate::browse::AppInfo>> {
-        let route = route.to_owned();
-        self.run(move |state| state.conn.app_at(&route))
-    }
-
-    /// The ports of the device at `route` (see [`crate::browse`]).
-    pub fn ports_at(&self, route: &str) -> Result<Vec<crate::browse::PortInfo>> {
-        let route = route.to_owned();
-        self.run(move |state| state.conn.ports_at(&route))
-    }
-
-    /// The probes of `port`, built on the session thread; they run on connections of their own.
-    fn scan(
-        &self,
-        route: &str,
-        port: u16,
-        nodes: Option<&[String]>,
-    ) -> Result<crate::browse::Scan> {
-        let route = route.to_owned();
-        let nodes = nodes.map(<[String]>::to_vec);
-        self.run(move |state| state.conn.scan(&route, port, nodes.as_deref()))
-    }
-
-    /// Probes the slots, nodes or IP addresses on `port` of the device at `route` (`nodes`, by default the
-    /// port's own) from `workers` connections at once; the nodes in address order (see [`crate::browse`]).
-    pub fn browse_port(
-        &self,
-        route: &str,
-        port: u16,
-        nodes: Option<&[String]>,
-        workers: usize,
-    ) -> Result<Vec<crate::browse::Node>> {
-        Ok(self.scan(route, port, nodes)?.collect(workers))
-    }
-
-    /// [`browse_port`](Self::browse_port), calling `found` with each node as it answers (in any order) until it
-    /// returns false.
-    pub fn scan_port(
-        &self,
-        route: &str,
-        port: u16,
-        nodes: Option<&[String]>,
-        workers: usize,
-        found: &mut dyn FnMut(crate::browse::Node) -> bool,
-    ) -> Result<()> {
-        self.scan(route, port, nodes)?.run(workers, found);
-        Ok(())
-    }
-
     /// Identifies the target at `path` (Logix path parsing) with ListIdentity over a session of its own.
     pub fn list_identity(path: &str) -> Result<Option<ListIdentity>> {
         crate::cip::CipDriver::list_identity_with(
@@ -1415,7 +1290,7 @@ impl LogixDriver {
         crate::cip::CipDriver::discover(broadcast)
     }
 
-    /// Reads the controller's identity and keyswitch position and stores them in [`info`](Self::info_py).
+    /// Reads the controller's identity and keyswitch position and stores them in [`info`](Self::info).
     pub fn get_plc_info(&self) -> Result<PlcInfo> {
         self.run(Logix::plc_info)
     }

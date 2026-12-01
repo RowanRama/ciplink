@@ -13,6 +13,12 @@ API is documented and how its calls map to the others.
 
 ## Names across languages
 
+In Rust, the calls every driver with a session shares (`open`, `close`, `read`, `write`, their `_async` forms,
+`subscribe`, `connected`, `connection_state`, `stats`, the connection callback) are the `ciplink::Driver` trait's,
+and the CIP drivers' connection settings, generic messages and browsing (`connection_size`, `socket_timeout`,
+`generic_message`, `get_module_info`, `browse_port`, ...) the `ciplink::Cip` trait's. Bring both into scope with
+`use ciplink::prelude::*;`.
+
 | Python | Rust | C# | C++ | C |
 |---|---|---|---|---|
 | `LogixDriver(path, **options)` | `LogixDriver::new(path, LogixOptions)` | `new LogixDriver(path, LogixOptions)` | `ciplink::Logix(path, options_json)` | `ciplink_logix_new` |

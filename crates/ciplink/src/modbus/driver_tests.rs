@@ -1,6 +1,7 @@
 //! The driver against a small in-memory Modbus device (both framings). The full simulator tests live in
 //! `crates/ciplink-sim/tests/modbus.rs`.
 
+use crate::prelude::*;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};

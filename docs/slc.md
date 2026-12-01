@@ -29,6 +29,7 @@ connection by default.
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::slc::driver::SlcDriver;
     use ciplink::Value;
 

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use crate::cip::TagResult;
 use crate::codes::STRUCTURE_TYPE;
 use crate::epath::tag_request_path;
-use crate::logix::driver::{AOI_LOCAL, Logix, LogixDriver, Packet, Request};
+use crate::logix::driver::{AOI_LOCAL, Logix, Packet, Request};
 use crate::logix::types::{
     MemberInfo, TagDef, TagInfo, TypeClass, TypeRef, encode_value, get_array_index,
     parse_read_reply, read_reply_size, split_tag_name, tag_info, tag_key, tag_return_size,
@@ -1602,32 +1602,6 @@ fn read_result(p: &Parsed, result: TagResult) -> std::result::Result<TagResult, 
         data_type: Some(data_type),
         error: result.error,
     })
-}
-
-impl LogixDriver {
-    /// Reads tags, e.g. `["Tag", "Array{10}", "Udt.Member", "Dint.3", "BoolArray[40]", "Program:Main.Tag"]`.
-    /// One result per tag, in order; a failed tag has its error in its result. Reads are packed in multi-service
-    /// packets, a reply too big for the connection is read fragmented, more than 65535 elements are read in
-    /// chunks; a structure's value has its members, an AOI whose whole read is refused the members readable.
-    ///
-    /// With instance IDs, every packet starts with a tag table version check: if the table changed, the tag
-    /// definitions are loaded again and the tags read once more; a second change gives every result an error.
-    /// If the version is not read, or the reload fails, every result is refused for the next 2 seconds.
-    /// Err only for a connection failure (CommError) or a CIP connection that could not be opened.
-    pub fn read(&self, tags: &[&str]) -> Result<Vec<TagResult>> {
-        self.read_async(tags).wait()
-    }
-
-    /// Writes tags: (tag, value) pairs, in order, one result each (its value is the value given). Bits of
-    /// integers and BOOL array elements are written with Read-Modify-Write masks, in the caller's order with the
-    /// other writes; values that do not fit the tag's type are refused before anything is sent.
-    ///
-    /// With instance IDs, the tag table version is checked right before the writes (a change loads the tag
-    /// definitions again first) and right after them (a change gives every result an error). Writes are never
-    /// retried. Err only for a connection failure or a CIP connection that could not be opened.
-    pub fn write(&self, items: &[(&str, Value)]) -> Result<Vec<TagResult>> {
-        self.write_async(items).wait()
-    }
 }
 
 #[cfg(test)]

@@ -17,10 +17,7 @@ use super::tls::{self, Fingerprint, SeenFingerprint};
 use super::types::{CpuInfo, S7Symbol, S7Tag, S7Type};
 use super::values;
 use crate::cip::TagResult;
-use crate::session::{
-    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions, SessionStats,
-    SubscribeOptions, Subscription, Traffic,
-};
+use crate::session::{Protocol, Session, SessionOptions, Traffic};
 use crate::{Error, ErrorKind, Result, TagError, Value};
 
 /// The S7comm-plus port.
@@ -938,6 +935,12 @@ fn split_path(path: &str) -> Result<(String, u16)> {
 /// merged into one request list. A driver from [`new`](Self::new) reconnects in the background and keeps the
 /// link alive. Tag names are TIA style: `Line1.Conveyor.Speed`, `Line1.Items[3]`, PLC tags by their bare name;
 /// quotes around a segment are accepted. Multi-dimensional arrays are read and written whole only.
+///
+/// Open, read, write, subscribe and the connection state are the [`Driver`](crate::Driver) trait's
+/// (`use ciplink::prelude::*;`). **Open** connects, creates a session, reads the limits and the CPU name and
+/// browses (unless `init_tags` is false); Ok(false) if the target refused the COTP connection. **Reads**: a name
+/// that does not resolve or an item the PLC refuses is that tag's error. **Writes**: a value that does not fit is
+/// that item's `BadValue`; whole structures (except DTL) and whole BOOL arrays are refused (`BadRequest`).
 pub struct S7PlusDriver {
     session: Session<S7Plus>,
     up: Arc<AtomicBool>,
@@ -948,7 +951,7 @@ pub struct S7PlusDriver {
 
 impl S7PlusDriver {
     /// A driver for `path` (`host` or `host:port`, default port 102); not connected until
-    /// [`open`](Self::open). Reconnects and keeps alive ([`S7PlusOptions::default_session`]). A malformed
+    /// [`open`](crate::Driver::open). Reconnects and keeps alive ([`S7PlusOptions::default_session`]). A malformed
     /// `tls_fingerprint` is a RequestError.
     pub fn new(path: &str, options: S7PlusOptions) -> Result<Self> {
         Self::with_session(path, options, S7PlusOptions::default_session())
@@ -983,78 +986,6 @@ impl S7PlusDriver {
         f: impl FnOnce(&mut S7Plus) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         self.session.call(f).wait()
-    }
-
-    /// Connects, creates a session, reads the limits and the CPU name and browses (unless `init_tags` is
-    /// false). Ok(false): the target refused the COTP connection.
-    pub fn open(&self) -> Result<bool> {
-        self.session.open().wait()
-    }
-
-    /// Deletes the session and closes the connection. Queued requests fail with `CommError("driver closed")`,
-    /// subscriptions end and reconnecting stops.
-    pub fn close(&self) -> Result<()> {
-        self.session.close()
-    }
-
-    /// Stops the session and callback threads and fails pending requests without closing the connection (what
-    /// drop does). The next request starts the session thread again.
-    pub fn stop(&self) {
-        self.session.stop();
-    }
-
-    /// True while a session is open. Never waits.
-    pub fn connected(&self) -> bool {
-        self.up.load(Ordering::SeqCst)
-    }
-
-    /// Where the link is: closed, connected, or reconnecting in the background. Never waits.
-    pub fn connection_state(&self) -> ConnectionState {
-        self.session.state()
-    }
-
-    /// The connection diagnostics; see [`LogixDriver::stats`](crate::logix::driver::LogixDriver::stats). Never
-    /// waits for I/O.
-    pub fn stats(&self) -> SessionStats {
-        self.session.stats()
-    }
-
-    /// Zeroes the counters of [`stats`](Self::stats) and forgets the last error and reconnect cause.
-    pub fn reset_stats(&self) {
-        self.session.reset_stats();
-    }
-
-    /// Sets (or with None removes) the connection callback; see
-    /// [`LogixDriver::set_connection_callback`](crate::logix::driver::LogixDriver::set_connection_callback).
-    pub fn set_connection_callback(&self, callback: Option<ConnectionCallback>) {
-        self.session.set_connection_callback(callback);
-    }
-
-    /// Reads tags; one result per tag in order. A name that does not resolve or an item the PLC refuses is
-    /// that tag's error; a lost connection is a CommError.
-    pub fn read(&self, tags: &[&str]) -> Result<Vec<TagResult>> {
-        self.read_async(tags).wait()
-    }
-
-    /// [`read`](Self::read) without waiting.
-    pub fn read_async(&self, tags: &[&str]) -> Handle<Vec<TagResult>> {
-        self.session.read(tags)
-    }
-
-    /// Writes tags; one result per item, carrying the value as given. A value that does not fit is that item's
-    /// `BadValue`; whole structures (except DTL) and whole BOOL arrays are refused (`BadRequest`).
-    pub fn write(&self, items: &[(&str, Value)]) -> Result<Vec<TagResult>> {
-        self.write_async(items).wait()
-    }
-
-    /// [`write`](Self::write) without waiting.
-    pub fn write_async(&self, items: &[(&str, Value)]) -> Handle<Vec<TagResult>> {
-        self.session.write(items)
-    }
-
-    /// Reads `tags` every `options.interval` and delivers those that changed (see [`Subscription`]).
-    pub fn subscribe(&self, tags: &[&str], options: SubscribeOptions) -> Result<Subscription> {
-        self.session.subscribe(tags, options)
     }
 
     /// Top-level tags: every data block and every PLC tag of the I, Q and M areas, in browse order. Empty
@@ -1151,6 +1082,16 @@ impl S7PlusDriver {
     }
 }
 
+impl crate::Driver for S7PlusDriver {
+    fn session(&self) -> &dyn crate::driver::SessionCore {
+        &self.session
+    }
+
+    fn connected(&self) -> bool {
+        self.up.load(Ordering::SeqCst)
+    }
+}
+
 impl fmt::Display for S7PlusDriver {
     /// Never waits for I/O.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1169,6 +1110,7 @@ impl fmt::Display for S7PlusDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prelude::*;
 
     #[test]
     fn paths_split_into_host_and_port() {
@@ -1510,7 +1452,7 @@ mod tests {
         let err = d.read(&["Line1.Count"]).expect_err("lost");
         assert!(matches!(err, Error::Comm { .. }));
         wait_for("reconnect", || {
-            d.connection_state() == ConnectionState::Connected && d.connected()
+            d.connection_state() == crate::session::ConnectionState::Connected && d.connected()
         });
         let r = d.read(&["Line1.Count"]).expect("read after reconnect");
         assert_eq!(r[0].value, Some(Value::DInt(-300)));

@@ -6,6 +6,7 @@
 mod common;
 
 use ciplink::CommKind;
+use ciplink::prelude::*;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;

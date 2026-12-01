@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime};
 use super::ConnectionState;
 use crate::Error;
 
-/// A snapshot of a driver's connection diagnostics ([`LogixDriver::stats`](crate::logix::driver::LogixDriver::stats)
-/// and the same accessor on every session driver). Taking it never waits for I/O.
+/// A snapshot of a driver's connection diagnostics ([`Driver::stats`](crate::Driver::stats), on every driver with
+/// a session). Taking it never waits for I/O.
 ///
 /// Frame counters (`requests`, `replies`, `timeouts`, bytes, round trips, `crc_errors`, `bad_frames`) count what
 /// went over the wire: one per request frame (a CIP encapsulation frame, a Modbus ADU, an S7comm-plus PDU), the

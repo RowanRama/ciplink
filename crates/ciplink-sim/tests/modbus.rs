@@ -7,6 +7,7 @@
 use ciplink::CommKind;
 use ciplink::cip::TagResult;
 use ciplink::modbus::{ModbusDriver, ModbusOptions, TagMap, modbus_connector};
+use ciplink::prelude::*;
 use ciplink::session::{ConnectionEvent, ConnectionState, SessionOptions, SubscribeOptions};
 use ciplink::{Error, ErrorKind, Value};
 use ciplink_sim::{Framing, ModbusFault, ModbusServer, ModbusSim};

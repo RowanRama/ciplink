@@ -40,6 +40,7 @@ number of elements, counted across all dimensions of a multi-dimensional array i
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::logix::driver::{LogixDriver, LogixOptions};
     use ciplink::Value;
 
@@ -130,6 +131,7 @@ as needed (avoid writing whole built-in structures such as `TIMER` or `PID`).
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::Value;
     use indexmap::IndexMap;
 
