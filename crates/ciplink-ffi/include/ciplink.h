@@ -243,7 +243,7 @@ enum CiplinkStatus ciplink_tags(const struct CiplinkDriver *handle,
 // Uploads the tag list of `program` (NULL for controller tags, `"*"` for all, else a program name) as a JSON
 // array of tag dicts (Logix `get_tag_list`). With `cache` the result replaces the cached definitions
 // ([`ciplink_tags`]); `tag_namespace_filter` (NULL or `""` for none) keeps only the tags whose name, without
-// `Program:X.`, starts with it.
+// `Program:X.`, starts with it. The `aoi` entries are the probes as of just after the upload.
 //
 // # Safety
 // `program` and `tag_namespace_filter` are NULL or NUL-terminated strings; `out_json` is writable.
@@ -253,7 +253,8 @@ enum CiplinkStatus ciplink_tag_list(const struct CiplinkDriver *handle,
                                     const char *tag_namespace_filter,
                                     char **out_json);
 
-// The definition of a tag or member (Logix `get_tag_info`) as a JSON object.
+// The definition of a tag or member (Logix `get_tag_info`) as a JSON object, with the AOI probes as of just
+// after the call (an `aoi` entry is missing if the definitions were replaced in between).
 //
 // # Safety
 // `tag_name` is a NUL-terminated string; `out_json` is writable.

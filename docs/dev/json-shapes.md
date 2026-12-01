@@ -22,7 +22,7 @@ rather than invent its own. serde is always on (no feature flag).
 | `DeviceInfo` | its fields |
 | `ControllerInfo` (serialize only) | the identity's keys (`status` as `$bytes`), `keyswitch`, `name`, `programs` (`{name: {"instance_id", "routines"}}`), `tasks` (`{name: {"instance_id"}}`), `modules` (`{name: {"slots": {slot: {"types"}}, ...}}`), each only when known |
 | `PlcInfo` (serialize only) | the identity's keys and `keyswitch` |
-| `TagDef`, `MemberInfo`, `DataType`, `TagDefinition`, `Symbol`, `TemplateMakeup` (serialize only) | the Python driver's dicts without type classes (keys and order in `logix::types::WithProbes`'s docs); an atomic `data_type` is its type name, a structure's is the data type object. `WithProbes::new(value, &driver.aoi_probes())` adds each probed AOI's `aoi` entry, as `tags`, `data_types`, `get_tag_info` and `get_tag_list` show it; a `data_types` key of an unnamed structure is `"null"` |
+| `TagDef`, `MemberInfo`, `DataType`, `TagDefinition`, `Symbol`, `TemplateMakeup` (serialize only) | the Python driver's dicts without type classes (keys and order in `logix::types::WithProbes`'s docs); an atomic `data_type` is its type name, a structure's is the data type object. `WithProbes::new(value, &defs.probes)` (one `driver.definitions()` snapshot, so the probes match the types) adds each probed AOI's `aoi` entry, as `tags`, `data_types`, `get_tag_info` and `get_tag_list` show it; a `data_types` key of an unnamed structure is `"null"` |
 | `AoiProbe` (serialize only) | `{"whole_read", "readable", "refused"}` |
 | `MapTag` (serialize only) | `{"name", "area", "address", "bit", "type", "cip_type", "count", "order", "unit", "scale", "offset", "units", "description", "writable"}` |
 
