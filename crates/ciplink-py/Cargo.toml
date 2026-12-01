@@ -13,7 +13,7 @@ name = "_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ciplink = { path = "../ciplink" }
+ciplink = { path = "../ciplink", features = ["opcua"] }
 ciplink-server = { path = "../ciplink-server" }
 indexmap = "2"
 log = "0.4"
