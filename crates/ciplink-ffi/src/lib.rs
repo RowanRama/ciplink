@@ -40,8 +40,8 @@
 //! "kind": str, "status": int|null, "ext": int|null, "comm": str|null}}`, `kind` being one of `not_found`,
 //! `bad_value`, `bad_request`, `access`, `refused`, `table_changed`, `comm`, `device`, `other`, and `comm` the
 //! kind of a communication failure when it is known: `connect`, `refused`, `dns`, `timeout`, `lost`,
-//! `not_connected`, `reconnecting`, `closed`, `tls`, `protocol`, `queue_full`, `deadline`, `internal`, `other`
-//! (connection events carry it too). Every JSON shape is the serde shape of the core type
+//! `not_connected`, `reconnecting`, `closed`, `tls`, `protocol`, `queue_full`, `deadline`, `cancelled`, `internal`,
+//! `other` (connection events carry it too). Every JSON shape is the serde shape of the core type
 //! (`docs/dev/json-shapes.md`).
 #![allow(unsafe_code)] // the C ABI needs raw pointers; every unsafe block says why it is sound
 #![warn(missing_docs)]
@@ -91,8 +91,10 @@ pub enum CiplinkStatus {
     Unsupported = 6,
     /// The library panicked (a bug); the handle stays usable.
     Panic = 7,
-    /// [`ciplink_request_wait`] timed out; the request carries on.
+    /// [`ciplink_request_wait`] or [`ciplink_subscription_next`] timed out; the request carries on.
     Timeout = 8,
+    /// The request was cancelled by [`ciplink_request_cancel`] before it was sent (comm kind `cancelled`).
+    Cancelled = 9,
 }
 
 /// A driver handle: a Logix, SLC, plain CIP, Modbus or S7comm-plus driver.
@@ -159,6 +161,10 @@ fn status_of(err: &FfiError) -> (CiplinkStatus, String) {
     match err {
         FfiError::Core(e) => {
             let status = match e {
+                Error::Comm {
+                    kind: CommKind::Cancelled,
+                    ..
+                } => CiplinkStatus::Cancelled,
                 Error::Comm { .. } => CiplinkStatus::Comm,
                 Error::Data(_) | Error::BufferEmpty => CiplinkStatus::Data,
                 Error::Response { .. } => CiplinkStatus::Response,
@@ -2010,6 +2016,17 @@ pub unsafe extern "C" fn ciplink_bytes_free(data: *mut u8, len: usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ciplink_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+}
+
+/// The ABI version this header describes. It goes up by one with every breaking change of the C ABI (a function
+/// removed or its signature, a struct layout, an enum value or an ownership rule changed); additions keep it. A
+/// wrapper compares it with [`ciplink_abi_version`] once, before its first call.
+pub const CIPLINK_ABI_VERSION: u32 = 1;
+
+/// The ABI version of the loaded library: the [`CIPLINK_ABI_VERSION`] of the header it was built with.
+#[unsafe(no_mangle)]
+pub extern "C" fn ciplink_abi_version() -> u32 {
+    CIPLINK_ABI_VERSION
 }
 
 #[cfg(test)]

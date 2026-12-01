@@ -115,10 +115,17 @@ internal static partial class Native
     internal static partial int ciplink_write(DriverHandle handle, string itemsJson, out IntPtr json);
 
     [LibraryImport(Lib)]
-    internal static unsafe partial int ciplink_read_async(DriverHandle handle, IntPtr[] tags, nuint count, delegate* unmanaged<IntPtr, int, IntPtr, void> done, IntPtr user, IntPtr outRequest);
+    internal static unsafe partial int ciplink_read_async(DriverHandle handle, IntPtr[] tags, nuint count, delegate* unmanaged<IntPtr, int, IntPtr, void> done, IntPtr user, out IntPtr outRequest);
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    internal static unsafe partial int ciplink_write_async(DriverHandle handle, string itemsJson, delegate* unmanaged<IntPtr, int, IntPtr, void> done, IntPtr user, IntPtr outRequest);
+    internal static unsafe partial int ciplink_write_async(DriverHandle handle, string itemsJson, delegate* unmanaged<IntPtr, int, IntPtr, void> done, IntPtr user, out IntPtr outRequest);
+
+    [LibraryImport(Lib)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool ciplink_request_cancel(IntPtr request);
+
+    [LibraryImport(Lib)]
+    internal static partial void ciplink_request_free(IntPtr request);
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static unsafe partial int ciplink_subscribe(DriverHandle handle, IntPtr[] tags, nuint count, string? optionsJson, delegate* unmanaged<IntPtr, IntPtr, void> onChanges, IntPtr user, out IntPtr subscription);
@@ -303,6 +310,9 @@ internal static partial class Native
 
     [LibraryImport(Lib)]
     internal static partial IntPtr ciplink_version();
+
+    [LibraryImport(Lib)]
+    internal static partial uint ciplink_abi_version();
 
     /// <summary>Copies and frees a string the library returned.</summary>
     internal static string? TakeString(IntPtr p)

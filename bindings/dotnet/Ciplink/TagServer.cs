@@ -29,6 +29,7 @@ public sealed class TagServer : IDisposable
         {
             options["port"] = port.Value;
         }
+        Library.EnsureAbi();
         int status = Native.ciplink_server_start(configPath, Values.ToJson(options), out ServerHandle handle);
         if (status != 0)
         {

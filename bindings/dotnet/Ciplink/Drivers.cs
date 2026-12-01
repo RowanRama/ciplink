@@ -36,6 +36,7 @@ public abstract class Driver : IDisposable
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(options);
+        Library.EnsureAbi();
         int status = create(path, options.ToJson(), out DriverHandle handle);
         _handle = handle;
         if (status != 0)
@@ -426,15 +427,16 @@ public abstract class Driver : IDisposable
     public Task<IReadOnlyList<Tag>> ReadAsync(params string[] tags) => ReadAsync(tags, CancellationToken.None);
 
     /// <summary>
-    /// <see cref="ReadAsync(string[])"/>. Cancelling <paramref name="cancellationToken"/> cancels the task only:
-    /// the queued read still runs and its result is dropped.
+    /// <see cref="ReadAsync(string[])"/>. Cancelling <paramref name="cancellationToken"/> cancels the task and, while
+    /// the read still waits in the driver's queue, the read itself: it is never sent. A read already sent finishes
+    /// and its result is dropped.
     /// </summary>
     public unsafe Task<IReadOnlyList<Tag>> ReadAsync(string[] tags, CancellationToken cancellationToken)
     {
         try
         {
             return WithNames(tags, ptrs => PendingRequest.Start(
-                user => Native.ciplink_read_async(_handle, ptrs, (nuint)ptrs.Length, &PendingRequest.OnDone, user, IntPtr.Zero),
+                (IntPtr user, out IntPtr request) => Native.ciplink_read_async(_handle, ptrs, (nuint)ptrs.Length, &PendingRequest.OnDone, user, out request),
                 cancellationToken));
         }
         catch (Exception e)
@@ -452,7 +454,8 @@ public abstract class Driver : IDisposable
 
     /// <summary>
     /// <see cref="WriteAsync(ValueTuple{string, object}[])"/>. Cancelling <paramref name="cancellationToken"/>
-    /// cancels the task only: the queued write still runs.
+    /// cancels the task and, while the write still waits in the driver's queue, the write itself: it is never sent.
+    /// A write already sent still runs.
     /// </summary>
     public unsafe Task<IReadOnlyList<Tag>> WriteAsync((string Tag, object? Value)[] items, CancellationToken cancellationToken)
     {
@@ -461,7 +464,7 @@ public abstract class Driver : IDisposable
             ArgumentNullException.ThrowIfNull(items);
             string json = Values.WriteItems(items);
             return PendingRequest.Start(
-                user => Native.ciplink_write_async(_handle, json, &PendingRequest.OnDone, user, IntPtr.Zero),
+                (IntPtr user, out IntPtr request) => Native.ciplink_write_async(_handle, json, &PendingRequest.OnDone, user, out request),
                 cancellationToken);
         }
         catch (Exception e)
@@ -676,10 +679,14 @@ public sealed class CipDriver : Driver
     public static JsonObject? ListIdentity(string path)
     {
         ArgumentNullException.ThrowIfNull(path);
+        Library.EnsureAbi();
         return JsonNode.Parse(Native.CallJson((out IntPtr j) => Native.ciplink_list_identity(path, out j))) as JsonObject;
     }
 
     /// <summary>Broadcasts List Identity (UDP) and returns every device that answers.</summary>
-    public static JsonArray Discover(string? broadcast = null) =>
-        (JsonArray)JsonNode.Parse(Native.CallJson((out IntPtr j) => Native.ciplink_discover(broadcast, out j)))!;
+    public static JsonArray Discover(string? broadcast = null)
+    {
+        Library.EnsureAbi();
+        return (JsonArray)JsonNode.Parse(Native.CallJson((out IntPtr j) => Native.ciplink_discover(broadcast, out j)))!;
+    }
 }

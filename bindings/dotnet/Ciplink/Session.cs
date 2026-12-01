@@ -336,18 +336,28 @@ public sealed class Subscription : IDisposable, IAsyncEnumerable<IReadOnlyList<T
     }
 }
 
-/// <summary>A read or write queued with the native library: its task, completed from the native callback.</summary>
+/// <summary>
+/// A read or write queued with the native library: its task, completed from the native callback, and its native
+/// request handle, which a cancelled token uses to take the request back while it is still queued.
+/// </summary>
 internal sealed class PendingRequest
 {
+    internal delegate int Submit(IntPtr user, out IntPtr request);
+
     private readonly TaskCompletionSource<IReadOnlyList<Tag>> _tcs =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object _lock = new();
     private CancellationTokenRegistration _registration;
+    // the native CiplinkRequest*, until done fires (then freed)
+    private IntPtr _request;
+    private bool _done;
 
     /// <summary>
     /// Queues a request: <paramref name="submit"/> gets the user data for the done callback and returns the native
-    /// status. Any failure to queue is a faulted task, as the thread-pool versions of ReadAsync/WriteAsync gave.
+    /// status and request handle. Any failure to queue is a faulted task, as the thread-pool versions of
+    /// ReadAsync/WriteAsync gave.
     /// </summary>
-    internal static Task<IReadOnlyList<Tag>> Start(Func<IntPtr, int> submit, CancellationToken cancellationToken)
+    internal static Task<IReadOnlyList<Tag>> Start(Submit submit, CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested)
         {
@@ -359,12 +369,12 @@ internal sealed class PendingRequest
         if (cancellationToken.CanBeCanceled)
         {
             pending._registration = cancellationToken.Register(
-                static (state, token) => ((TaskCompletionSource<IReadOnlyList<Tag>>)state!).TrySetCanceled(token),
-                pending._tcs);
+                static (state, token) => ((PendingRequest)state!).Cancel(token), pending);
         }
+        IntPtr request;
         try
         {
-            Native.Check(submit(GCHandle.ToIntPtr(handle)));
+            Native.Check(submit(GCHandle.ToIntPtr(handle), out request));
         }
         catch (Exception e)
         {
@@ -373,7 +383,36 @@ internal sealed class PendingRequest
             pending._registration.Dispose();
             return Task.FromException<IReadOnlyList<Tag>>(e);
         }
+        lock (pending._lock)
+        {
+            if (pending._done)
+            {
+                Native.ciplink_request_free(request);
+            }
+            else
+            {
+                pending._request = request;
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    // cancelled while it was being queued
+                    Native.ciplink_request_cancel(request);
+                }
+            }
+        }
         return pending._tcs.Task;
+    }
+
+    private void Cancel(CancellationToken token)
+    {
+        _tcs.TrySetCanceled(token);
+        lock (_lock)
+        {
+            if (_request != IntPtr.Zero)
+            {
+                // still queued: never sent, and done fires with Cancelled (the task is cancelled already)
+                Native.ciplink_request_cancel(_request);
+            }
+        }
     }
 
     [UnmanagedCallersOnly]
@@ -382,6 +421,12 @@ internal sealed class PendingRequest
         GCHandle handle = GCHandle.FromIntPtr(user);
         var pending = (PendingRequest)handle.Target!;
         handle.Free();
+        lock (pending._lock)
+        {
+            pending._done = true;
+            Native.ciplink_request_free(pending._request);
+            pending._request = IntPtr.Zero;
+        }
         try
         {
             string text = Marshal.PtrToStringUTF8(json) ?? "";

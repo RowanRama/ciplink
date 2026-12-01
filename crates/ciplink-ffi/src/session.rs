@@ -8,8 +8,8 @@
 
 use super::*;
 use ciplink_core::session::{
-    ConnectionCallback, ConnectionEvent, ConnectionState, Handle, SessionOptions, SessionStats,
-    SubscribeOptions, Subscription,
+    Canceller, ConnectionCallback, ConnectionEvent, ConnectionState, Handle, SessionOptions,
+    SessionStats, SubscribeOptions, Subscription,
 };
 use std::sync::{Arc, Condvar};
 use std::time::Instant;
@@ -145,9 +145,11 @@ fn subscribe_options(o: &Map<String, Json>) -> FfiResult<SubscribeOptions> {
 // ------------------------------------------------------------------------------------------------ requests
 
 /// A read or write queued by [`ciplink_read_async`] or [`ciplink_write_async`]: poll it with
-/// [`ciplink_request_done`], wait for it with [`ciplink_request_wait`], free it with [`ciplink_request_free`].
+/// [`ciplink_request_done`], wait for it with [`ciplink_request_wait`], cancel it with [`ciplink_request_cancel`],
+/// free it with [`ciplink_request_free`].
 pub struct CiplinkRequest {
     slot: Arc<Slot>,
+    canceller: Canceller,
 }
 
 #[derive(Default)]
@@ -175,6 +177,7 @@ fn submit(
     if !out_request.is_null() {
         let request = Box::new(CiplinkRequest {
             slot: Arc::clone(&slot),
+            canceller: pending.canceller(),
         });
         // SAFETY: not NULL, and the caller passes a writable location.
         unsafe { *out_request = Box::into_raw(request) };
@@ -340,6 +343,22 @@ pub unsafe extern "C" fn ciplink_request_wait(
             )),
         }
     })
+}
+
+/// Cancels a request still waiting in the driver's queue: it is never sent, and it completes at once with
+/// [`CiplinkStatus::Cancelled`] (comm kind `cancelled`): `done` gets that status, as does
+/// [`ciplink_request_wait`]. True if it was cancelled. False for NULL, for a request the session thread already
+/// took (it finishes normally: a write in flight may be written) and for one already done.
+///
+/// # Safety
+/// `request` is NULL or a live request.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ciplink_request_cancel(request: *const CiplinkRequest) -> bool {
+    // SAFETY: NULL or a live request (caller contract).
+    let Some(r) = (unsafe { request.as_ref() }) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| r.canceller.cancel())).unwrap_or(false)
 }
 
 /// Frees a request handle; NULL is ignored. It can be freed at any time: a pending request still runs and its

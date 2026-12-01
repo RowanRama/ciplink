@@ -124,6 +124,38 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public async Task Cancelling_a_queued_write_takes_it_back_and_a_read_in_flight_finishes()
+    {
+        using var plc = OpenPlc();
+        long before = (long)plc.Read("dint_ary[6]").Value!;
+        await WithDelay(300, async () =>
+        {
+            long sent = _sim.Requests();
+            Task<IReadOnlyList<Tag>> read = plc.ReadAsync(new[] { "dint1" });
+            WaitFor(() => _sim.Requests() > sent, "the read to reach the simulator");
+            // the read is in flight (held by the delay), so the write waits in the queue behind it
+            using var cts = new CancellationTokenSource();
+            Task<IReadOnlyList<Tag>> write = plc.WriteAsync(new (string, object?)[] { ("dint_ary[6]", before + 1) }, cts.Token);
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write);
+            Assert.True((await read.WaitAsync(Long))[0].IsOk);
+        });
+        Assert.Equal(before, (long)plc.Read("dint_ary[6]").Value!);
+    }
+
+    [Fact]
+    public void The_library_has_the_wrapper_abi_and_a_mismatch_says_so()
+    {
+        Assert.Equal(Library.WrapperAbiVersion, Library.AbiVersion);
+        string header = File.ReadAllText(Path.Combine(_sim.RepoPath, "crates", "ciplink-ffi", "include", "ciplink.h"));
+        Assert.Contains($"#define CIPLINK_ABI_VERSION {Library.WrapperAbiVersion}", header);
+        Library.EnsureAbi();
+        var e = Assert.Throws<CiplinkException>(() => Library.CheckAbi(Library.WrapperAbiVersion + 1, Library.WrapperAbiVersion));
+        Assert.Equal(CiplinkStatus.Unsupported, e.Status);
+        Assert.Equal($"ciplink.dll ABI {Library.WrapperAbiVersion + 1}, wrapper expects {Library.WrapperAbiVersion}", e.Message);
+    }
+
+    [Fact]
     public void Sync_callers_on_many_threads_share_one_driver()
     {
         using var plc = OpenPlc();

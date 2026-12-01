@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- :sparkles: C: `ciplink_abi_version()` and `#define CIPLINK_ABI_VERSION` (now 1) in `ciplink.h`. The number goes up
+  by one with every breaking change of the C ABI; additions keep it. The C++ and C# wrappers check it on their first
+  constructor and fail with `ciplink.dll ABI N, wrapper expects M` on a mismatch. C++ `ciplink::abi_version()`, C#
+  `Library.AbiVersion` and `Library.WrapperAbiVersion`. See [Other languages](api.md#using-the-c-library).
+- :sparkles: cancel a request still waiting in the driver's queue: it is never sent and completes with a comm error
+  of kind `cancelled`; a request already sent finishes normally. C `ciplink_request_cancel` (and the new status
+  `CIPLINK_STATUS_CANCELLED`), C++ `read_request` / `write_request` returning a `ciplink::Request` with `cancel()`,
+  C# the `CancellationToken` of `ReadAsync` / `WriteAsync` (it used to cancel the task only), Rust
+  `Handle::cancel` and `Handle::canceller`. See [Other languages](api.md#async-calls-subscriptions-and-connection-events-c-and-c).
 - :recycle: Rust: the core no longer builds Python objects. `PyObj` and `LogixDriver::tags_py`, `data_types_py`,
   `tag_list_py` and `get_tag_info_py` are gone: the tag model (`TagDef`, `DataType`, `MemberInfo`,
   `TagDefinition`) implements serde, and `WithProbes::new(&tags, &driver.aoi_probes())` adds the AOI probes. Python

@@ -115,6 +115,19 @@ int main(int argc, char** argv) {
         modbus_map = argv[6];
     }
 
+    run("abi_version_matches_and_a_mismatch_says_so", [] {
+        CHECK(ciplink::abi_version() == CIPLINK_ABI_VERSION);
+        ciplink::detail::ensure_abi();
+        try {
+            ciplink::detail::check_abi(CIPLINK_ABI_VERSION + 1);
+            CHECK(false);
+        } catch (const ciplink::Error& e) {
+            CHECK(e.status() == CIPLINK_STATUS_UNSUPPORTED);
+            CHECK(std::string(e.what()) == "ciplink.dll ABI " + std::to_string(CIPLINK_ABI_VERSION + 1) +
+                                               ", wrapper expects " + std::to_string(CIPLINK_ABI_VERSION));
+        }
+    });
+
     run("json_roundtrip", [] {
         Value v = Struct{{"a", int64_t(-5)},
                          {"b", Array{Value(true), Value(1.5), Value("x\"\n")}},
@@ -708,6 +721,37 @@ int main(int argc, char** argv) {
             "{\"state\":\"reconnecting\",\"crc_errors\":2,\"rtt_last\":null,\"last_error\":\"x\"}");
         CHECK(parsed.state == ciplink::ConnectionState::Reconnecting && parsed.crc_errors == 2);
         CHECK(!parsed.rtt_last && parsed.last_error == std::string("x"));
+    });
+
+    run("a_queued_request_is_cancelled_and_one_in_flight_finishes", [] {
+        const char* commands = std::getenv("CIPLINK_TEST_LOGIX_COMMANDS");
+        if (!commands) {
+            std::cerr << "CIPLINK_TEST_LOGIX_COMMANDS not set: skipped\n";
+            return;
+        }
+        ciplink::Logix plc(logix_path);
+        plc.open();
+        int64_t before_value = plc.read_tag("dint_ary[9]").value.as_int();
+        std::ofstream(commands, std::ios::app) << "{\"cmd\": \"fault\", \"fault\": {\"delay_ms\": 300}}\n";
+        // the simulator takes the command when it gets to it: wait until replies come back delayed
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            plc.read_tag("dint1");
+            auto rtt = plc.stats().rtt_last;
+            if (rtt && *rtt >= 0.25) break;
+        }
+        uint64_t sent = plc.stats().requests;
+        ciplink::Request r = plc.read_request({"dint1"});
+        while (plc.stats().requests == sent && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        // the read is in flight (held by the delay), so the write waits in the queue behind it
+        ciplink::Request w = plc.write_request({{"dint_ary[9]", before_value + 1}});
+        CHECK(!r.cancel());
+        CHECK(w.cancel());
+        CHECK(!w.cancel());
+        expect_error(CIPLINK_STATUS_CANCELLED, [&] { w.get(); });
+        CHECK(r.get().at(0));
+        std::ofstream(commands, std::ios::app) << "{\"cmd\": \"clear_faults\"}\n";
+        CHECK(plc.read_tag("dint_ary[9]").value.as_int() == before_value);
     });
 
     run("close_and_destroy_settle_pending_futures", [] {

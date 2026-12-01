@@ -9,6 +9,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+// The ABI version this header describes. It goes up by one with every breaking change of the C ABI (a function
+// removed or its signature, a struct layout, an enum value or an ownership rule changed); additions keep it. A
+// wrapper compares it with [`ciplink_abi_version`] once, before its first call.
+#define CIPLINK_ABI_VERSION 1
+
 // Status code returned by every function.
 typedef enum CiplinkStatus {
   // Success.
@@ -27,8 +32,10 @@ typedef enum CiplinkStatus {
   CIPLINK_STATUS_UNSUPPORTED = 6,
   // The library panicked (a bug); the handle stays usable.
   CIPLINK_STATUS_PANIC = 7,
-  // [`ciplink_request_wait`] timed out; the request carries on.
+  // [`ciplink_request_wait`] or [`ciplink_subscription_next`] timed out; the request carries on.
   CIPLINK_STATUS_TIMEOUT = 8,
+  // The request was cancelled by [`ciplink_request_cancel`] before it was sent (comm kind `cancelled`).
+  CIPLINK_STATUS_CANCELLED = 9,
 } CiplinkStatus;
 
 // Where a driver's link is ([`ciplink_connection_state`]).
@@ -50,7 +57,8 @@ typedef struct CiplinkAdapter CiplinkAdapter;
 typedef struct CiplinkDriver CiplinkDriver;
 
 // A read or write queued by [`ciplink_read_async`] or [`ciplink_write_async`]: poll it with
-// [`ciplink_request_done`], wait for it with [`ciplink_request_wait`], free it with [`ciplink_request_free`].
+// [`ciplink_request_done`], wait for it with [`ciplink_request_wait`], cancel it with [`ciplink_request_cancel`],
+// free it with [`ciplink_request_free`].
 typedef struct CiplinkRequest CiplinkRequest;
 
 // A tag server running in this process on threads of its own (see the `ciplink-server` crate), made by
@@ -591,6 +599,9 @@ void ciplink_bytes_free(uint8_t *data,
 // The library version, a static string (do not free).
 const char *ciplink_version(void);
 
+// The ABI version of the loaded library: the [`CIPLINK_ABI_VERSION`] of the header it was built with.
+uint32_t ciplink_abi_version(void);
+
 // Starts an adapter: binds its ports (TCP/UDP 44818 and UDP 2222 by default) and starts its I/O threads. A config
 // the adapter refuses (e.g. one instance used twice) is a [`CiplinkStatus::Request`] error, a port that is taken a
 // [`CiplinkStatus::Comm`] error.
@@ -856,6 +867,15 @@ bool ciplink_request_done(const struct CiplinkRequest *request);
 enum CiplinkStatus ciplink_request_wait(const struct CiplinkRequest *request,
                                         int64_t timeout_ms,
                                         char **out_json);
+
+// Cancels a request still waiting in the driver's queue: it is never sent, and it completes at once with
+// [`CiplinkStatus::Cancelled`] (comm kind `cancelled`): `done` gets that status, as does
+// [`ciplink_request_wait`]. True if it was cancelled. False for NULL, for a request the session thread already
+// took (it finishes normally: a write in flight may be written) and for one already done.
+//
+// # Safety
+// `request` is NULL or a live request.
+bool ciplink_request_cancel(const struct CiplinkRequest *request);
 
 // Frees a request handle; NULL is ignored. It can be freed at any time: a pending request still runs and its
 // `done` is still called.

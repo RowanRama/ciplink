@@ -693,6 +693,47 @@ fn close_fails_queued_requests_and_every_done_fires() {
 }
 
 #[test]
+fn a_queued_request_is_cancelled_and_one_in_flight_finishes() {
+    let (sim, server) = serve("example_controller.json");
+    let d = open(ciplink_logix_new, &server, "{}");
+    let seen = Seen::default();
+    sim.set_value("dint_ary[5]", &serde_json::json!(5)).unwrap();
+    sim.inject(Fault::Delay(Duration::from_millis(300)));
+    let before = sim.requests();
+    let (st, r) = read_async(&d, &["dint1"], None);
+    assert_eq!(st, CiplinkStatus::Ok);
+    assert!(until(|| sim.requests() > before), "the read never arrived");
+    // the read is in flight (held by the delay), so the write waits in the queue behind it
+    let w = write_async(&d, r#"[["dint_ary[5]", 55]]"#, Some(&seen));
+    // SAFETY: live requests.
+    unsafe {
+        assert!(!ciplink_request_cancel(r), "in flight: not cancelled");
+        assert!(ciplink_request_cancel(w));
+        assert!(!ciplink_request_cancel(w), "already cancelled");
+        assert!(!ciplink_request_cancel(ptr::null()));
+    }
+    assert!(seen.wait_for(|s| s.len() == 1));
+    assert_eq!(
+        seen.items.lock().unwrap()[0],
+        (CiplinkStatus::Cancelled, "request cancelled".to_owned())
+    );
+    assert_eq!(
+        wait(w, 0),
+        (CiplinkStatus::Cancelled, "request cancelled".to_owned())
+    );
+    free(w);
+    let (st, json) = wait(r, -1);
+    assert_eq!(st, CiplinkStatus::Ok, "{json}");
+    free(r);
+    sim.clear_faults();
+    assert_eq!(
+        sim.value("dint_ary[5]").unwrap(),
+        serde_json::json!(5),
+        "never written"
+    );
+}
+
+#[test]
 fn free_with_pending_work_runs_every_callback_before_it_returns() {
     static DONE: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "C" fn count(_: *mut c_void, _: CiplinkStatus, _: *const c_char) {

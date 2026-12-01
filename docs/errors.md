@@ -35,6 +35,7 @@ and in C#, C++ and C the lowercase name.
 | the request couldn't be built | `RequestError` | `Error::Request { .. }` | `Request` | `CIPLINK_STATUS_REQUEST` | `CIPLINK_STATUS_REQUEST` |
 | bad argument | `ValueError` | – (the types prevent it) | `InvalidArgument` | `CIPLINK_STATUS_INVALID_ARGUMENT` | `CIPLINK_STATUS_INVALID_ARGUMENT` |
 | the driver kind doesn't support the call | – (no such method) | – (no such method) | `Unsupported` | `CIPLINK_STATUS_UNSUPPORTED` | `CIPLINK_STATUS_UNSUPPORTED` |
+| a queued request was cancelled | – | `Error::Comm` (kind `cancelled`) | `Cancelled` (a cancelled task) | `CIPLINK_STATUS_CANCELLED` | `CIPLINK_STATUS_CANCELLED` |
 
 ### Communication failure kinds
 
@@ -54,6 +55,7 @@ A communication failure also says what failed, so code can react without parsing
 | `protocol` | a malformed, truncated or unexpected frame |
 | `queue_full` | the request queue was full (`max_queue`) |
 | `deadline` | the request waited longer than `request_deadline` in the queue |
+| `cancelled` | the request was cancelled while it waited in the queue, and never sent |
 | `internal` | a failure inside the library |
 | `other` | not classified |
 
