@@ -127,7 +127,7 @@ tag_cache_file = "cache/PLC1.json"   # optional: fast restarts
 mock_tags = "PLC1_tags.json"         # optional: used only with --mock
 
 [plc.Line2]                          # a Siemens S7-1500 / S7-1200 (S7comm-plus over TLS)
-protocol = "s7plus"                  # "logix" (default), "modbus" or "s7plus"
+protocol = "s7plus"                  # "logix" (default), "modbus", "s7plus" or "s7"
 path = "192.168.1.20"
 tls_fingerprint = "AB:CD:EF:..."     # optional: require this PLC certificate (SHA-256)
 
@@ -150,7 +150,7 @@ file, the CSV that names the device's registers (see [Modbus TCP and RTU](modbus
 
 ```toml
 [plc.Skid]
-protocol = "modbus"                  # "logix" (the default), "modbus" or "s7plus"
+protocol = "modbus"                  # "logix" (the default), "modbus", "s7plus" or "s7"
 path = "tcp://10.0.0.9?unit=1"       # or "rtu://COM3?baud=19200&parity=E", "rtu+tcp://10.0.0.20:4001"
 map_file = "maps/skid.csv"           # required for Modbus
 [plc.Skid.modbus]                    # optional driver options
@@ -169,6 +169,28 @@ the planner merges are read as elements, which the driver merges into the fewest
 the usual checks (a rule must say `writable = true`), and a row with `writable = false` is also refused by the
 driver (`access`); a bit of a holding register (`Horn`, `Status.5`) is written with FC22. `dump-tags` works
 for Modbus PLCs too (it writes the map's tags).
+
+**Classic S7 CPUs** (S7-300 / S7-400, or S7-1200 / S7-1500 with PUT/GET; see
+[Siemens S7 (classic S7comm)](s7.md)) take `protocol = "s7"`. They have no symbol table, so `[plc.X.s7.tags]`
+names their addresses:
+
+```toml
+[plc.Press]
+protocol = "s7"
+path = "192.168.1.30"
+[plc.Press.s7]                       # optional driver options
+rack = 0
+slot = 2                             # an S7-300 (1 on an S7-1200 / S7-1500)
+# connection_type, remote_tsap, local_tsap, pdu_size, max_items and socket_timeout as the driver's;
+# keep_alive in seconds, 0 for none (30)
+[plc.Press.s7.tags]                  # name = address
+Speed = "DB1.DBD0:REAL"
+Recipe = "DB2.DBB0:STRING[20]"
+Running = "Q0.0"
+```
+
+The server serves the named tags (`Press/Speed`) with their types; other names are read as addresses
+(`Press/MW10`) but are not in the tag list. The read planner is not used for it.
 
 An `s7plus` PLC serves its data blocks and I/Q/M tags by their TIA names (`Line2/Line1.Conveyor.Speed`);
 a data block's comment is the description of the data block's own name only (quoted or in any case; members

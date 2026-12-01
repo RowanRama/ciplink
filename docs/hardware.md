@@ -30,6 +30,8 @@ Supported by the drivers, but not yet run on a real device. *Simulator only*: ev
 | Modbus | Modbus RTU over TCP (serial device servers) | Modbus RTU | simulator only |
 | Modbus | Modbus RTU on a serial port | Modbus RTU | untested |
 | Siemens S7-1500 / S7-1200 | S7-1200 | S7comm-plus (TLS 1.3) | simulator only |
+| Siemens S7 (classic) | S7-300 / S7-400 | S7comm (ISO-on-TCP) | simulator only |
+| Siemens S7 (classic) | S7-1200 / S7-1500 with PUT/GET | S7comm (ISO-on-TCP) | simulator only |
 | CIP | Other EtherNet/IP devices (generic messages, identity, browsing) | EtherNet/IP (CIP) | simulator only |
 
 ## Adding a run

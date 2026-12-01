@@ -20,6 +20,7 @@ API is documented and how its calls map to the others.
 | `CIPDriver` | `CipDriver` | `CipDriver` | `ciplink::Cip` | `ciplink_cip_new` |
 | `ModbusDriver(path, map_file)` | `ModbusDriver::new(path, ModbusOptions)` | `new ModbusDriver(path, ModbusOptions)` | `ciplink::Modbus(path, options_json)` | `ciplink_modbus_new` (see [Modbus](#modbus-c-c-and-c)) |
 | `S7PlusDriver(path, **options)` | `S7PlusDriver::new(path, S7PlusOptions)` | `new S7PlusDriver(path, S7PlusOptions)` | `ciplink::S7Plus(path, options_json)` | `ciplink_s7plus_new` (see [S7comm-plus](#s7comm-plus-c-c-and-c)) |
+| `S7Driver(path, **options)` | `S7Driver::new(path, S7Options)` | `new S7Driver(path, S7Options)` | `ciplink::S7(path, options_json)` | `ciplink_s7_new` (see [classic S7](#classic-s7-c-c-and-c)) |
 | `open()`, `close()` | `open()`, `close()` | `Open()`, `Close()` | `open()`, `close()` | `ciplink_open`, `ciplink_close` |
 | `read(*tags)` | `read(&[tags])` | `Read(params tags)` | `read({tags})`, `read_tag` | `ciplink_read` |
 | `write(*(tag, value))` | `write(&[(tag, Value)])` | `Write(params (tag, value))` | `write({{tag, value}})`, `write_tag` | `ciplink_write` |
@@ -360,4 +361,44 @@ IReadOnlyList<Tag> r = await plc.ReadAsync("Line1.Conveyor.Speed", "Line1.Stamp"
 plc.Write(("Line1.Count", 42), ("Line1.Recipe.Speed", 2.5));
 foreach (JsonNode? s in plc.TagList())
     Console.WriteLine($"{s!["name"]} {s["type"]}");
+```
+
+## Classic S7 (C, C++ and C#)
+
+Siemens S7-300 / S7-400 CPUs, and S7-1200 / S7-1500 CPUs with PUT/GET enabled, over classic S7comm: `ciplink_s7_new`
+in C, `ciplink::S7` in C++ and `S7Driver` in C#. It runs on the same session core (merged reads, async calls,
+subscriptions, connection events, reconnect, keep-alive every 30 s). Tag names are absolute addresses
+(`DB1.DBX0.0`, `DB1.DBW2:INT`, `DB1.DBD4:REAL{10}`, `MW10`, `I0.1`, `T5`); see
+[Siemens S7 (classic S7comm)](s7.md) for the syntax, the types and setting up the CPU. The CIP and symbol calls
+return `CIPLINK_STATUS_UNSUPPORTED`.
+
+Options (C keys; C# properties of `S7Options` in brackets):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `rack` (`Rack`), `slot` (`Slot`) | `0`, `1` | where the CPU is (an S7-300 is in slot 2) |
+| `connection_type` (`ConnectionType`) | `1` | 1 PG, 2 OP, 3 S7 basic |
+| `local_tsap` (`LocalTsap`), `remote_tsap` (`RemoteTsap`) | `256` (0x0100), `null` | the TSAPs; `remote_tsap` replaces the one made of type, rack and slot |
+| `pdu_size` (`PduSize`) | `960` | the PDU size asked for |
+| `max_items` (`MaxItems`) | `20` | most items per request |
+| `socket_timeout` (`SocketTimeout`) | `5` | seconds per connect and reply (must be positive) |
+| `keep_alive`, `reconnect`, `reconnect_min`, `reconnect_max`, `max_queue`, `request_deadline`, `hex_dump` | as Logix | see the table above |
+
+| C | C++ | C# | What it does |
+|---|---|---|---|
+| `ciplink_get_plc_info`, `ciplink_info` | `plc_info()` | `GetPlcInfo()` | order number, firmware, module type and name, station name, serial number (null where the CPU gives none), `pdu_size` |
+| `ciplink_s7_pdu_size` | `pdu_size()` | `PduSize` | the negotiated PDU size, 0 before the first open; no I/O |
+
+```cpp
+ciplink::S7 plc("192.168.0.40", "{\"slot\": 2}");
+plc.open();
+auto r = plc.read({"DB1.DBD0:REAL", "DB1.DBW4:INT", "Q0.0"});
+plc.write_tag("DB2.DBB0:STRING[20]", "Batch7");
+```
+
+```csharp
+using var plc = new S7Driver("192.168.0.40", new S7Options { Slot = 2 });
+plc.Open();
+IReadOnlyList<Tag> r = await plc.ReadAsync("DB1.DBD0:REAL", "MW10");
+plc.Write(("DB1.DBD0:REAL", 2.5), ("M10.0", true));
 ```

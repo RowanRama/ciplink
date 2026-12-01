@@ -140,3 +140,28 @@ refuses a large one; its elements still read). Its standard input commands:
 | `{"cmd": "change_program"}` | changes the program, as a download would |
 | `{"cmd": "requests"}` | the requests received so far |
 | `{"cmd": "fingerprint"}` | the certificate's SHA-256 |
+
+## Classic S7
+
+A config whose top-level key is `"s7"` makes the simulator a classic S7 CPU over S7comm (ISO-on-TCP, port 102
+unless `--port` is given): I, Q and M areas, data blocks, timers and counters as raw bytes, with its own codec
+(independent of the driver's). Its options: `pdu_size` (largest PDU it negotiates, 480), `tpdu` (largest COTP
+TPDU, 1024), `max_amq`, `remote_tsap` (the only called TSAP it accepts; others get a DR), `put_get` (false answers
+reads and writes with error 0x8104, as a CPU without PUT/GET), the identity it reports in SZL (`order_number`,
+`firmware`, `module_type`, `module_name`, `station_name`, `plant`, `serial_number`), `inputs`, `outputs`,
+`markers` (`{"size": n, "data": {"offset": "hex"}}`), `timers`, `counters` (how many) and `dbs`
+(`[{"number": 1, "size": 64, "data": {"0": "3fc00000"}}]`).
+
+```sh
+cargo run -p ciplink-sim -- --config tools/sim/example_s7.json --port 1102
+```
+
+Connect with `S7Driver("127.0.0.1:1102")`. See [Siemens S7 (classic S7comm)](s7.md). Its standard input commands:
+
+| Command | Does |
+|---|---|
+| `{"cmd": "bytes", "area": "DB", "db": 1, "start": 0, "count": 4}` | returns bytes of an area (`I`, `Q`, `M`, `DB` with `db`, `T`, `C`; timers and counters are 2 bytes each) |
+| `{"cmd": "set_bytes", "area": "M", "start": 10, "values": [0, 7]}` | sets them |
+| `{"cmd": "fault", "fault": {"drop_replies": 1}}` | injects a fault: `delay_ms`, `drop_replies`, `close_connections`, `refuse_connections` (a COTP DR), `item_error` (`{"area", "db", "code"}`: every item of that area fails with the return code), `header_error` (`{"class", "code"}`: reads and writes fail with that error in the header) |
+| `{"cmd": "clear_faults"}` | clears them |
+| `{"cmd": "requests"}`, `{"cmd": "connections"}` | the requests received so far, the connections open now |

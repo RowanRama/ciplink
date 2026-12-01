@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- :sparkles: classic S7comm driver for Siemens S7-300 / S7-400, and S7-1200 / S7-1500 with PUT/GET access enabled
+  (ISO-on-TCP, port 102): absolute addresses (`DB1.DBX0.0`, `DB1.DBW2:INT`, `DB1.DBD4:REAL{10}`, `MW10`, `I0.1`,
+  `Q1.0`, `DB2.DBB0:STRING[20]`, `T5`, `C3`) over the I, Q, M, DB, timer and counter areas, every elementary type,
+  STRING / WSTRING and the date and time types; rack / slot or TSAP options; reads and writes packed into as few
+  requests as the negotiated PDU size allows; item return codes as per-tag errors; CPU identity from the SZL. On
+  the session core (async, subscriptions, reconnect, keep-alive, stats). Python `S7Driver`, Rust `ciplink::s7`,
+  C `ciplink_s7_new` / `ciplink_s7_pdu_size`, C++ `ciplink::S7`, C# `S7Driver`, tag server `protocol = "s7"` with
+  `[plc.X.s7.tags]`, and a classic S7 simulator (`"s7"` configs). Tested against the simulator only. See
+  [Siemens S7 (classic S7comm)](s7.md).
+
 - :recycle: Rust: the core no longer builds Python objects. `PyObj` and `LogixDriver::tags_py`, `data_types_py`,
   `tag_list_py` and `get_tag_info_py` are gone: the tag model (`TagDef`, `DataType`, `MemberInfo`,
   `TagDefinition`) implements serde, and `WithProbes::new(&tags, &driver.aoi_probes())` adds the AOI probes. Python
