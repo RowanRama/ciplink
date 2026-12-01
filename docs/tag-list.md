@@ -151,7 +151,7 @@ In C, C++ and C#, give each driver the same `tag_cache_file` instead.
 
 | | Python | Rust | C# | C++ | C |
 |---|---|---|---|---|---|
-| Info read on open (product, revision, serial, keyswitch, program name) | `plc.info` | `get_plc_info()`, `name()` | `Info()` | `info_json()` | `ciplink_info` |
+| Info read on open (product, revision, serial, keyswitch, program name) | `plc.info` | `info()` (a `ControllerInfo`) | `Info()` | `info_json()` | `ciplink_info` |
 | Program name | `get_plc_name()` | `get_plc_name()` | `GetPlcName()` | `get_plc_name()` | `ciplink_get_plc_name` |
 | Identity and keyswitch, read now | `get_plc_info()` | `get_plc_info()` | `GetPlcInfo()` | `get_plc_info()` | `ciplink_get_plc_info` |
 | Read the clock | `get_plc_time()` | `get_plc_time()` | `GetPlcTime()` | `get_plc_time()` | `ciplink_get_plc_time` |

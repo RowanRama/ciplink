@@ -5,6 +5,7 @@
 
 mod common;
 
+use ciplink::CommKind;
 use ciplink::cip::{CipOptions, TagResult};
 use ciplink::slc::driver::SlcDriver;
 use ciplink::{Error, ErrorKind, Value};
@@ -210,7 +211,7 @@ fn replay(fixture_name: &str) {
         for r in case["replies"].as_array().unwrap() {
             match r.as_str() {
                 Some(r) => fake.reply(hex(r)),
-                None => fake.reply_err(Error::comm("timed out")),
+                None => fake.reply_err(Error::comm(CommKind::Timeout, "timed out")),
             };
         }
         let mut options = SlcDriver::default_options();
@@ -506,10 +507,10 @@ fn requestor_serial_is_the_vsn_of_the_latest_forward_open() {
 fn transport_failure_mid_read_is_a_comm_error_and_drops_the_connection() {
     let fake = Fake::new();
     let d = connected(&fake);
-    fake.reply_err(Error::comm("timed out"));
+    fake.reply_err(Error::comm(CommKind::Timeout, "timed out"));
     assert_eq!(
         d.read(&["N7:0"]),
-        Err(Error::comm("failed to receive reply"))
+        Err(Error::comm(CommKind::Timeout, "failed to receive reply"))
     );
     assert!(!d.connected());
 }
@@ -520,10 +521,10 @@ fn send_failure_mid_write_is_a_comm_error_and_needs_a_new_session() {
     // finds no session
     let fake = Fake::new();
     let d = connected(&fake);
-    fake.fail_send(Error::comm("reset"));
+    fake.fail_send(Error::comm(CommKind::Lost, "reset"));
     assert_eq!(
         d.write(&[("N7:0", Value::DInt(1))]),
-        Err(Error::comm("failed to send message"))
+        Err(Error::comm(CommKind::Lost, "failed to send message"))
     );
     assert!(!d.connected());
     let err = d.get_datalog_queue(1, 0).unwrap_err();
@@ -601,7 +602,7 @@ fn datalog_queue_with_a_huge_count_does_not_preallocate() {
     let fake = Fake::new();
     let d = connected(&fake);
     fake.reply(pccc_reply(b"abc", 0, 0))
-        .reply_err(Error::comm("timed out"));
+        .reply_err(Error::comm(CommKind::Timeout, "timed out"));
     let err = d.get_datalog_queue(usize::MAX, 0).unwrap_err();
     assert_eq!(class(&err), "CommError");
     assert!(!d.connected());

@@ -8,66 +8,64 @@
 
 mod common;
 
+use ciplink::CommKind;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use ciplink::logix::driver::{
-    AoiProbe, LogixDriver, LogixOptions, TagDefinition, format_plc_time_utc,
+    AoiProbe, ControllerInfo, LogixDriver, LogixOptions, TagDefinition, format_plc_time_utc,
 };
 use ciplink::logix::tag_cache::{TagCacheError, TagCacheFile};
-use ciplink::logix::types::{PyObj, Symbol, TemplateMakeup};
+use ciplink::logix::types::{Symbol, TemplateMakeup, WithProbes};
 use ciplink::{Error, Value};
 use common::fake::Fake;
 use common::{class, hex, to_hex};
 use serde_json::{Value as Json, json};
 
-/// a PyObj as the fixtures tag Python values
-fn tagged(obj: &PyObj) -> Json {
-    match obj {
-        PyObj::None => Json::Null,
-        PyObj::Bool(b) => json!({ "bool": b }),
-        PyObj::Int(n) => match i64::try_from(*n) {
-            Ok(n) => json!({ "int": n }),
-            Err(_) => json!({ "int": u64::try_from(*n).unwrap() }),
-        },
-        PyObj::Str(s) => json!({ "str": s }),
-        PyObj::List(items) => json!({ "list": items.iter().map(tagged).collect::<Vec<_>>() }),
-        PyObj::Dict(items) => json!({
-            "dict": items.iter().map(|(k, v)| json!([key(k), tagged(v)])).collect::<Vec<_>>()
+/// serde JSON as the fixtures tag Python values: numbers are ints (the model has no floats); a data types dict's
+/// None key is "null" in JSON and "None" in Python
+fn tagged_json(j: &Json) -> Json {
+    match j {
+        Json::Null => Json::Null,
+        Json::Bool(b) => json!({ "bool": b }),
+        Json::Number(n) => json!({ "int": n }),
+        Json::String(s) => json!({ "str": s }),
+        Json::Array(items) => json!({ "list": items.iter().map(tagged_json).collect::<Vec<_>>() }),
+        Json::Object(items) => json!({
+            "dict": items
+                .iter()
+                .map(|(k, v)| json!([if k == "null" { "None" } else { k }, tagged_json(v)]))
+                .collect::<Vec<_>>()
         }),
     }
 }
 
-/// Python's str() of a dict key
-fn key(k: &PyObj) -> String {
-    match k {
-        PyObj::Str(s) => s.clone(),
-        PyObj::Int(n) => n.to_string(),
-        PyObj::None => "None".into(),
-        PyObj::Bool(b) => if *b { "True" } else { "False" }.into(),
-        other => panic!("key {other:?}"),
-    }
+/// a value's serde JSON as the fixtures tag Python values
+fn tagged(v: &impl serde::Serialize) -> Json {
+    tagged_json(&serde_json::to_value(v).unwrap())
 }
 
-/// the info dict, its status word as bytes (PyObj has no bytes, it is a list of the two bytes)
-fn info_json(obj: &PyObj) -> Json {
-    let PyObj::Dict(items) = obj else {
-        panic!("info is not a dict")
+/// the tags, data types and AOI probes as the Python driver renders them
+fn tags_json(d: &LogixDriver) -> Json {
+    let defs = d.definitions();
+    tagged(&WithProbes::new(&defs.tags, &defs.probes))
+}
+
+fn data_types_json(d: &LogixDriver) -> Json {
+    let defs = d.definitions();
+    tagged(&WithProbes::new(&defs.data_types, &defs.probes))
+}
+
+/// the info dict, its status word as bytes
+fn info_json(info: &ControllerInfo) -> Json {
+    let Json::Object(items) = serde_json::to_value(info).unwrap() else {
+        panic!("info is not an object")
     };
     let entries: Vec<Json> = items
         .iter()
-        .map(|(k, v)| match (k, v) {
-            (PyObj::Str(s), PyObj::List(bytes)) if s == "status" => {
-                let bytes: Vec<u8> = bytes
-                    .iter()
-                    .map(|b| match b {
-                        PyObj::Int(n) => *n as u8,
-                        other => panic!("status byte {other:?}"),
-                    })
-                    .collect();
-                json!(["status", { "bytes": to_hex(&bytes) }])
-            }
-            _ => json!([key(k), tagged(v)]),
+        .map(|(k, v)| match k.as_str() {
+            "status" => json!(["status", { "bytes": v["$bytes"] }]),
+            _ => json!([k, tagged_json(v)]),
         })
         .collect();
     json!({ "dict": entries })
@@ -93,9 +91,9 @@ fn state(d: &LogixDriver) -> Json {
     let name = d.name().map_or(Json::Null, |n| json!({ "str": n }));
     json!({ "dict": [
         ["connected", { "bool": d.connected() }],
-        ["tags", tagged(&d.tags_py())],
-        ["data_types", tagged(&d.data_types_py())],
-        ["info", info_json(&d.info_py())],
+        ["tags", tags_json(d)],
+        ["data_types", data_types_json(d)],
+        ["info", info_json(&d.info())],
         ["version", version],
         ["use_ids", { "bool": d.use_instance_ids() }],
         ["micro800", { "bool": d.micro800() }],
@@ -194,26 +192,16 @@ impl Run {
                 Some(
                     self.d()
                         .get_tag_list(program, cache, filter)
-                        .map(|tags| tagged(&self.d().tag_list_py(&tags))),
+                        .map(|tags| tagged(&WithProbes::new(&tags[..], &self.d().aoi_probes()))),
                 )
             }
             "state" => ok(state(self.d())),
             "tag_info" => {
                 let name = step["name"].as_str().unwrap();
                 // one lookup sends what Python's one sends (a failed lazy load is tried again by the next
-                // lookup), so the typed lookup only follows a successful one, which it finds loaded
-                let py = self.d().get_tag_info_py(name);
-                if let Ok(p) = &py {
-                    // the typed and the rendered lookups agree
-                    match self.d().get_tag_info(name) {
-                        Ok(TagDefinition::Tag(t)) => assert_eq!(t.tag_name, key_str(p, "tag_name")),
-                        Ok(TagDefinition::Member(m)) => {
-                            assert_eq!(i128::from(m.offset), key_int(p, "offset"))
-                        }
-                        other => panic!("typed and rendered tag info differ: {other:?}"),
-                    }
-                }
-                Some(py.map(|p| tagged(&p)))
+                // lookup)
+                let info = self.d().get_tag_info(name);
+                Some(info.map(|i: TagDefinition| tagged(&WithProbes::new(&i, &self.d().aoi_probes()))))
             }
             "plc_time" => Some(self.d().get_plc_time().map(|t| {
                 let us = match &t.value {
@@ -252,28 +240,6 @@ impl Run {
             other => panic!("step {other}"),
         }
     }
-}
-
-fn key_str(obj: &PyObj, k: &str) -> String {
-    match dict_get(obj, k) {
-        Some(PyObj::Str(s)) => s.clone(),
-        other => panic!("{k}: {other:?}"),
-    }
-}
-
-fn key_int(obj: &PyObj, k: &str) -> i128 {
-    match dict_get(obj, k) {
-        Some(PyObj::Int(n)) => *n,
-        other => panic!("{k}: {other:?}"),
-    }
-}
-
-fn dict_get<'a>(obj: &'a PyObj, k: &str) -> Option<&'a PyObj> {
-    let PyObj::Dict(items) = obj else { return None };
-    items
-        .iter()
-        .find(|(key, _)| matches!(key, PyObj::Str(s) if s == k))
-        .map(|(_, v)| v)
 }
 
 /// zeroes the random connection triad of Forward Open / Forward Close requests
@@ -584,7 +550,7 @@ fn run_scenario(case: &Json) {
     for reply in case["replies"].as_array().unwrap() {
         match reply.as_str() {
             Some(r) => fake.reply(hex(r)),
-            None => fake.reply_err(Error::comm("connection lost")),
+            None => fake.reply_err(Error::comm(CommKind::Lost, "connection lost")),
         };
     }
     let mut run = Run {
@@ -759,17 +725,22 @@ fn new_driver_is_closed_with_no_tags() {
     );
     assert_eq!(d.revision_major(), 0);
     assert_eq!(d.name(), None);
-    assert_eq!(d.tags_py(), PyObj::Dict(vec![]));
-    assert_eq!(d.info_py(), PyObj::Dict(vec![]));
+    assert_eq!(d.info(), ControllerInfo::default());
 }
 
 #[test]
 fn connect_failure_is_a_comm_error() {
     let fake = Fake::new();
-    fake.fail_connect(Error::comm("refused"));
+    fake.fail_connect(Error::comm(CommKind::Refused, "refused"));
     let d = LogixDriver::with_connector("10.0.0.1", LogixOptions::default(), fake.connector());
     let d = d.unwrap();
-    assert_eq!(d.open(), Err(Error::comm("failed to open a connection")));
+    assert_eq!(
+        d.open(),
+        Err(Error::comm(
+            CommKind::Refused,
+            "failed to open a connection"
+        ))
+    );
     assert!(fake.sent().is_empty());
 }
 
@@ -853,7 +824,7 @@ fn run_damaged(case: &Json, seed: u64) {
         match reply.as_str() {
             Some(r) if i == damaged || rng.below(8) == 0 => fake.reply(damage(&hex(r), &mut rng)),
             Some(r) => fake.reply(hex(r)),
-            None => fake.reply_err(Error::comm("connection lost")),
+            None => fake.reply_err(Error::comm(CommKind::Lost, "connection lost")),
         };
     }
     let mut run = Run {
@@ -876,13 +847,13 @@ fn run_damaged(case: &Json, seed: u64) {
                     step["filter"].as_str().unwrap(),
                 );
                 if let Ok(tags) = tags {
-                    drop(d.tag_list_py(&tags));
+                    drop(tagged(&WithProbes::new(&tags[..], &d.aoi_probes())));
                 }
             }
             "state" => {
-                drop((d.tags_py(), d.data_types_py(), d.info_py(), d.to_string()));
+                drop((tags_json(d), data_types_json(d), d.info(), d.to_string()));
             }
-            "tag_info" => drop(d.get_tag_info_py(step["name"].as_str().unwrap())),
+            "tag_info" => drop(d.get_tag_info(step["name"].as_str().unwrap())),
             "plc_time" => drop(d.get_plc_time()),
             "set_plc_time" => drop(d.set_plc_time(step["microseconds"].as_u64())),
             "plc_info" => drop(d.get_plc_info()),
@@ -978,7 +949,7 @@ fn concurrent_calls_from_several_threads_each_get_their_own_reply() {
                     assert_eq!(t.error, None);
                     assert!(matches!(t.value, Some(Value::Struct(_))));
                     assert_eq!(d.get_plc_name().unwrap(), "Main");
-                    let _ = (d.tags_py(), d.info_py(), d.to_string(), d.connected());
+                    let _ = (tags_json(&d), d.info(), d.to_string(), d.connected());
                 }
             });
         }
@@ -1085,7 +1056,7 @@ fn nesting_controller(fake: &Fake, next: impl Fn(u16) -> Option<u16> + Send + 's
 
 /// Opens a driver on a nesting controller in a thread with a `stack` byte stack, then (`render`) renders and
 /// looks up its tags. Loading must not grow the stack with the template nesting from the controller: it fits in
-/// 256 KiB in a debug build; the recursive renderings (`DataType::to_py`) need about 1 MiB at depth 200.
+/// 256 KiB in a debug build; the recursive serializations (`WithProbes`) need about 1 MiB at depth 200.
 fn open_nested(
     stack: usize,
     render: bool,
@@ -1102,9 +1073,13 @@ fn open_nested(
             let opened = d.open();
             if render && opened.is_ok() {
                 // renderings and lookups walk the nesting too
-                drop((d.tags_py(), d.data_types_py(), d.tags(), d.to_string()));
+                let probes = d.aoi_probes();
+                let tags = serde_json::to_string(&WithProbes::new(&d.tags(), &probes));
+                let types = serde_json::to_string(&WithProbes::new(&d.data_types(), &probes));
+                assert!(tags.is_ok() && types.is_ok());
                 let deepest = format!("T{}", ".M".repeat(d.data_types().len()));
-                assert!(d.get_tag_info_py(&deepest).is_ok());
+                let info = d.get_tag_info(&deepest).unwrap();
+                assert!(serde_json::to_string(&WithProbes::new(&info, &probes)).is_ok());
             }
             (opened, d.data_types().len())
         })

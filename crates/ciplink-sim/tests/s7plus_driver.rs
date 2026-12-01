@@ -2,6 +2,7 @@
 //! to end over TLS: browse, every type, arrays and structures, batching by the PLC's limits, writes, item
 //! errors, keep-alive, reconnect, async handles, subscriptions and certificate pinning.
 
+use ciplink::CommKind;
 use ciplink::s7plus::wire::function;
 use ciplink::s7plus::{S7PlusDriver, S7PlusOptions};
 use ciplink::session::{ConnectionEvent, ConnectionState, SessionOptions, SubscribeOptions};
@@ -745,11 +746,11 @@ fn requests_fail_fast_while_the_plc_refuses_and_recover_after() {
     sim.inject(S7PlusFault::RefuseConnections);
     sim.inject(S7PlusFault::CloseConnections);
     let err = d.read(&["Line1.Count"]).expect_err("lost");
-    assert!(matches!(err, Error::Comm(_)), "{err}");
+    assert!(matches!(err, Error::Comm { .. }), "{err}");
     wait_for("reconnecting", || {
         d.connection_state() == ConnectionState::Reconnecting
     });
-    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm(_))));
+    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm { .. })));
     sim.clear_faults();
     wait_for("reconnect", || {
         d.connection_state() == ConnectionState::Connected
@@ -773,14 +774,14 @@ fn error_pdus_and_negative_system_events_drop_the_link() {
     assert_eq!(value(&d, "Line1.Count"), Value::DInt(-300));
 
     sim.inject(S7PlusFault::ErrorPdu);
-    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm(_))));
+    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm { .. })));
     wait_for("reconnect", || {
         d.connection_state() == ConnectionState::Connected
     });
     assert_eq!(value(&d, "Line1.Count"), Value::DInt(-300));
 
     sim.inject(S7PlusFault::SystemEvent { return_value: -1 });
-    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm(_))));
+    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm { .. })));
     wait_for("reconnect", || {
         d.connection_state() == ConnectionState::Connected
     });
@@ -808,7 +809,7 @@ fn a_lost_reply_times_out_and_reconnects() {
     .expect("driver");
     assert!(d.open().expect("open"));
     sim.inject(S7PlusFault::DropReplies(1));
-    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm(_))));
+    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm { .. })));
     wait_for("reconnect", || {
         d.connection_state() == ConnectionState::Connected
     });
@@ -862,7 +863,7 @@ fn the_certificate_can_be_pinned() {
         .expect("driver");
     let err = d.open().expect_err("wrong pin");
     assert!(
-        matches!(&err, Error::Comm(m) if m.contains("does not match") && m.contains(&other)),
+        matches!(&err, Error::Comm { message: m, kind: CommKind::Tls } if m.contains("does not match") && m.contains(&other)),
         "{err}"
     );
     assert!(!d.connected());
@@ -898,7 +899,7 @@ fn close_deletes_the_session() {
         [function::DELETE_OBJECT]
     );
     wait_for("the connection to end", || sim.connections() == 0);
-    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm(_))));
+    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm { .. })));
 }
 
 #[test]

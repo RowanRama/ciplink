@@ -7,6 +7,7 @@
 
 mod common;
 
+use ciplink::CommKind;
 use std::time::Duration;
 
 use ciplink::cip::TagResult;
@@ -279,7 +280,7 @@ fn queue_replies(fake: &Fake, case: &Json) {
     for reply in case["replies"].as_array().unwrap() {
         match reply.as_str() {
             Some(r) => fake.reply(hex(r)),
-            None => fake.reply_err(Error::comm("connection lost")),
+            None => fake.reply_err(Error::comm(CommKind::Lost, "connection lost")),
         };
     }
 }
@@ -416,10 +417,10 @@ fn read_and_write_of_a_closed_driver_are_comm_errors() {
         Fake::new().connector(),
     )
     .unwrap();
-    assert!(matches!(d.read(&["a"]), Err(Error::Comm(_))));
+    assert!(matches!(d.read(&["a"]), Err(Error::Comm { .. })));
     assert!(matches!(
         d.write(&[("a", Value::DInt(1))]),
-        Err(Error::Comm(_))
+        Err(Error::Comm { .. })
     ));
 }
 
@@ -469,7 +470,7 @@ fn run_damaged(case: &Json, seed: u64) {
         match reply.as_str() {
             Some(r) if rng.below(6) == 0 => fake.reply(damage(&hex(r), &mut rng)),
             Some(r) => fake.reply(hex(r)),
-            None => fake.reply_err(Error::comm("connection lost")),
+            None => fake.reply_err(Error::comm(CommKind::Lost, "connection lost")),
         };
     }
     let mut d = new_driver(case, &fake);

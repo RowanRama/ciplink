@@ -135,6 +135,7 @@ pub(crate) fn split_reads(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CommKind;
     use crate::session::dispatch::Dispatcher;
     use crate::session::handle::Handle;
 
@@ -241,10 +242,16 @@ mod tests {
 
     #[test]
     fn split_gives_every_caller_the_error() {
-        let split = split_reads(Err(Error::comm("lost")), &[vec![0], vec![0, 1]]);
+        let split = split_reads(
+            Err(Error::comm(CommKind::Lost, "lost")),
+            &[vec![0], vec![0, 1]],
+        );
         assert_eq!(
             split,
-            vec![Err(Error::comm("lost")), Err(Error::comm("lost"))]
+            vec![
+                Err(Error::comm(CommKind::Lost, "lost")),
+                Err(Error::comm(CommKind::Lost, "lost"))
+            ]
         );
     }
 }

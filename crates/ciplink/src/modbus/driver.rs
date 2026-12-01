@@ -1,5 +1,6 @@
 //! The Modbus protocol state on the session core, and the public [`ModbusDriver`].
 
+use crate::CommKind;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -23,12 +24,16 @@ use crate::session::{
 };
 use crate::{Error, ErrorKind, Result, TagError, Value};
 
-/// How a Modbus driver reads and writes.
-#[derive(Clone, Debug, PartialEq)]
+/// How a Modbus driver reads and writes. JSON: an object of these fields (`map` left out: it is loaded from a
+/// file or CSV text), durations in seconds, missing ones default.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ModbusOptions {
     /// Tag names, types and descriptions; None: plain addresses only.
+    #[serde(skip)]
     pub map: Option<TagMap>,
     /// Reply timeout. Default 1 s (Modbus devices answer in milliseconds; a dead RTU unit holds the bus this long).
+    #[serde(with = "crate::json::secs")]
     pub socket_timeout: Duration,
     /// Most registers in one read, 1..=125. Default 125.
     pub max_registers: u16,
@@ -37,6 +42,7 @@ pub struct ModbusOptions {
     /// Most unrequested registers or bits between two tags read in one request. Default 8.
     pub max_gap: u16,
     /// Word order of tags without one. Default ABCD.
+    #[serde(with = "crate::modbus::address::word_order_json")]
     pub word_order: WordOrder,
     /// Always FC15/FC16, never FC05/FC06. Default false.
     pub write_multiple: bool,
@@ -59,8 +65,9 @@ impl Default for ModbusOptions {
     }
 }
 
-/// Read Device Identification (FC43 / MEI 14) objects; None where the device has none.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Read Device Identification (FC43 / MEI 14) objects; None where the device has none. JSON: an object of these
+/// fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceInfo {
     /// Object 0.
     pub vendor_name: String,
@@ -224,7 +231,10 @@ impl Modbus {
             return Err(Error::request("a Modbus PDU is 1 to 253 bytes"));
         }
         if self.link.is_none() {
-            return Err(Error::comm("not connected: call open() first"));
+            return Err(Error::comm(
+                CommKind::NotConnected,
+                "not connected: call open() first",
+            ));
         }
         let result = if self.endpoint.is_rtu() {
             self.rtu_transact(unit, request)
@@ -234,15 +244,18 @@ impl Modbus {
         result.map_err(|error| match error {
             LinkError::Timeout => {
                 self.traffic.timeout();
-                Error::comm(format!(
-                    "no reply from unit {unit} within {}",
-                    seconds(self.socket_timeout())
-                ))
+                Error::comm(
+                    CommKind::Timeout,
+                    format!(
+                        "no reply from unit {unit} within {}",
+                        seconds(self.socket_timeout())
+                    ),
+                )
             }
-            LinkError::BadFrame(message) => Error::comm(message),
+            LinkError::BadFrame(message) => Error::comm(CommKind::Protocol, message),
             LinkError::Broken(message) => {
                 self.set_link(None);
-                Error::comm(message)
+                Error::comm(CommKind::Lost, message)
             }
         })
     }
@@ -419,7 +432,7 @@ fn span(target: &Target) -> Span {
 impl Modbus {
     /// True when an Err from `transact` is one request's failure (RTU, the link kept), not the whole call's.
     fn per_request(&self, error: &Error) -> bool {
-        self.endpoint.is_rtu() && self.link.is_some() && matches!(error, Error::Comm(_))
+        self.endpoint.is_rtu() && self.link.is_some() && matches!(error, Error::Comm { .. })
     }
 
     /// One read request. Err only when the whole call fails (the link is lost).
@@ -589,7 +602,10 @@ impl Modbus {
             Ok(reply) => reply,
             Err(error) if self.per_request(&error) => {
                 let message = format!("{error} (the write may have been applied)");
-                let error = TagError::new(message, ErrorKind::Comm);
+                let error = TagError {
+                    comm: error.comm_kind(),
+                    ..TagError::new(message, ErrorKind::Comm)
+                };
                 return Ok(failed(tag, Some(type_name), error));
             }
             Err(error) => return Err(error),
@@ -644,7 +660,7 @@ impl Modbus {
                 }
                 Err(ReplyError::Bad) => {
                     self.rejected(unit);
-                    return Err(Error::comm("bad reply"));
+                    return Err(Error::comm(CommKind::Protocol, "bad reply"));
                 }
             };
             seen += page.objects.len();
@@ -652,7 +668,7 @@ impl Modbus {
             match page.next {
                 None => return Ok(page.conformity),
                 Some(next) if next > object && seen < 256 => object = next,
-                Some(_) => return Err(Error::comm("bad reply")),
+                Some(_) => return Err(Error::comm(CommKind::Protocol, "bad reply")),
             }
         }
     }
@@ -771,11 +787,18 @@ impl Protocol for Modbus {
                 Err(error) if i == 0 => return Err(error),
                 // the link was lost mid-batch: Ok, so the caller sees which items were already applied
                 Err(error) => {
+                    let comm = |message: String| TagError {
+                        comm: error.comm_kind(),
+                        ..TagError::new(message, ErrorKind::Comm)
+                    };
                     let message = format!("{error} (the write may have been applied)");
-                    results.push(failed(tag, None, TagError::new(message, ErrorKind::Comm)));
+                    results.push(failed(tag, None, comm(message)));
                     for (tag, _) in &items[i + 1..] {
-                        let message = format!("'{tag}': not sent: {error}");
-                        results.push(failed(tag, None, TagError::new(message, ErrorKind::Comm)));
+                        results.push(failed(
+                            tag,
+                            None,
+                            comm(format!("'{tag}': not sent: {error}")),
+                        ));
                     }
                     break;
                 }

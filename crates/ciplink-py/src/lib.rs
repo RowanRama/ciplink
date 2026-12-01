@@ -23,10 +23,9 @@ use ciplink::logix::descriptions::DEFAULT_LANGUAGE;
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
 use ciplink::logix::trend::{Trend, TrendOptions};
-use ciplink::logix::types::PyObj;
 use ciplink::slc::driver::SlcDriver;
 use ciplink::transport::{Connector, Transport, tcp_connector};
-use ciplink::{Error, Value};
+use ciplink::{CommKind, Error, Value};
 use defs::DefsCache;
 use indexmap::IndexMap;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -48,7 +47,7 @@ fn to_py_err(err: Error) -> PyErr {
 fn make_py_err(py: Python<'_>, err: &Error) -> PyResult<PyErr> {
     let module = py.import("ciplink.exceptions")?;
     let class = match err {
-        Error::Comm(_) => "CommError",
+        Error::Comm { .. } => "CommError",
         Error::Data(_) => "DataError",
         Error::BufferEmpty => "BufferEmptyError",
         Error::Response { .. } => "ResponseError",
@@ -60,14 +59,17 @@ fn make_py_err(py: Python<'_>, err: &Error) -> PyResult<PyErr> {
             kind: Some(kind),
             status,
             ext,
-        } => tag_error(py, message, kind.as_str(), *status, *ext)?.unbind(),
+        } => tag_error(py, message, kind.as_str(), *status, *ext, None)?.unbind(),
         Error::Request {
             message,
             kind: Some(kind),
-        } => tag_error(py, message, kind.as_str(), None, None)?.unbind(),
+        } => tag_error(py, message, kind.as_str(), None, None, None)?.unbind(),
         other => PyString::new(py, &other.to_string()).into_any().unbind(),
     };
     let instance = module.getattr(class)?.call1((message,))?;
+    if let Error::Comm { kind, .. } = err {
+        instance.setattr(pyo3::intern!(py, "comm_kind"), kind.as_str())?;
+    }
     Ok(PyErr::from_value(instance))
 }
 
@@ -79,6 +81,73 @@ impl<T> IntoPy<T> for ciplink::Result<T> {
     fn py(self) -> PyResult<T> {
         self.map_err(to_py_err)
     }
+}
+
+// ------------------------------------------------------------------------------------------------ controller info
+
+/// The reference driver's `info` dict: the identity keys, `keyswitch`, `name`, `programs`, `tasks` and `modules`, each
+/// only when known, in that order.
+fn controller_info<'py>(
+    py: Python<'py>,
+    info: &ciplink::logix::driver::ControllerInfo,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    if let Some(id) = &info.identity {
+        d.set_item("vendor", &id.vendor)?;
+        d.set_item("product_type", &id.product_type)?;
+        d.set_item("product_code", id.product_code)?;
+        let revision = PyDict::new(py);
+        revision.set_item("major", id.revision.major)?;
+        revision.set_item("minor", id.revision.minor)?;
+        d.set_item("revision", revision)?;
+        d.set_item("status", PyBytes::new(py, &id.status))?;
+        d.set_item("serial", &id.serial)?;
+        d.set_item("product_name", &id.product_name)?;
+    }
+    if let Some(keyswitch) = &info.keyswitch {
+        d.set_item("keyswitch", keyswitch)?;
+    }
+    if let Some(name) = &info.name {
+        d.set_item("name", name)?;
+    }
+    if let Some(programs) = &info.programs {
+        let p = PyDict::new(py);
+        for (name, program) in programs {
+            let entry = PyDict::new(py);
+            entry.set_item("instance_id", program.instance_id)?;
+            entry.set_item("routines", &program.routines)?;
+            p.set_item(name, entry)?;
+        }
+        d.set_item("programs", p)?;
+    }
+    if let Some(tasks) = &info.tasks {
+        let t = PyDict::new(py);
+        for (name, id) in tasks {
+            let entry = PyDict::new(py);
+            entry.set_item("instance_id", id)?;
+            t.set_item(name, entry)?;
+        }
+        d.set_item("tasks", t)?;
+    }
+    if let Some(modules) = &info.modules {
+        let m = PyDict::new(py);
+        for (name, module) in modules {
+            let entry = PyDict::new(py);
+            let slots = PyDict::new(py);
+            for (slot, types) in &module.slots {
+                let types_dict = PyDict::new(py);
+                types_dict.set_item("types", types)?;
+                slots.set_item(slot, types_dict)?;
+            }
+            entry.set_item("slots", slots)?;
+            for (k, v) in &module.lists {
+                entry.set_item(k, v)?;
+            }
+            m.set_item(name, entry)?;
+        }
+        d.set_item("modules", m)?;
+    }
+    Ok(d)
 }
 
 // ------------------------------------------------------------------------------------------------ cached classes
@@ -103,8 +172,15 @@ fn tag_error<'py>(
     kind: &str,
     status: Option<u8>,
     ext: Option<u16>,
+    comm: Option<CommKind>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    cached(py, &TAG_ERROR_CLASS, "ciplink.tag", "TagError")?.call1((message, kind, status, ext))
+    cached(py, &TAG_ERROR_CLASS, "ciplink.tag", "TagError")?.call1((
+        message,
+        kind,
+        status,
+        ext,
+        comm.map(CommKind::as_str),
+    ))
 }
 
 /// A `ciplink.tag.Tag`, built with `tuple.__new__` (a C call) instead of the NamedTuple's Python `__new__`.
@@ -133,7 +209,7 @@ fn tag_result_as<'py>(
         (None, _) => py.None().into_bound(py),
     };
     let error = match &result.error {
-        Some(e) => tag_error(py, &e.message, e.kind.as_str(), e.status, e.ext)?,
+        Some(e) => tag_error(py, &e.message, e.kind.as_str(), e.status, e.ext, e.comm)?,
         None => py.None().into_bound(py),
     };
     let items = PyTuple::new(
@@ -248,29 +324,6 @@ fn value_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         "unsupported value type: {}",
         obj.get_type().name()?
     )))
-}
-
-fn pyobj_to_py<'py>(py: Python<'py>, obj: &PyObj) -> PyResult<Bound<'py, PyAny>> {
-    Ok(match obj {
-        PyObj::None => py.None().into_bound(py),
-        PyObj::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
-        PyObj::Int(n) => n.into_pyobject(py)?.into_any(),
-        PyObj::Str(s) => PyString::new(py, s).into_any(),
-        PyObj::List(items) => {
-            let items = items
-                .iter()
-                .map(|v| pyobj_to_py(py, v))
-                .collect::<PyResult<Vec<_>>>()?;
-            PyList::new(py, items)?.into_any()
-        }
-        PyObj::Dict(items) => {
-            let dict = PyDict::new(py);
-            for (k, v) in items {
-                dict.set_item(pyobj_to_py(py, k)?, pyobj_to_py(py, v)?)?;
-            }
-            dict.into_any()
-        }
-    })
 }
 
 // ------------------------------------------------------------------------------------------------ logging
@@ -1194,7 +1247,10 @@ impl Transport for HookTransport {
             Ok(true) => pending.map_or(Ok(()), |f| self.inner.send(&f)),
             Err(err) => {
                 Python::attach(|py| err.print(py));
-                Err(Error::comm("failed to send message"))
+                Err(Error::comm(
+                    ciplink::CommKind::Internal,
+                    "failed to send message",
+                ))
             }
         }
     }
@@ -1623,10 +1679,12 @@ impl PyLogixDriver {
         py.detach(|| self.inner.check_tag_table()).py()
     }
 
-    fn get_tag_info<'py>(&self, py: Python<'py>, tag_name: &str) -> PyResult<Bound<'py, PyAny>> {
+    /// Resolves (and lazily loads) a tag or member; the wrapper reads the result from `tags`. Raises the core's
+    /// error.
+    fn get_tag_info(&self, py: Python<'_>, tag_name: &str) -> PyResult<()> {
         sync_log_level(py);
-        let info = py.detach(|| self.inner.get_tag_info_py(tag_name)).py()?;
-        pyobj_to_py(py, &info)
+        py.detach(|| self.inner.get_tag_info(tag_name).map(drop))
+            .py()
     }
 
     /// The reference driver's `tags`: {name: tag dict}, type classes included, kept until the definitions
@@ -1672,18 +1730,9 @@ impl PyLogixDriver {
     }
 
     /// The reference driver's `info` (a new dict).
-    fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let info = py.detach(|| self.inner.info_py());
-        let dict = pyobj_to_py(py, &info)?;
-        // PyObj has no bytes: the status word is rendered as a list of its two byte values
-        if let Ok(d) = dict.cast::<PyDict>()
-            && let Some(status) = d.get_item(pyo3::intern!(py, "status"))?
-            && let Ok(list) = status.cast::<PyList>()
-        {
-            let bytes: Vec<u8> = list.extract()?;
-            d.set_item(pyo3::intern!(py, "status"), PyBytes::new(py, &bytes))?;
-        }
-        Ok(dict)
+    fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let info = py.detach(|| self.inner.info());
+        controller_info(py, &info)
     }
 
     /// Shares the tag definitions of another connection to the same controller.

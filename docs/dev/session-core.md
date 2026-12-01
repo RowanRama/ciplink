@@ -238,9 +238,9 @@ Errors and messages, all existing variants:
 
 | Case | Error |
 |---|---|
-| Request queued when `close()`, `stop()` or drop ran | `Error::Comm("driver closed")` |
-| Read, write or poll while reconnecting | `Error::Comm(format!("not connected, reconnecting: {cause}"))`, `cause` being the Disconnected error. No attempt count, so the text stays the same during an outage and a subscription reports it once. |
-| A panic inside a job | `Error::Comm(format!("internal error: {panic message}"))`; the link is dropped (`drop_link`), the session keeps running. A blocking `wait` (every sync method) resumes the panic on the caller's thread instead, as a call panicked before sessions; `try_take`, `wait_timeout`, `.await` and `on_complete` get the CommError |
+| Request queued when `close()`, `stop()` or drop ran | `Error::comm(CommKind::Closed, "driver closed")` |
+| Read, write or poll while reconnecting | `Error::comm(CommKind::Reconnecting, format!("not connected, reconnecting: {cause}"))`, `cause` being the Disconnected error. No attempt count, so the text stays the same during an outage and a subscription reports it once. |
+| A panic inside a job | `Error::comm(CommKind::Internal, format!("internal error: {panic message}"))`; the link is dropped (`drop_link`), the session keeps running. A blocking `wait` (every sync method) resumes the panic on the caller's thread instead, as a call panicked before sessions; `try_take`, `wait_timeout`, `.await` and `on_complete` get the CommError |
 | A blocking wait on the session thread (a Python log handler or send hook calling back into the driver) | `Error::request("cannot wait for the driver on its own session thread")`, returned at once instead of deadlocking |
 
 ## The session thread
@@ -330,7 +330,7 @@ loop {
 **Lost link.** After any Batch or KeepAlive, while `state` is still locked, the session thread reads
 `p.connected()`. If the queue's state was `Connected` and `connected()` is now false, the link is lost:
 
-1. `cause` = the job's error if it was an `Error::Comm`, else `Error::comm("connection lost")`.
+1. `cause` = the job's error if it was an `Error::Comm`, else `Error::comm(CommKind::Lost, "connection lost")`.
 2. Fail every queued Read, Write and Poll with the reconnecting error (or with `cause` itself when reconnect is
    off). Queued Open and Call jobs stay and run.
 3. Give every subscription a `Changes` with each tag failed (`TagError` kind `Comm`, message `cause`).
@@ -419,9 +419,9 @@ into a `String` first (`GenericMessage` is `Clone`).
 | `session.open()` then `wait` | `open` |
 | `session.close()` | `close` |
 | `session.read` / `write` then `wait` | `read`, `write` |
-| `session.call(...)` then `wait` | `generic_message`, `send_connected_raw`, `send_unconnected_raw`, `get_module_info`, `identity_at`, `app_at`, `ports_at`, `get_plc_info`, `get_plc_name`, `get_plc_time`, `set_plc_time`, `get_tag_list`, `check_tag_table`, `get_tag_info`, `get_tag_info_py` (a lazy tag may need I/O), `get_tag_description`, `get_tag_descriptions`, `authenticate_metadata` |
+| `session.call(...)` then `wait` | `generic_message`, `send_connected_raw`, `send_unconnected_raw`, `get_module_info`, `identity_at`, `app_at`, `ports_at`, `get_plc_info`, `get_plc_name`, `get_plc_time`, `set_plc_time`, `get_tag_list`, `check_tag_table`, `get_tag_info` (a lazy tag may need I/O), `get_tag_description`, `get_tag_descriptions`, `authenticate_metadata` |
 | `call` to build, then run on the caller | `browse_port`, `scan_port` (`conn.scan(...)` in the closure returns a `Scan`, which is `Send`; `Scan::run` and the user's `found` stay on the caller), `trend` (pen targets and the trend's `CipConnection` in the closure; the trend's own connection and worker as today) |
-| `session.lock()` (no I/O) | `connected`, `connection_size`, `set_connection_size`, `socket_timeout`, `set_socket_timeout`, `name`, `revision_major`, `micro800`, `use_instance_ids`, `set_use_instance_ids`, `tag_table_version`, `tags`, `set_tags`, `share_tags_from`, `definitions`, `definitions_since`, `data_types`, `aoi_probe`, `tags_py`, `data_types_py`, `tag_list_py`, `info_py`, `advance_clock`, `Display` |
+| `session.lock()` (no I/O) | `connected`, `connection_size`, `set_connection_size`, `socket_timeout`, `set_socket_timeout`, `name`, `revision_major`, `micro800`, `use_instance_ids`, `set_use_instance_ids`, `tag_table_version`, `tags`, `set_tags`, `share_tags_from`, `definitions`, `definitions_since`, `data_types`, `aoi_probe`, `aoi_probes`, `info`, `advance_clock`, `Display` |
 | unchanged (no driver state) | `list_identity`, `discover`, `definitions_version` |
 
 `pub(crate) fn lock(&self)` on `LogixDriver` becomes `self.session.lock()`. Its callers in `rw.rs`,

@@ -370,6 +370,9 @@ struct TagError {
     std::string kind;
     std::optional<int> status;
     std::optional<int> ext;
+    /// The kind of a communication failure (kind "comm") when known: connect, refused, dns, timeout, lost,
+    /// not_connected, reconnecting, closed, tls, protocol, queue_full, deadline, internal or other.
+    std::optional<std::string> comm;
 };
 
 /// The result of reading or writing one tag, or of a generic message.
@@ -394,6 +397,8 @@ struct Tag {
             err.kind = e["kind"].as_string();
             if (!e["status"].is_null()) err.status = int(e["status"].as_int());
             if (!e["ext"].is_null()) err.ext = int(e["ext"].as_int());
+            for (auto& kv : e.as_struct())
+                if (kv.first == "comm" && !kv.second.is_null()) err.comm = kv.second.as_string();
             t.error = std::move(err);
         }
         return t;
@@ -426,6 +431,8 @@ struct ConnectionEvent {
     /// What failed ("disconnected"), or why the link is still down ("reconnecting": the loss for attempt 1, the
     /// previous attempt's failure after that).
     std::string error;
+    /// The kind of that failure when it is a communication failure (see TagError::comm), else empty.
+    std::optional<std::string> comm;
     /// The attempt number, from 1 ("reconnecting").
     uint32_t attempt = 0;
     /// The wait before the attempt in seconds ("reconnecting").
@@ -438,6 +445,7 @@ struct ConnectionEvent {
         for (auto& kv : parsed.as_struct()) {
             if (kv.first == "event") e.event = kv.second.as_string();
             else if (kv.first == "error") e.error = kv.second.as_string();
+            else if (kv.first == "comm" && !kv.second.is_null()) e.comm = kv.second.as_string();
             else if (kv.first == "attempt") e.attempt = uint32_t(kv.second.as_int());
             else if (kv.first == "delay") e.delay = kv.second.as_double();
         }

@@ -4,6 +4,7 @@
 //! the encapsulation framing around it (`*_request`). Replies parse into a [`Reply`] whose validity and error
 //! text follow the Python driver exactly.
 
+use crate::CommKind;
 use std::borrow::Cow;
 
 use num_bigint::BigUint;
@@ -17,7 +18,7 @@ use crate::status::{
 };
 use crate::types::Elementary;
 use crate::value::{py_bytes_repr, py_str_repr};
-use crate::{Error, ErrorKind, Result, TagError};
+use crate::{Error, Result, TagError};
 
 /// Encapsulation command ListIdentity.
 pub const LIST_IDENTITY: [u8; 2] = command::LIST_IDENTITY.to_le_bytes();
@@ -92,8 +93,8 @@ fn uint(value: usize) -> Result<[u8; 2]> {
 
 /// The 24-byte encapsulation header followed by its data.
 fn encapsulate(command: [u8; 2], encap: &Encap, data: &[u8]) -> Result<Vec<u8>> {
-    let length =
-        u16::try_from(data.len()).map_err(|_| Error::comm("Failed to build request header"))?;
+    let length = u16::try_from(data.len())
+        .map_err(|_| Error::comm(CommKind::Other, "Failed to build request header"))?;
     let mut out = Vec::with_capacity(24 + data.len());
     out.extend(command);
     out.extend(length.to_le_bytes());
@@ -735,7 +736,7 @@ pub fn response_error(reply: &Reply, message: Option<&str>) -> TagError {
         .unwrap_or_else(|| "None".into());
     let status = match reply.service_status {
         Some(status) if reply.parse_error.is_none() && reply.command_status == Some(0) => status,
-        _ => return TagError::new(message, ErrorKind::Comm),
+        _ => return TagError::comm(CommKind::Protocol, message),
     };
     let at = if reply.command.as_deref() == Some(&SEND_RR_DATA[..]) {
         42
@@ -748,5 +749,6 @@ pub fn response_error(reply: &Reply, message: Option<&str>) -> TagError {
         kind: status_kind(status, ext),
         status: Some(status),
         ext,
+        comm: None,
     }
 }

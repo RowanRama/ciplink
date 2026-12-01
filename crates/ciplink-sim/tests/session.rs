@@ -2,10 +2,12 @@
 //! write order, reconnect, keep-alive, subscriptions and shutdown, checked on the wire.
 #![allow(clippy::unwrap_used)]
 
+use ciplink::CommKind;
 use ciplink::cip::{CipOptions, TagResult};
 use ciplink::codes::service::{GET_INSTANCE_ATTRIBUTE_LIST, READ_TAG, WRITE_TAG};
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
+use ciplink::logix::types::WithProbes;
 use ciplink::session::{ConnectionEvent, ConnectionState, SessionOptions, SubscribeOptions};
 use ciplink::slc::driver::SlcDriver;
 use ciplink::transport::Connector;
@@ -284,7 +286,7 @@ fn logix_reconnects_after_close_connections() {
     sim.inject(Fault::RefuseConnections);
     sim.inject(Fault::CloseConnections);
     let err = plc.read(&["dint1"]).unwrap_err();
-    assert!(matches!(err, Error::Comm(_)), "{err:?}");
+    assert!(matches!(err, Error::Comm { .. }), "{err:?}");
     assert_eq!(plc.connection_state(), ConnectionState::Reconnecting);
     let fast = plc.read(&["dint1"]).unwrap_err();
     assert!(
@@ -311,10 +313,13 @@ fn logix_reconnects_after_close_connections() {
                     // the connect's own error, not open()'s `failed to open a connection`
                     assert_eq!(
                         cause,
-                        Error::comm("Failed to open socket to 192.0.2.1:44818")
+                        Error::comm(
+                            CommKind::Refused,
+                            "Failed to open socket to 192.0.2.1:44818"
+                        )
                     );
                 }
-                assert!(matches!(cause, Error::Comm(_)), "{cause:?}");
+                assert!(matches!(cause, Error::Comm { .. }), "{cause:?}");
                 delays.push(delay);
             }
             ConnectionEvent::Connected => break,
@@ -350,7 +355,7 @@ fn reconnect_keeps_tags_when_the_table_is_unchanged() {
     let plc = logix(&sim, reconnecting(5, 5));
     let tags = plc.tags();
     assert!(!tags.is_empty());
-    let info = plc.info_py();
+    let info = plc.info();
     let description = || {
         plc.get_tag_description("Program:MainProgram.p_dint", 0x7F, TextEncoding::Utf8)
             .unwrap()
@@ -370,7 +375,7 @@ fn reconnect_keeps_tags_when_the_table_is_unchanged() {
     assert_eq!(count(&frames, GET_INSTANCE_ATTRIBUTE_LIST), 0);
     assert_eq!(plc.tags(), tags);
     // the programs, tasks and modules are kept with the tags: program-scoped descriptions still resolve
-    assert_eq!(plc.info_py(), info);
+    assert_eq!(plc.info(), info);
     assert_eq!(description(), described);
 }
 
@@ -578,7 +583,10 @@ fn close_with_queued_requests_fails_them() {
     std::thread::scope(|s| {
         let closer = s.spawn(|| plc.close());
         for q in queued {
-            assert_eq!(q.wait(), Err(Error::comm("driver closed")));
+            assert_eq!(
+                q.wait(),
+                Err(Error::comm(CommKind::Closed, "driver closed"))
+            );
         }
         release.send(()).unwrap();
         assert_eq!(closer.join().unwrap(), Ok(()));
@@ -599,8 +607,8 @@ fn logix_accessors_answer_while_a_request_is_in_flight() {
             plc.socket_timeout(),
             plc.name(),
             plc.tags().len(),
-            plc.tags_py(),
-            plc.data_types_py(),
+            serde_json::to_string(&WithProbes::new(&plc.tags(), &plc.aoi_probes())).unwrap(),
+            serde_json::to_string(&WithProbes::new(&plc.data_types(), &plc.aoi_probes())).unwrap(),
             plc.definitions().tags.len(),
             plc.to_string(),
         )
@@ -738,7 +746,10 @@ fn slc_reconnecting_events_carry_the_connect_error() {
     // the connect's own error, not open()'s `failed to open a connection`
     assert_eq!(
         cause,
-        Error::comm("Failed to open socket to 192.0.2.1:44818")
+        Error::comm(
+            CommKind::Refused,
+            "Failed to open socket to 192.0.2.1:44818"
+        )
     );
     sim.clear_faults();
     assert!(reconnected(&rx));

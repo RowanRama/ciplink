@@ -2,8 +2,9 @@
 
 use indexmap::IndexMap;
 
-/// What a tag or member is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// What a tag or member is. JSON: `"elementary"`, `"string"`, `"struct"`, `"data_block"` or `"area"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum S7Kind {
     /// An elementary value or an array of them.
     Elementary,
@@ -17,14 +18,16 @@ pub enum S7Kind {
     Area,
 }
 
-/// A top-level tag (a data block or a PLC tag of the I, Q or M area) or a structure member.
-#[derive(Clone, Debug, PartialEq)]
+/// A top-level tag (a data block or a PLC tag of the I, Q or M area) or a structure member. JSON: an object of
+/// these fields, `type_name` named `type`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[non_exhaustive]
 pub struct S7Tag {
     /// The name.
     pub name: String,
     /// S7 type name: `"REAL"`, `"STRING"`, `"DTL"`, `"IEC_TIMER"`, or a structure type's name (see
     /// [`S7Type::name`]).
+    #[serde(rename = "type")]
     pub type_name: String,
     /// What it is.
     pub kind: S7Kind,
@@ -52,7 +55,8 @@ pub struct S7Tag {
 }
 
 /// A structure type from the type information (spec 13.4).
-#[derive(Clone, Debug, PartialEq)]
+/// JSON: an object of these fields.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[non_exhaustive]
 pub struct S7Type {
     /// The type-info name when the PLC gives one, else the PLC data type's name from the block list when it
@@ -68,13 +72,15 @@ pub struct S7Type {
 }
 
 /// A resolved symbol, as [`tag_list`](super::S7PlusDriver::tag_list) and
-/// [`get_tag_info`](super::S7PlusDriver::get_tag_info) return it.
-#[derive(Clone, Debug, PartialEq)]
+/// [`get_tag_info`](super::S7PlusDriver::get_tag_info) return it. JSON: an object of these fields, `type_name`
+/// named `type`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[non_exhaustive]
 pub struct S7Symbol {
     /// The full name (`Line1.Conveyor.Speed`, `Line1.Items[3]`).
     pub name: String,
     /// S7 type name of the value.
+    #[serde(rename = "type")]
     pub type_name: String,
     /// Element counts of a whole array; empty otherwise.
     pub dims: Vec<u32>,
@@ -90,8 +96,8 @@ pub struct S7Symbol {
     pub hmi_read_only: bool,
 }
 
-/// CPU information (spec 13.7).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// CPU information (spec 13.7). JSON: an object of these fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct CpuInfo {
     /// PLC (station) name.

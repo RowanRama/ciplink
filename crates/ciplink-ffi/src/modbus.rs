@@ -3,7 +3,7 @@
 //! timeout); the CIP-only calls return [`CiplinkStatus::Unsupported`].
 
 use super::*;
-use ciplink_core::modbus::{DeviceInfo, ModbusOptions, TagMap, WordOrder, modbus_connector};
+use ciplink_core::modbus::{ModbusOptions, TagMap, WordOrder, modbus_connector};
 
 fn get_u16(o: &Map<String, Json>, key: &str, default: u16) -> FfiResult<u16> {
     match o.get(key) {
@@ -82,44 +82,6 @@ fn unit_arg(unit: i32) -> FfiResult<Option<u8>> {
         .map_err(|_| FfiError::Invalid(format!("unit {unit} is not 0 to 255")))
 }
 
-fn device_info_json(info: &DeviceInfo) -> String {
-    serde_json::json!({
-        "vendor_name": info.vendor_name,
-        "product_code": info.product_code,
-        "revision": info.revision,
-        "vendor_url": info.vendor_url,
-        "product_name": info.product_name,
-        "model_name": info.model_name,
-        "user_application_name": info.user_application_name,
-    })
-    .to_string()
-}
-
-fn tags_json(map: &TagMap) -> String {
-    let rows: Vec<Json> = map
-        .tags()
-        .map(|t| {
-            serde_json::json!({
-                "name": t.name,
-                "area": t.area.as_str(),
-                "address": t.address,
-                "bit": t.bit,
-                "type": t.data_type.as_str(),
-                "cip_type": t.type_name(),
-                "count": t.count,
-                "order": t.order.map(WordOrder::as_str),
-                "unit": t.unit,
-                "scale": t.scale,
-                "offset": t.offset,
-                "units": t.units,
-                "description": t.description,
-                "writable": t.writable,
-            })
-        })
-        .collect();
-    Json::Array(rows).to_string()
-}
-
 /// Creates a Modbus driver for `path`: `tcp://host[:port][?unit=N]` (Modbus TCP, port 502, unit 1 by default),
 /// `rtu://PORT[?baud=..&parity=..&data=..&stop=..&unit=N]` (RTU on a serial port) or
 /// `rtu+tcp://host[:port][?unit=N]` (RTU frames over TCP, for serial gateways). Not connected until
@@ -171,7 +133,7 @@ pub unsafe extern "C" fn ciplink_modbus_device_info(
     with_handle(handle, |h| {
         check_out(out_json)?;
         let info = modbus(h, "device_info")?.device_info(unit_arg(unit)?)?;
-        put_string(out_json, device_info_json(&info))
+        put_string(out_json, to_json(&info))
     })
 }
 
@@ -190,7 +152,10 @@ pub unsafe extern "C" fn ciplink_modbus_tags(
 ) -> CiplinkStatus {
     with_handle(handle, |h| {
         check_out(out_json)?;
-        put_string(out_json, tags_json(modbus(h, "modbus_tags")?.map()))
+        put_string(
+            out_json,
+            to_json(&modbus(h, "modbus_tags")?.map().tags().collect::<Vec<_>>()),
+        )
     })
 }
 

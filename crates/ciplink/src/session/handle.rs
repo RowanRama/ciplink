@@ -1,5 +1,6 @@
 //! [`Handle`]: the result of a request that is queued or in flight, and `Completer`, the session's half.
 
+use crate::CommKind;
 use std::any::Any;
 use std::cell::Cell;
 use std::future::Future;
@@ -237,7 +238,7 @@ fn finish<T: Send + 'static>(slot: &Slot<T>, result: Result<T>) {
 impl<T: Send + 'static> Drop for Completer<T> {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
-            finish(&slot, Err(Error::comm("request dropped")));
+            finish(&slot, Err(Error::comm(CommKind::Closed, "request dropped")));
         }
     }
 }
@@ -267,11 +268,11 @@ mod tests {
         let (h, c) = pair();
         assert_eq!(h.wait_timeout(Duration::from_millis(10)), None);
         assert!(!h.is_done());
-        c.complete(Err(Error::comm("x")));
+        c.complete(Err(Error::comm(CommKind::Other, "x")));
         assert!(h.is_done());
         assert_eq!(
             h.wait_timeout(Duration::from_millis(10)),
-            Some(Err(Error::comm("x")))
+            Some(Err(Error::comm(CommKind::Other, "x")))
         );
         assert_eq!(h.wait(), Err(taken_error()));
     }
@@ -349,26 +350,38 @@ mod tests {
     fn dropped_completer_fails_the_handle() {
         let (h, c) = pair();
         drop(c);
-        assert_eq!(h.wait(), Err(Error::comm("request dropped")));
+        assert_eq!(
+            h.wait(),
+            Err(Error::comm(CommKind::Closed, "request dropped"))
+        );
         let (h, c) = pair();
         let (tx, rx) = channel();
         h.on_complete(move |r| tx.send(r).expect("send"));
         drop(c);
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(5)),
-            Ok(Err(Error::comm("request dropped")))
+            Ok(Err(Error::comm(CommKind::Closed, "request dropped")))
         );
     }
 
     #[test]
     fn a_panic_resumes_in_wait_and_is_an_error_elsewhere() {
         let (h, c) = pair();
-        c.panicked(Box::new("boom"), Error::comm("internal error: boom"));
+        c.panicked(
+            Box::new("boom"),
+            Error::comm(CommKind::Internal, "internal error: boom"),
+        );
         let caught = std::panic::catch_unwind(AssertUnwindSafe(|| h.wait()));
         assert!(caught.is_err());
         let (h, c) = pair();
-        c.panicked(Box::new("boom"), Error::comm("internal error: boom"));
-        assert_eq!(h.try_take(), Some(Err(Error::comm("internal error: boom"))));
+        c.panicked(
+            Box::new("boom"),
+            Error::comm(CommKind::Internal, "internal error: boom"),
+        );
+        assert_eq!(
+            h.try_take(),
+            Some(Err(Error::comm(CommKind::Internal, "internal error: boom")))
+        );
     }
 
     #[test]

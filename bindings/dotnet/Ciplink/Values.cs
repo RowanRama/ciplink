@@ -204,7 +204,8 @@ public static class Values
                 err.TryGetProperty("message", out JsonElement m) ? m.GetString() ?? "" : "",
                 err.TryGetProperty("kind", out JsonElement k) ? k.GetString() : "other",
                 OptionalInt(err, "status"),
-                OptionalInt(err, "ext"));
+                OptionalInt(err, "ext"),
+                err.TryGetProperty("comm", out JsonElement c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null);
         }
         return new Tag(name, value, type, null, null);
     }

@@ -223,6 +223,7 @@ public sealed class SessionTests
         Assert.True(events.TryTake(out e, Long));
         Assert.Equal("disconnected", e!.Event);
         Assert.False(string.IsNullOrEmpty(e.Error));
+        Assert.Equal("lost", e.CommKind);
         string? lostBecause = e.Error;
         Assert.True(events.TryTake(out e, Long));
         Assert.Equal(("reconnecting", (int?)1, (TimeSpan?)TimeSpan.FromMilliseconds(20)), (e!.Event, e.Attempt, e.Delay));
@@ -236,6 +237,20 @@ public sealed class SessionTests
         plc.Close();
         Assert.Equal(ConnectionState.Closed, plc.ConnectionState);
         Assert.False(events.TryTake(out _, TimeSpan.FromMilliseconds(200)), "Close raised an event");
+    }
+
+    [Fact]
+    public void Comm_kinds_parse_from_the_native_json()
+    {
+        Tag t = Values.ParseOneTag(
+            "{\"tag\":\"a\",\"value\":null,\"type\":null,\"error\":{\"message\":\"m\",\"kind\":\"comm\",\"status\":null,\"ext\":null,\"comm\":\"timeout\"}}");
+        Assert.Equal(("comm", "timeout"), (t.ErrorKind, t.CommKind));
+        Tag ok = Values.ParseOneTag("{\"tag\":\"a\",\"value\":1,\"type\":\"DINT\",\"error\":null}");
+        Assert.Null(ok.CommKind);
+        ConnectionEventArgs e = ConnectionEventArgs.Parse(
+            "{\"event\":\"reconnecting\",\"attempt\":2,\"delay\":0.2,\"error\":\"x\",\"comm\":\"refused\"}");
+        Assert.Equal("refused", e.CommKind);
+        Assert.Null(ConnectionEventArgs.Parse("{\"event\":\"connected\"}").CommKind);
     }
 
     [Fact]

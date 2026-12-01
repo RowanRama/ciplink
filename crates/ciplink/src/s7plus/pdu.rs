@@ -5,6 +5,7 @@
 //! A "PDU" here is what the spec's hex examples show: the protocol version byte followed by the concatenated
 //! data parts, without the `72 vv LL LL` headers and the trailer.
 
+use crate::CommKind;
 use std::io::Read;
 
 use super::codec::{
@@ -86,7 +87,10 @@ pub mod ids {
 }
 
 fn malformed(what: &str) -> Error {
-    Error::comm(format!("S7comm-plus PDU malformed: {what}"))
+    Error::comm(
+        CommKind::Protocol,
+        format!("S7comm-plus PDU malformed: {what}"),
+    )
 }
 
 /// The low 16 bits of a return value or item error as the signed error code (spec 12).
@@ -129,11 +133,15 @@ fn read_exact(r: &mut impl Read, buf: &mut [u8]) -> Result<()> {
             e.kind(),
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
         ) {
-            Error::comm(format!("S7comm-plus receive timed out: {e}"))
+            Error::comm(
+                CommKind::Timeout,
+                format!("S7comm-plus receive timed out: {e}"),
+            )
         } else {
-            Error::comm(format!(
-                "S7comm-plus connection broken while receiving: {e}"
-            ))
+            Error::comm(
+                CommKind::Lost,
+                format!("S7comm-plus connection broken while receiving: {e}"),
+            )
         }
     })
 }
@@ -156,9 +164,10 @@ pub fn read_pdu(r: &mut impl Read, max: usize) -> Result<Vec<u8>> {
             if let Some(rv) = parse_system_event(&data)
                 && rv < 0
             {
-                return Err(Error::comm(format!(
-                    "S7comm-plus system event with return value {rv}"
-                )));
+                return Err(Error::comm(
+                    CommKind::Other,
+                    format!("S7comm-plus system event with return value {rv}"),
+                ));
             }
             log::debug!("S7comm-plus system event ignored ({len} bytes)");
             continue;
@@ -177,9 +186,10 @@ pub fn read_pdu(r: &mut impl Read, max: usize) -> Result<Vec<u8>> {
             return Ok(pdu);
         }
         if pdu.len() + len > max {
-            return Err(Error::comm(format!(
-                "S7comm-plus PDU larger than {max} bytes"
-            )));
+            return Err(Error::comm(
+                CommKind::Protocol,
+                format!("S7comm-plus PDU larger than {max} bytes"),
+            ));
         }
         let start = pdu.len();
         pdu.resize(start + len, 0);
@@ -322,9 +332,10 @@ pub fn parse_response(pdu: &[u8]) -> Result<Response<'_>> {
     c.take(2)?;
     let function = c.u16()?;
     if function == function::ERROR || function == function::ERROR2 {
-        return Err(Error::comm(format!(
-            "S7comm-plus Error PDU (function 0x{function:04X})"
-        )));
+        return Err(Error::comm(
+            CommKind::Protocol,
+            format!("S7comm-plus Error PDU (function 0x{function:04X})"),
+        ));
     }
     if opcode != OPCODE_RESPONSE {
         return Err(malformed(&format!(
@@ -1891,7 +1902,7 @@ mod tests {
         bad.extend(frame(&pdu).expect("frame"));
         assert!(matches!(
             read_pdu(&mut bad.as_slice(), MAX_PDU),
-            Err(Error::Comm(_))
+            Err(Error::Comm { .. })
         ));
         assert_eq!(
             parse_system_event(&system_event_frame(Some(-7))[4..]),
@@ -1923,7 +1934,7 @@ mod tests {
     #[test]
     fn error_pdus_and_truncated_bodies_are_errors() {
         let error = response(VERSION_2, function::ERROR, 3, 0x34, 0, &[0, 0, 0, 0]);
-        assert!(matches!(parse_response(&error), Err(Error::Comm(_))));
+        assert!(matches!(parse_response(&error), Err(Error::Comm { .. })));
         let error2 = response(VERSION_2, function::ERROR2, 3, 0x34, 0, &[0, 0, 0, 0]);
         assert!(parse_response(&error2).is_err());
         let pdu = hex("02320000054c0000000c34000100129200000500001500000000");

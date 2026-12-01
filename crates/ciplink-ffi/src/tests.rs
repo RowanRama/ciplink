@@ -2,6 +2,7 @@
 
 use super::*;
 use ciplink_sim::{Server, Simulator};
+use indexmap::IndexMap;
 use std::ffi::CString;
 
 fn cstr(s: &str) -> CString {
@@ -224,7 +225,7 @@ fn value_json_roundtrips_every_form() {
         (Value::ULInt(u64::MAX), "18446744073709551615"),
         (Value::LInt(i64::MIN), "-9223372036854775808"),
         (Value::Real(1.1), "1.1"),
-        (Value::LReal(1e100), "1e100"),
+        (Value::LReal(1e100), "1e+100"),
         (Value::LReal(2.0), "2.0"),
         (Value::LReal(f64::NAN), r#"{"$float":"NaN"}"#),
         (Value::Real(f32::NEG_INFINITY), r#"{"$float":"-Infinity"}"#),
@@ -237,15 +238,12 @@ fn value_json_roundtrips_every_form() {
         (Value::Struct(s), r#"{"b":true,"a":-9223372036854775808}"#),
     ];
     for (v, want) in cases {
-        let mut out = String::new();
-        value_json(&v, &mut out);
+        let out = to_json(&v);
         assert_eq!(out, want);
         let back = json_value(&serde_json::from_str(&out).unwrap())
             .ok()
             .unwrap();
-        let mut again = String::new();
-        value_json(&back, &mut again);
-        assert_eq!(again, want, "roundtrip of {want}");
+        assert_eq!(to_json(&back), want, "roundtrip of {want}");
     }
 }
 
@@ -313,6 +311,7 @@ fn logix_per_tag_errors_are_data() {
     let r = h.read(&["no_such_tag", "dint1"]);
     assert!(r[0]["value"].is_null());
     assert_eq!(r[0]["error"]["kind"], "not_found");
+    assert!(r[0]["error"]["comm"].is_null(), "{r}");
     assert_eq!(r[1]["value"], 2147483647);
     let w = h.write(r#"[["sint1", 1000]]"#);
     assert_eq!(w[0]["error"]["kind"], "bad_value", "{w}");
@@ -347,6 +346,7 @@ fn logix_tags_info_time_and_generic_message() {
     assert_eq!(tags["dint1"]["data_type"], "DINT");
     let info = call(&|o| unsafe { ciplink_info(h.0, o) });
     assert_eq!(info["product_name"], "1756-SIM/A");
+    assert!(info["status"]["$bytes"].is_string(), "{info}");
     let name = cstr("udt1.dint");
     let ti = call(&|o| unsafe { ciplink_tag_info(h.0, name.as_ptr(), o) });
     assert_eq!(ti["data_type"], "DINT");
@@ -493,6 +493,7 @@ fn logix_plc_name_info_module_info_and_tag_table() {
     let info = call_json(|o| unsafe { ciplink_get_plc_info(h.0, o) }, &h);
     assert_eq!(info["keyswitch"], "REMOTE RUN");
     assert!(info["product_name"].is_string(), "{info}");
+    assert!(info["status"]["$bytes"].is_string(), "{info}");
     let module = call_json(|o| unsafe { ciplink_get_module_info(h.0, 1, o) }, &h);
     assert_eq!(module["product_name"], "1756-EN2T/D");
     let version = call_json(|o| unsafe { ciplink_tag_table_version(h.0, o) }, &h);

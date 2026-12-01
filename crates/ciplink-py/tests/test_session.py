@@ -179,6 +179,21 @@ def test_subscribe_iterates_and_reports_quality(sim, plc):
     assert sub.closed and list(sub) == []
 
 
+def test_a_subscription_read_that_times_out_carries_the_comm_kind(sim):
+    plc = LogixDriver(sim.address, socket_timeout=0.3, keep_alive=None)
+    try:
+        assert plc.open()
+        with plc.subscribe("dint1", interval=0.02) as sub:
+            assert sub.recv(timeout=5)[0].error is None
+            sim.cmd("fault", fault={"drop_replies": 1})
+            failed = sub.recv(timeout=5)
+            assert failed is not None and failed[0].error_kind == "comm"
+            assert failed[0].error.comm == "timeout"
+    finally:
+        sim.cmd("clear_faults")
+        plc.close()
+
+
 def test_subscribe_async_iterator(sim, plc):
     async def main():
         sub = plc.subscribe("dint_ary[9]", interval=0.05)
@@ -231,9 +246,12 @@ def test_connection_events_and_reconnect(sim):
             plc.read("dint1")  # the request that finds the link lost returns its error
         assert plc.connection_state == "reconnecting"
         start = time.perf_counter()
-        with pytest.raises(CommError, match="not connected, reconnecting"):
+        with pytest.raises(CommError, match="not connected, reconnecting") as lost:
             plc.read("dint1")  # fails fast while reconnecting
+        assert lost.value.comm_kind == "reconnecting"
         assert time.perf_counter() - start < 2  # well under a socket timeout
+        assert wait_for(lambda: any(e.event == "disconnected" for e in events))
+        assert [e.comm for e in events if e.event == "disconnected"] == ["lost"]
 
         async def fails():
             return await plc.read_async("dint1")

@@ -11,6 +11,7 @@
 //! messages and kinds.  The Python driver memoizes successful parses per tag list; the Rust driver parses every
 //! call again, which sends nothing more and gives the same requests.
 
+use crate::CommKind;
 use std::collections::HashMap;
 
 use crate::cip::TagResult;
@@ -218,7 +219,7 @@ fn tag_result(tag: &str, outcome: Outcome) -> TagResult {
 }
 
 fn comm(message: &str) -> TagError {
-    TagError::new(message, ErrorKind::Comm)
+    TagError::comm(CommKind::Protocol, message)
 }
 
 /// Python's `int()` of base 10 text: whitespace, a sign, digits with single underscores; a huge number saturates.
@@ -311,7 +312,7 @@ impl Logix {
         for (i, tag) in tags.iter().enumerate() {
             let parsed = match self.parse_tag_request(tag, rw, i) {
                 Ok(p) => Ok(p),
-                Err(err @ Error::Comm(_)) => return Err(err),
+                Err(err @ Error::Comm { .. }) => return Err(err),
                 Err(err) => {
                     log::error!("Failed to parse tag request: {tag}: {err}");
                     Err(request_error(&err, ErrorKind::BadRequest))
@@ -332,7 +333,7 @@ impl Logix {
         let mut current = tag.to_owned();
         match self.parse_new(&mut current, rw, index) {
             Ok(p) => Ok(p),
-            Err(err @ (Error::Comm(_) | Error::Request { .. })) => Err(err),
+            Err(err @ (Error::Comm { .. } | Error::Request { .. })) => Err(err),
             Err(err) => Err(Error::request_kind(
                 format!(
                     "Failed to parse tag request {}: {err}",

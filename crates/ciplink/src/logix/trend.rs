@@ -8,6 +8,7 @@
 //! 64-bit types cannot be trended this way.
 //! The controller deletes the trend of a connection that closes, so a trend never outlives its driver.
 
+use crate::CommKind;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -37,14 +38,17 @@ const CONNECTION_SIZE: u16 = 4000;
 /// The longest the driver waits between uploads.
 const MAX_POLL: Duration = Duration::from_millis(50);
 
-/// Options of a [`Trend`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Options of a [`Trend`]. JSON: an object of these fields, durations in seconds, missing ones default.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct TrendOptions {
     /// Sample period, in whole microseconds; controllers accept 1 ms or more. Default 10 ms.
+    #[serde(with = "crate::json::secs")]
     pub period: Duration,
     /// Samples kept until [`Trend::read`]; when full the oldest are dropped. Default 4096.
     pub capacity: usize,
     /// Stop sampling after this long; None runs until [`Trend::close`]. Default None.
+    #[serde(with = "crate::json::opt_secs")]
     pub duration: Option<Duration>,
 }
 
@@ -300,7 +304,7 @@ impl Session {
     fn send(&mut self, service: u8, instance: u32, data: &[u8]) -> Result<(Vec<u8>, bool)> {
         // a lost connection is not reopened: a new one cannot address this connection's trend
         if instance != 0 && !self.conn.target_connected() {
-            return Err(Error::comm("Trend connection was lost"));
+            return Err(Error::comm(CommKind::Lost, "Trend connection was lost"));
         }
         let reply = self.conn.generic_message(&GenericMessage {
             service,
@@ -323,7 +327,10 @@ impl Session {
     /// Opens the connection and creates, configures and starts the trend.
     fn start(&mut self, period_us: u32) -> Result<()> {
         if !self.conn.open()? {
-            return Err(Error::comm("Failed to open the trend connection"));
+            return Err(Error::comm(
+                CommKind::Connect,
+                "Failed to open the trend connection",
+            ));
         }
         let (created, _) = self.send(CREATE, 0, &create_request())?;
         self.instance = Reader::new(&created).u32().unwrap_or(0);
@@ -471,10 +478,9 @@ impl Trend {
         if let Some(worker) = worker {
             // the worker catches nothing that can panic; a panic is reported as an error below
             if worker.join().is_err() {
-                self.shared
-                    .lock()
-                    .error
-                    .get_or_insert_with(|| Error::comm("Trend worker panicked"));
+                self.shared.lock().error.get_or_insert_with(|| {
+                    Error::comm(CommKind::Internal, "Trend worker panicked")
+                });
             }
         }
         self.error().map_or(Ok(()), Err)
@@ -611,7 +617,12 @@ impl LogixDriver {
             std::thread::Builder::new()
                 .name("ciplink-trend".into())
                 .spawn(move || run(session, shared, capacity, poll, deadline))
-                .map_err(|e| Error::comm(format!("Failed to start the trend worker: {e}")))?
+                .map_err(|e| {
+                    Error::comm(
+                        CommKind::Internal,
+                        format!("Failed to start the trend worker: {e}"),
+                    )
+                })?
         };
         Ok(Trend {
             shared,

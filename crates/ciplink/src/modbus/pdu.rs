@@ -1,6 +1,7 @@
 //! Request builders and reply parsers for FC 1, 2, 3, 4, 5, 6, 8, 15, 16, 22 and 43/14, and exceptions. Pure.
 
 use super::address::Area;
+use crate::CommKind;
 use crate::{Error, ErrorKind, TagError};
 
 /// Most registers FC03/04 read.
@@ -223,6 +224,12 @@ pub fn exception_error(code: u8, unit: u8, write: bool) -> TagError {
         kind: exception_kind(code, write),
         status: Some(code),
         ext: None,
+        // gateway path unavailable, gateway target failed to respond
+        comm: match code {
+            0x0A => Some(CommKind::Connect),
+            0x0B => Some(CommKind::Timeout),
+            _ => None,
+        },
     }
 }
 
@@ -233,7 +240,7 @@ pub fn exception_response(code: u8, unit: u8) -> Error {
 
 /// The error of a reply that could not be used.
 pub fn bad_reply(unit: u8) -> TagError {
-    TagError::new(format!("bad reply from unit {unit}"), ErrorKind::Comm)
+    TagError::comm(CommKind::Protocol, format!("bad reply from unit {unit}"))
 }
 
 #[cfg(test)]

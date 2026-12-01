@@ -108,9 +108,10 @@ typedef void (*CiplinkDone)(void *user, enum CiplinkStatus status, const char *j
 typedef void (*CiplinkChanges)(void *user, const char *results_json);
 
 // Called with each change of the link, on the driver's callback thread, as JSON (valid only during the call):
-// `{"event":"connected"}`, `{"event":"disconnected","error":"..."}` or
-// `{"event":"reconnecting","attempt":3,"delay":0.4,"error":"..."}` (the attempt number from 1, the wait before it in
-// seconds, and why the link is down: the loss for attempt 1, the previous attempt's failure after that).
+// `{"event":"connected"}`, `{"event":"disconnected","error":"...","comm":"lost"}` or
+// `{"event":"reconnecting","attempt":3,"delay":0.4,"error":"...","comm":"refused"}` (the attempt number from 1, the
+// wait before it in seconds, and why the link is down: the loss for attempt 1, the previous attempt's failure after
+// that; `comm` is the failure's comm kind, see the crate docs, or null when it was not a comm failure).
 typedef void (*CiplinkConnectionCallback)(void *user, const char *event_json);
 
 #ifdef __cplusplus
@@ -242,7 +243,7 @@ enum CiplinkStatus ciplink_tags(const struct CiplinkDriver *handle,
 // Uploads the tag list of `program` (NULL for controller tags, `"*"` for all, else a program name) as a JSON
 // array of tag dicts (Logix `get_tag_list`). With `cache` the result replaces the cached definitions
 // ([`ciplink_tags`]); `tag_namespace_filter` (NULL or `""` for none) keeps only the tags whose name, without
-// `Program:X.`, starts with it.
+// `Program:X.`, starts with it. The `aoi` entries are the probes as of just after the upload.
 //
 // # Safety
 // `program` and `tag_namespace_filter` are NULL or NUL-terminated strings; `out_json` is writable.
@@ -252,7 +253,8 @@ enum CiplinkStatus ciplink_tag_list(const struct CiplinkDriver *handle,
                                     const char *tag_namespace_filter,
                                     char **out_json);
 
-// The definition of a tag or member (Logix `get_tag_info`) as a JSON object.
+// The definition of a tag or member (Logix `get_tag_info`) as a JSON object, with the AOI probes as of just
+// after the call (an `aoi` entry is missing if the definitions were replaced in between).
 //
 // # Safety
 // `tag_name` is a NUL-terminated string; `out_json` is writable.

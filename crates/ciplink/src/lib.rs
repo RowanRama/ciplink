@@ -10,6 +10,7 @@ pub mod codes;
 pub mod epath;
 mod error;
 pub mod identity;
+mod json;
 pub mod logix;
 pub mod modbus;
 pub mod packets;
@@ -24,5 +25,5 @@ pub mod transport;
 pub mod types;
 mod value;
 
-pub use error::{Error, ErrorKind, Result, TagError};
+pub use error::{CommKind, Error, ErrorKind, Result, TagError};
 pub use value::Value;

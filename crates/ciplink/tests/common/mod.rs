@@ -74,7 +74,7 @@ pub fn input_int(json: &Json) -> i64 {
 /// the Python exception class an Error stands for
 pub fn class(err: &Error) -> &'static str {
     match err {
-        Error::Comm(_) => "CommError",
+        Error::Comm { .. } => "CommError",
         Error::Data(_) => "DataError",
         Error::BufferEmpty => "BufferEmptyError",
         Error::Response { .. } => "ResponseError",

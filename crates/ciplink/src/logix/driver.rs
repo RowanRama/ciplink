@@ -24,10 +24,10 @@ use crate::cip::{CipConnection, CipOptions, GenericMessage, GenericReply, LinkFl
 use crate::codes::{class, general_status, service};
 use crate::epath::{LogicalValue, Segment};
 use crate::identity::{ListIdentity, ModuleIdentity};
-use crate::logix::aoi::{AppliedProbes, add_aoi, add_aoi_under};
+use crate::logix::aoi::AppliedProbes;
 use crate::logix::types::{
-    DataType, MemberInfo, PyObj, ScopeInfo, Symbol, TagDef, TagInfo, TemplateMakeup,
-    split_tag_name, tag_info, tag_key,
+    DataType, MemberInfo, ModuleInfo, ProgramInfo, ScopeInfo, Symbol, TagDef, TagInfo,
+    TemplateMakeup, split_tag_name, tag_info, tag_key,
 };
 use crate::packets::{
     self, Reply, ReplyKind, TAG_TABLE_VERSION_REPLY_SIZE, TAG_TABLE_VERSION_REQUEST_SIZE,
@@ -63,12 +63,12 @@ pub(crate) const AOI_REFUSED: [u8; 2] = [
     general_status::PRIVILEGE_VIOLATION,
 ];
 
-const SCOPE_KEYS: [&str; 3] = ["programs", "tasks", "modules"];
-
 // ------------------------------------------------------------------------------------------------ options
 
-/// Options of a [`LogixDriver`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Options of a [`LogixDriver`]. JSON: an object of these fields with the [`CipOptions`] fields in it (not
+/// under `cip`), missing ones default.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct LogixOptions {
     /// Upload the tag definitions on connect (ignored with `lazy_tags`). Default true.
     pub init_tags: bool,
@@ -83,6 +83,7 @@ pub struct LogixOptions {
     /// read again.
     pub tag_cache_file: Option<PathBuf>,
     /// Connection options.
+    #[serde(flatten)]
     pub cip: CipOptions,
 }
 
@@ -101,8 +102,9 @@ impl Default for LogixOptions {
 
 // ------------------------------------------------------------------------------------------------ public types
 
-/// The result of probing an AOI type: whether a whole instance can be read, and which members can.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The result of probing an AOI type: whether a whole instance can be read, and which members can. JSON:
+/// `{"whole_read", "readable", "refused"}` (the Python driver's `data_type['aoi']`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct AoiProbe {
     /// The read of a whole instance was not refused.
     pub whole_read: bool,
@@ -112,29 +114,89 @@ pub struct AoiProbe {
     pub refused: Vec<String>,
 }
 
-impl AoiProbe {
-    /// The probe as the Python driver's dict (`data_type['aoi']`).
-    pub fn to_py(&self) -> PyObj {
-        let list =
-            |items: &[String]| PyObj::List(items.iter().map(|s| PyObj::Str(s.clone())).collect());
-        PyObj::Dict(vec![
-            (
-                PyObj::Str("whole_read".into()),
-                PyObj::Bool(self.whole_read),
-            ),
-            (PyObj::Str("readable".into()), list(&self.readable)),
-            (PyObj::Str("refused".into()), list(&self.refused)),
-        ])
-    }
-}
-
-/// The identity read by [`LogixDriver::get_plc_info`] and its keyswitch position.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The identity read by [`LogixDriver::get_plc_info`] and its keyswitch position. JSON: the identity's keys
+/// (see [`ModuleIdentity`]) and `keyswitch`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PlcInfo {
     /// The Identity Object attributes.
+    #[serde(flatten)]
     pub identity: ModuleIdentity,
     /// Keyswitch position decoded from the status word, e.g. `"REMOTE RUN"`.
     pub keyswitch: String,
+}
+
+/// What a [`LogixDriver`] knows about its controller (the Python driver's `info` dict): the identity and keyswitch
+/// read on connect (or by [`get_plc_info`](LogixDriver::get_plc_info)), the program name, and the programs, tasks
+/// and I/O modules found by the tag list uploads. A field is None until it is read.
+///
+/// JSON: an object with the identity's keys (`vendor`, `product_type`, `product_code`, `revision`, `status`,
+/// `serial`, `product_name`, see [`ModuleIdentity`]), `keyswitch`, `name`, `programs` (`{name: {"instance_id",
+/// "routines"}}`), `tasks` (`{name: {"instance_id"}}`) and `modules` (`{name: {"slots": {slot: {"types"}}, "types"
+/// or "__UNKNOWN__": [...]}}`), in that order, each only when known.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct ControllerInfo {
+    /// The Identity Object attributes.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<ModuleIdentity>,
+    /// Keyswitch position decoded from the identity's status word, e.g. `"REMOTE RUN"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyswitch: Option<String>,
+    /// The program name (`get_plc_name`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Programs by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub programs: Option<IndexMap<String, ProgramInfo>>,
+    /// Task instance ids by task name.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::logix::types::some_tasks_json"
+    )]
+    pub tasks: Option<IndexMap<String, u32>>,
+    /// I/O modules by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modules: Option<IndexMap<String, ModuleInfo>>,
+}
+
+impl ControllerInfo {
+    /// The serial number, None before `get_plc_info`.
+    pub fn serial(&self) -> Option<&str> {
+        self.identity.as_ref().map(|i| i.serial.as_str())
+    }
+
+    /// The major revision, None before `get_plc_info`.
+    pub fn revision_major(&self) -> Option<u8> {
+        self.identity.as_ref().map(|i| i.revision.major)
+    }
+
+    /// Makes sure `programs`, `tasks` and `modules` exist, emptying them all if `reset`.
+    pub(super) fn ensure_scope(&mut self, reset: bool) {
+        if reset || self.programs.is_none() {
+            self.programs = Some(IndexMap::new());
+        }
+        if reset || self.tasks.is_none() {
+            self.tasks = Some(IndexMap::new());
+        }
+        if reset || self.modules.is_none() {
+            self.modules = Some(IndexMap::new());
+        }
+    }
+
+    /// Takes the programs, tasks and modules out (empty when absent), to be put back with
+    /// [`put_scope`](Self::put_scope).
+    pub(super) fn take_scope(&mut self) -> ScopeInfo {
+        ScopeInfo {
+            programs: self.programs.take().unwrap_or_default(),
+            tasks: self.tasks.take().unwrap_or_default(),
+            modules: self.modules.take().unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn put_scope(&mut self, scope: ScopeInfo) {
+        self.programs = Some(scope.programs);
+        self.tasks = Some(scope.tasks);
+        self.modules = Some(scope.modules);
+    }
 }
 
 /// The tag definitions of a [`LogixDriver`] at one moment (see [`LogixDriver::definitions`]).
@@ -157,7 +219,8 @@ pub struct Definitions {
     pub probes: Vec<(Arc<DataType>, AoiProbe)>,
 }
 
-/// A tag's or a member's definition returned by [`LogixDriver::get_tag_info`].
+/// A tag's or a member's definition returned by [`LogixDriver::get_tag_info`]. JSON: the tag's or the member's
+/// (see [`WithProbes`](crate::logix::types::WithProbes)).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TagDefinition {
     /// A whole tag.
@@ -253,78 +316,6 @@ impl<K> Packet<K> {
 
 // ------------------------------------------------------------------------------------------------ state
 
-/// The controller info (the Python driver's `info` dict): its entries in the order they were set, with the
-/// `programs`, `tasks` and `modules` entries (None placeholders in `items`) kept in `scope`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Info {
-    /// Entries in insertion order; `programs`, `tasks` and `modules` are placeholders rendered from `scope`.
-    pub(crate) items: IndexMap<String, PyObj>,
-    /// The programs, tasks and modules found by the tag list uploads.
-    pub(crate) scope: ScopeInfo,
-}
-
-fn dict_get<'a>(obj: &'a PyObj, key: &str) -> Option<&'a PyObj> {
-    match obj {
-        PyObj::Dict(items) => items.iter().find_map(|(k, v)| match k {
-            PyObj::Str(s) if s == key => Some(v),
-            _ => None,
-        }),
-        _ => None,
-    }
-}
-
-impl Info {
-    fn str(&self, key: &str) -> Option<&str> {
-        match self.items.get(key) {
-            Some(PyObj::Str(s)) => Some(s),
-            _ => None,
-        }
-    }
-
-    fn revision(&self, part: &str) -> Option<i128> {
-        match self.items.get("revision").and_then(|r| dict_get(r, part)) {
-            Some(PyObj::Int(n)) => Some(*n),
-            _ => None,
-        }
-    }
-
-    /// The serial number, None before `get_plc_info`.
-    pub(crate) fn serial(&self) -> Option<&str> {
-        self.str("serial")
-    }
-
-    /// Makes sure `programs`, `tasks` and `modules` exist, emptying them all if `reset`.
-    pub(super) fn ensure_scope(&mut self, reset: bool) {
-        for key in SCOPE_KEYS {
-            if reset || !self.items.contains_key(key) {
-                self.items.insert(key.to_owned(), PyObj::None);
-                match key {
-                    "programs" => self.scope.programs.clear(),
-                    "tasks" => self.scope.tasks.clear(),
-                    _ => self.scope.modules.clear(),
-                }
-            }
-        }
-    }
-
-    fn to_py(&self) -> PyObj {
-        let scope = self.scope.to_py();
-        PyObj::Dict(
-            self.items
-                .iter()
-                .map(|(k, v)| {
-                    let value = if SCOPE_KEYS.contains(&k.as_str()) {
-                        dict_get(&scope, k).cloned().unwrap_or(PyObj::None)
-                    } else {
-                        v.clone()
-                    };
-                    (PyObj::Str(k.clone()), value)
-                })
-                .collect(),
-        )
-    }
-}
-
 /// A template's raw definition and where it came from (a tag cache file load, or 0 when read).
 #[derive(Clone, Debug)]
 pub(crate) struct CachedTemplate {
@@ -380,7 +371,7 @@ pub(crate) struct Logix {
     /// Options.
     pub(crate) args: InitArgs,
     /// Controller info.
-    pub(crate) info: Info,
+    pub(crate) info: ControllerInfo,
     /// The target is a Micro800: no multi-service packets, no program name, no instance IDs.
     pub(crate) micro800: bool,
     /// Tags are requested by symbol instance ID (Python's `_cfg["use_instance_ids"]`).
@@ -423,7 +414,7 @@ pub(super) fn generic_error(reply: &GenericReply) -> String {
 /// Wraps a failure other than a CommError as a ResponseError with `message` (Python's `raise ... from err`).
 pub(super) fn wrap(err: Error, message: &str) -> Error {
     match err {
-        Error::Comm(_) => err,
+        Error::Comm { .. } => err,
         _ => Error::response(message),
     }
 }
@@ -441,7 +432,7 @@ impl Logix {
                 lazy_tags: options.lazy_tags,
                 tag_cache_file: options.tag_cache_file,
             },
-            info: Info::default(),
+            info: ControllerInfo::default(),
             micro800: false,
             use_instance_ids: true,
             tag_table_detection: false,
@@ -504,12 +495,13 @@ impl Logix {
             .as_ref()
             .is_some_and(|i| i.identity.product_name.starts_with(MICRO800_PREFIX));
         let serial = self.info.serial().map(str::to_owned);
-        let items = self.plc_info()?.1;
+        let plc = self.plc_info()?;
         let old = std::mem::replace(
             &mut self.info,
-            Info {
-                items,
-                scope: ScopeInfo::default(),
+            ControllerInfo {
+                identity: Some(plc.identity),
+                keyswitch: Some(plc.keyswitch),
+                ..ControllerInfo::default()
             },
         );
         let same_serial = self.info.serial() == serial.as_deref();
@@ -549,12 +541,9 @@ impl Logix {
             reconnect && same_serial && version.is_some() && version == self.tag_table_version;
         if unchanged {
             // the programs, tasks and modules came with the kept tag list (program-scoped tags need them)
-            self.info.scope = old.scope;
-            for key in SCOPE_KEYS {
-                if let Some(value) = old.items.get(key) {
-                    self.info.items.insert(key.to_owned(), value.clone());
-                }
-            }
+            self.info.programs = old.programs;
+            self.info.tasks = old.tasks;
+            self.info.modules = old.modules;
         }
         if reconnect && self.args.lazy_tags && !unchanged {
             self.reset_lazy_tags();
@@ -588,14 +577,11 @@ impl Logix {
 
     /// The major revision of the controller, 0 if unknown.
     pub(crate) fn revision_major(&self) -> u32 {
-        self.info
-            .revision("major")
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0)
+        self.info.revision_major().map_or(0, u32::from)
     }
 
-    /// Reads the identity; returns it and the info entries (identity and keyswitch), merged into `info`.
-    fn plc_info(&mut self) -> Result<(PlcInfo, IndexMap<String, PyObj>)> {
+    /// Reads the identity and keyswitch into `info` and returns them.
+    fn plc_info(&mut self) -> Result<PlcInfo> {
         let msg = GenericMessage {
             service: service::GET_ATTRIBUTES_ALL,
             class_code: LogicalValue::Int(class::IDENTITY.into()),
@@ -617,17 +603,12 @@ impl Logix {
         };
         let identity = read(&mut self.conn).map_err(|e| wrap(e, "Failed to get PLC info"))?;
         let keyswitch = status::keyswitch(identity.status[0], identity.status[1]).to_owned();
-        let items = identity_items(&identity, &keyswitch);
-        for (k, v) in &items {
-            self.info.items.insert(k.clone(), v.clone());
-        }
-        Ok((
-            PlcInfo {
-                identity,
-                keyswitch,
-            },
-            items,
-        ))
+        self.info.identity = Some(identity.clone());
+        self.info.keyswitch = Some(keyswitch.clone());
+        Ok(PlcInfo {
+            identity,
+            keyswitch,
+        })
     }
 
     /// Reads the program name (KB 23341) into `info["name"]`.
@@ -658,9 +639,7 @@ impl Logix {
             }
         };
         let name = read(&mut self.conn).map_err(|e| wrap(e, "failed to get the plc name"))?;
-        self.info
-            .items
-            .insert("name".into(), PyObj::Str(name.clone()));
+        self.info.name = Some(name.clone());
         Ok(name)
     }
 
@@ -722,7 +701,7 @@ impl Logix {
         };
         match result {
             Ok(()) => Ok(true),
-            Err(err @ Error::Comm(_)) => Err(err),
+            Err(err @ Error::Comm { .. }) => Err(err),
             Err(err) => {
                 self.back_off(&format!("reload failed - {err}"));
                 Ok(false)
@@ -971,7 +950,7 @@ impl Logix {
             && let Err(err) = self.load_tag_definition(&name)
         {
             return Err(match err {
-                Error::Request { .. } | Error::Comm(_) => err,
+                Error::Request { .. } | Error::Comm { .. } => err,
                 other => {
                     let attrs: Vec<String> = attrs.iter().map(|a| py_str_repr(a)).collect();
                     let kind = match other {
@@ -988,86 +967,8 @@ impl Logix {
         }
         tag_info(&self.tags, base, attrs)
     }
-
-    // -------------------------------------------------------------------------------------------- renderings
-
-    /// A tag's dict, its data types with their AOI probes.
-    pub(crate) fn tag_py(&self, tag: &TagDef) -> PyObj {
-        tag_py(tag, &self.aoi_applied)
-    }
-
-    /// A member's dict, its data types with their AOI probes.
-    pub(crate) fn member_py(&self, member: &MemberInfo) -> PyObj {
-        let mut obj = member.to_py();
-        add_aoi_under(&mut obj, &member.data_type, &self.aoi_applied);
-        obj
-    }
 }
 
-/// A tag's dict, its data types with their AOI probes.
-fn tag_py(tag: &TagDef, applied: &AppliedProbes) -> PyObj {
-    let mut obj = tag.to_py();
-    add_aoi_under(&mut obj, &tag.data_type, applied);
-    obj
-}
-
-fn tags_py(tags: &IndexMap<String, TagDef>, applied: &AppliedProbes) -> PyObj {
-    PyObj::Dict(
-        tags.iter()
-            .map(|(name, tag)| (PyObj::Str(name.clone()), tag_py(tag, applied)))
-            .collect(),
-    )
-}
-
-fn data_types_py(
-    data_types: &IndexMap<Option<String>, Arc<DataType>>,
-    applied: &AppliedProbes,
-) -> PyObj {
-    PyObj::Dict(
-        data_types
-            .iter()
-            .map(|(name, dt)| {
-                let mut obj = dt.to_py();
-                add_aoi(&mut obj, dt, applied);
-                (name.clone().map_or(PyObj::None, PyObj::Str), obj)
-            })
-            .collect(),
-    )
-}
-
-/// The identity entries of `info`, as Python's `ModuleIdentityObject` dict plus the keyswitch.
-fn identity_items(identity: &ModuleIdentity, keyswitch: &str) -> IndexMap<String, PyObj> {
-    let s = |text: &str| PyObj::Str(text.to_owned());
-    let mut items = IndexMap::new();
-    items.insert("vendor".into(), s(&identity.vendor));
-    items.insert("product_type".into(), s(&identity.product_type));
-    items.insert(
-        "product_code".into(),
-        PyObj::Int(identity.product_code.into()),
-    );
-    items.insert(
-        "revision".into(),
-        PyObj::Dict(vec![
-            (s("major"), PyObj::Int(identity.revision.major.into())),
-            (s("minor"), PyObj::Int(identity.revision.minor.into())),
-        ]),
-    );
-    // PyObj has no bytes: the status word is rendered as a list of its two byte values
-    items.insert(
-        "status".into(),
-        PyObj::List(
-            identity
-                .status
-                .iter()
-                .map(|b| PyObj::Int((*b).into()))
-                .collect(),
-        ),
-    );
-    items.insert("serial".into(), s(&identity.serial));
-    items.insert("product_name".into(), s(&identity.product_name));
-    items.insert("keyswitch".into(), s(keyswitch));
-    items
-}
 // ------------------------------------------------------------------------------------------------ time
 
 /// The PLC time in microseconds since 1970-01-01 UTC formatted as the Python driver's default
@@ -1135,7 +1036,7 @@ pub fn format_plc_time_utc(microseconds: u64) -> String {
 /// [`SessionOptions`]); one from [`with_connector`](Self::with_connector) does neither.
 ///
 /// [`connected`](Self::connected) and [`connection_state`](Self::connection_state) never wait. The accessors of
-/// the driver's state ([`tags`](Self::tags), [`info_py`](Self::info_py), [`connection_size`](Self::connection_size),
+/// the driver's state ([`tags`](Self::tags), [`info`](Self::info), [`connection_size`](Self::connection_size),
 /// ...) wait for the request in flight, a background reconnect included.
 pub struct LogixDriver {
     pub(crate) session: Session<Logix>,
@@ -1148,7 +1049,7 @@ pub struct LogixDriver {
 pub(crate) struct LogixFacts {
     connection_size: u16,
     socket_timeout: Option<Duration>,
-    info: Info,
+    info: ControllerInfo,
     micro800: bool,
     use_instance_ids: bool,
     tag_table_version: Option<TagTableVersion>,
@@ -1482,9 +1383,9 @@ impl LogixDriver {
         crate::cip::CipDriver::discover(broadcast)
     }
 
-    /// Reads the controller's identity and keyswitch position and stores them in [`info`](Self::info_py).
+    /// Reads the controller's identity and keyswitch position and stores them in [`info`](Self::info).
     pub fn get_plc_info(&self) -> Result<PlcInfo> {
-        self.run(|state| Ok(state.plc_info()?.0))
+        self.run(Logix::plc_info)
     }
 
     /// Reads the name of the program running in the controller and stores it in the info.
@@ -1494,7 +1395,7 @@ impl LogixDriver {
 
     /// The program name read on connect, None before. Never waits for I/O.
     pub fn name(&self) -> Option<String> {
-        self.session.facts().info.str("name").map(str::to_owned)
+        self.session.facts().info.name.clone()
     }
 
     /// The controller's major revision, 0 if not known. Never waits for I/O.
@@ -1502,9 +1403,8 @@ impl LogixDriver {
         self.session
             .facts()
             .info
-            .revision("major")
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0)
+            .revision_major()
+            .map_or(0, u32::from)
     }
 
     /// True if the target is a Micro800. Never waits for I/O.
@@ -1636,21 +1536,6 @@ impl LogixDriver {
         })
     }
 
-    /// [`get_tag_info`](Self::get_tag_info) as the Python driver's dict.
-    pub fn get_tag_info_py(&self, tag_name: &str) -> Result<PyObj> {
-        let (_, base, attrs) = split_tag_name(tag_name)?;
-        self.run(move |state| {
-            let info = match state.resolve_tag_info(&base, &attrs)? {
-                TagInfo::Tag(t) => TagDefinition::Tag(t.clone()),
-                TagInfo::Member(m) => TagDefinition::Member(m.clone()),
-            };
-            Ok(match &info {
-                TagDefinition::Tag(t) => state.tag_py(t),
-                TagDefinition::Member(m) => state.member_py(m),
-            })
-        })
-    }
-
     /// The tag definitions by name, as of the latest request. Never waits for I/O.
     pub fn tags(&self) -> IndexMap<String, TagDef> {
         IndexMap::clone(&self.session.facts().tags)
@@ -1738,6 +1623,13 @@ impl LogixDriver {
         IndexMap::clone(&self.session.facts().data_types)
     }
 
+    /// The AOI probes applied to the data types, each with its data type object (see
+    /// [`Definitions::probes`]), for serializing tags with them ([`WithProbes`](crate::logix::types::WithProbes)).
+    /// As of the latest request: never waits for I/O.
+    pub fn aoi_probes(&self) -> Vec<(Arc<DataType>, AoiProbe)> {
+        self.session.facts().probes.entries()
+    }
+
     /// The AOI probe of a data type, None if it is not an AOI or was not probed. As of the latest request:
     /// never waits for I/O.
     pub fn aoi_probe(&self, data_type_name: &str) -> Option<AoiProbe> {
@@ -1746,30 +1638,9 @@ impl LogixDriver {
         facts.probes.get(data_type).cloned()
     }
 
-    /// `tags` (and `tags_json`) as the Python driver's dict, without type classes, AOI probes included. As of
-    /// the latest request: never waits for I/O.
-    pub fn tags_py(&self) -> PyObj {
-        let facts = self.session.facts();
-        tags_py(&facts.tags, &facts.probes)
-    }
-
-    /// `data_types` as the Python driver's dict, without type classes, AOI probes included. As of the latest
-    /// request: never waits for I/O.
-    pub fn data_types_py(&self) -> PyObj {
-        let facts = self.session.facts();
-        data_types_py(&facts.data_types, &facts.probes)
-    }
-
-    /// A tag list (from [`get_tag_list`](Self::get_tag_list)) as the Python driver's list of dicts, with the AOI
-    /// probes as of the latest request. Never waits for I/O.
-    pub fn tag_list_py(&self, tags: &[TagDef]) -> PyObj {
-        let facts = self.session.facts();
-        PyObj::List(tags.iter().map(|tag| tag_py(tag, &facts.probes)).collect())
-    }
-
-    /// `info` as the Python driver's dict (`status` as a list of its two bytes). Never waits for I/O.
-    pub fn info_py(&self) -> PyObj {
-        self.session.facts().info.to_py()
+    /// What the driver knows about the controller (the Python driver's `info`). Never waits for I/O.
+    pub fn info(&self) -> ControllerInfo {
+        self.session.facts().info.clone()
     }
 
     /// Moves the driver's clock (the reload backoff) forward, for tests.
@@ -1785,14 +1656,15 @@ impl fmt::Display for LogixDriver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let facts = self.session.facts();
         let info = &facts.info;
-        let revision = |part| info.revision(part).unwrap_or(-1);
+        let id = info.identity.as_ref();
+        let revision = |part: fn(&ModuleIdentity) -> u8| id.map_or(-1, |i| i32::from(part(i)));
         write!(
             f,
             "Program Name: {}, Device: {}, Revision: {}.{}",
-            info.str("name").unwrap_or("None"),
-            info.str("product_name").unwrap_or("None"),
-            revision("major"),
-            revision("minor")
+            info.name.as_deref().unwrap_or("None"),
+            id.map_or("None", |i| i.product_name.as_str()),
+            revision(|i| i.revision.major),
+            revision(|i| i.revision.minor)
         )
     }
 }
@@ -1800,14 +1672,17 @@ impl fmt::Display for LogixDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CommKind;
 
     fn conn() -> CipConnection {
-        let connector: Connector = Box::new(|_, _, _| Err(Error::comm("no network in unit tests")));
+        let connector: Connector =
+            Box::new(|_, _, _| Err(Error::comm(CommKind::Connect, "no network in unit tests")));
         CipConnection::new("127.0.0.1", CipOptions::default(), connector, true).expect("path")
     }
 
     fn logix(size: u16) -> Logix {
-        let connector: Connector = Box::new(|_, _, _| Err(Error::comm("no network in unit tests")));
+        let connector: Connector =
+            Box::new(|_, _, _| Err(Error::comm(CommKind::Connect, "no network in unit tests")));
         let options = LogixOptions {
             cip: CipOptions {
                 connection_size: size,

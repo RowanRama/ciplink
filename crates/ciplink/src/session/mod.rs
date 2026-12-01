@@ -28,6 +28,7 @@ pub use stats::SessionStats;
 pub(crate) use stats::Traffic;
 pub use subscribe::{Changes, SubscribeOptions, Subscription};
 
+use crate::CommKind;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -45,16 +46,20 @@ use crate::{Error, Result, Value};
 
 // ------------------------------------------------------------------------------------------------ public types
 
-/// Reconnect and keep-alive settings of a driver's session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Reconnect and keep-alive settings of a driver's session. JSON: an object of these fields, durations in seconds, missing ones default.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SessionOptions {
     /// Reconnect in the background after an open link is lost. Default true.
     pub reconnect: bool,
     /// Delay before the first reconnect attempt; doubled after each failed attempt. Default 100 ms.
+    #[serde(with = "crate::json::secs")]
     pub reconnect_min: Duration,
     /// Longest delay between attempts. Default 10 s.
+    #[serde(with = "crate::json::secs")]
     pub reconnect_max: Duration,
     /// Send the keep-alive request after this long without traffic; None never sends it. Default Some(30 s).
+    #[serde(with = "crate::json::opt_secs")]
     pub keep_alive: Option<Duration>,
     /// Most requests that may wait in the queue (subscription polls do not count): one more fails at once with
     /// `CommError("request queue full: N requests waiting")`. None (the default) has no limit.
@@ -62,6 +67,7 @@ pub struct SessionOptions {
     /// Longest a request may wait in the queue: one the session thread takes later fails with
     /// `CommError("request waited longer than its deadline of S s in the queue")` without being sent. A request
     /// already sent is bounded by the socket timeout instead. None (the default) has no limit.
+    #[serde(with = "crate::json::opt_secs")]
     pub request_deadline: Option<Duration>,
     /// Log every request and reply frame as hex at debug level (log target `ciplink::traffic`), naming the
     /// endpoint. Default false.
@@ -93,8 +99,9 @@ impl SessionOptions {
     }
 }
 
-/// Where the link is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Where the link is. JSON: `"closed"`, `"connected"` or `"reconnecting"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConnectionState {
     /// Never opened, closed by the user, or lost with reconnect off. Requests run as before (and fail as before).
     #[default]
@@ -125,6 +132,41 @@ pub enum ConnectionEvent {
         /// attempt (`CommError("reconnect refused by the target")` when the target refused the session).
         cause: Error,
     },
+}
+
+/// JSON: `{"event": "connected"}`, `{"event": "disconnected", "error": str, "comm": CommKind or null}` or
+/// `{"event": "reconnecting", "attempt": int, "delay": seconds, "error": str, "comm": CommKind or null}`; `error`
+/// is the error's [`message`](Error::message) and `comm` its [`comm_kind`](Error::comm_kind).
+impl serde::Serialize for ConnectionEvent {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(None)?;
+        let error = match self {
+            ConnectionEvent::Connected => {
+                map.serialize_entry("event", "connected")?;
+                None
+            }
+            ConnectionEvent::Disconnected { error } => {
+                map.serialize_entry("event", "disconnected")?;
+                Some(error)
+            }
+            ConnectionEvent::Reconnecting {
+                attempt,
+                delay,
+                cause,
+            } => {
+                map.serialize_entry("event", "reconnecting")?;
+                map.serialize_entry("attempt", attempt)?;
+                map.serialize_entry("delay", &delay.as_secs_f64())?;
+                Some(cause)
+            }
+        };
+        if let Some(error) = error {
+            map.serialize_entry("error", &error.message())?;
+            map.serialize_entry("comm", &error.comm_kind())?;
+        }
+        map.end()
+    }
 }
 
 /// The connection-state callback.
@@ -172,13 +214,16 @@ pub(crate) trait Protocol: Send + 'static {
 
 /// The error of a request queued when the driver was closed, stopped or dropped.
 fn closed_error() -> Error {
-    Error::comm("driver closed")
+    Error::comm(CommKind::Closed, "driver closed")
 }
 
 /// The error of a read, write or poll while reconnecting.
 fn reconnecting_error(cause: Option<&Error>) -> Error {
     let cause = cause.map_or_else(String::new, Error::to_string);
-    Error::comm(format!("not connected, reconnecting: {cause}"))
+    Error::comm(
+        CommKind::Reconnecting,
+        format!("not connected, reconnecting: {cause}"),
+    )
 }
 
 /// Moves `q` to `state`, restarting the time in state if it changed.
@@ -191,26 +236,32 @@ fn set_state<P>(q: &mut Queue<P>, state: ConnectionState) {
 
 /// The error of a request beyond `SessionOptions::max_queue`.
 fn queue_full_error(waiting: usize) -> Error {
-    Error::comm(format!("request queue full: {waiting} requests waiting"))
+    Error::comm(
+        CommKind::QueueFull,
+        format!("request queue full: {waiting} requests waiting"),
+    )
 }
 
 /// The error of a request taken off the queue after `SessionOptions::request_deadline`.
 fn deadline_error(deadline: Duration) -> Error {
-    Error::comm(format!(
-        "request waited longer than its deadline of {} s in the queue",
-        deadline.as_secs_f64()
-    ))
+    Error::comm(
+        CommKind::Deadline,
+        format!(
+            "request waited longer than its deadline of {} s in the queue",
+            deadline.as_secs_f64()
+        ),
+    )
 }
 
 /// The cause of a reconnect attempt the target refused (`reopen` returned Ok(false)).
 fn refused_error() -> Error {
-    Error::comm("reconnect refused by the target")
+    Error::comm(CommKind::Refused, "reconnect refused by the target")
 }
 
 fn internal_error(endpoint: &str, panic: &(dyn std::any::Any + Send)) -> Error {
     let message = panic_message(panic);
     log::error!("ciplink session {endpoint}: a request panicked: {message}");
-    Error::comm(format!("internal error: {message}"))
+    Error::comm(CommKind::Internal, format!("internal error: {message}"))
 }
 
 /// Runs `f` with the state, catching a panic: the link is dropped (a reply may be unread) and the result is
@@ -493,7 +544,12 @@ impl<P: Protocol> Session<P> {
         let thread = std::thread::Builder::new()
             .name(format!("ciplink-session {}", self.shared.endpoint))
             .spawn(move || run(&shared))
-            .map_err(|e| Error::comm(format!("Failed to start the session thread: {e}")))?;
+            .map_err(|e| {
+                Error::comm(
+                    CommKind::Internal,
+                    format!("Failed to start the session thread: {e}"),
+                )
+            })?;
         q.thread_id = Some(thread.thread().id());
         q.thread = Some(thread);
         Ok(())
@@ -760,7 +816,9 @@ impl<P: Protocol> Drop for ExitGuard<'_, P> {
         let jobs = std::mem::take(&mut q.jobs);
         drop(q);
         for queued in jobs {
-            queued.job.fail(Error::comm("the session thread ended"));
+            queued
+                .job
+                .fail(Error::comm(CommKind::Closed, "the session thread ended"));
         }
     }
 }
@@ -981,7 +1039,12 @@ fn run_reads<P: Protocol>(shared: &Shared<P>, jobs: Vec<Job<P>>) -> (Outcome, Fi
                     sub.deliver(result);
                     sub.poll_done();
                 }),
-                other => Box::new(move || other.fail(Error::comm("internal error: not a read"))),
+                other => Box::new(move || {
+                    other.fail(Error::comm(
+                        CommKind::Internal,
+                        "internal error: not a read",
+                    ))
+                }),
             }
         })
         .collect();
@@ -1053,8 +1116,8 @@ fn after_work<P: Protocol>(shared: &Shared<P>, outcome: Outcome) {
     }
     // the link was lost
     let cause = match outcome.error {
-        Some(error @ Error::Comm(_)) => error,
-        _ => Error::comm("connection lost"),
+        Some(error @ Error::Comm { .. }) => error,
+        _ => Error::comm(CommKind::Lost, "connection lost"),
     };
     q.calls.last_reconnect_cause = Some(cause.to_string());
     let reconnect = shared.options.reconnect;

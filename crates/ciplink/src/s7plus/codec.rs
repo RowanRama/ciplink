@@ -1,6 +1,7 @@
 //! S7comm-plus primitive encodings (spec sections 7, 8, 11.7): a bounds-checked cursor, the VLQ integers, the
 //! symbol CRC and self-describing wire values. Pure, no I/O.
 
+use crate::CommKind;
 use crate::{Error, Result};
 
 /// Wire datatype codes (spec 8.2).
@@ -44,7 +45,10 @@ pub const FLAG_SPARSE: u8 = 0x40;
 pub(crate) const MAX_DEPTH: usize = 64;
 
 fn short(what: &str) -> Error {
-    Error::comm(format!("S7comm-plus PDU too short ({what})"))
+    Error::comm(
+        CommKind::Protocol,
+        format!("S7comm-plus PDU too short ({what})"),
+    )
 }
 
 /// A bounds-checked reader over a byte slice; every read returns `Err(Comm)` on short input.
@@ -131,9 +135,10 @@ impl<'a> Cursor<'a> {
     /// Expects `n` zero bytes.
     pub fn zeros(&mut self, n: usize, what: &str) -> Result<()> {
         if self.take(n)?.iter().any(|&b| b != 0) {
-            return Err(Error::comm(format!(
-                "S7comm-plus PDU malformed: {what} not zero"
-            )));
+            return Err(Error::comm(
+                CommKind::Protocol,
+                format!("S7comm-plus PDU malformed: {what} not zero"),
+            ));
         }
         Ok(())
     }
@@ -145,10 +150,14 @@ impl<'a> Cursor<'a> {
             let c = self.u8()?;
             v = (v << 7) | u64::from(c & 0x7F);
             if c & 0x80 == 0 {
-                return u32::try_from(v).map_err(|_| Error::comm("S7comm-plus VLQ32 overflow"));
+                return u32::try_from(v)
+                    .map_err(|_| Error::comm(CommKind::Protocol, "S7comm-plus VLQ32 overflow"));
             }
         }
-        Err(Error::comm("S7comm-plus VLQ32 longer than 5 bytes"))
+        Err(Error::comm(
+            CommKind::Protocol,
+            "S7comm-plus VLQ32 longer than 5 bytes",
+        ))
     }
 
     /// SVLQ32 (spec 7.2): sign in bit 6 of the first byte.
@@ -162,13 +171,16 @@ impl<'a> Cursor<'a> {
         let mut n = 1;
         while last & 0x80 != 0 {
             if n == 5 {
-                return Err(Error::comm("S7comm-plus SVLQ32 longer than 5 bytes"));
+                return Err(Error::comm(
+                    CommKind::Protocol,
+                    "S7comm-plus SVLQ32 longer than 5 bytes",
+                ));
             }
             last = self.u8()?;
             v = v * 128 + i64::from(last & 0x7F);
             n += 1;
         }
-        i32::try_from(v).map_err(|_| Error::comm("S7comm-plus SVLQ32 overflow"))
+        i32::try_from(v).map_err(|_| Error::comm(CommKind::Protocol, "S7comm-plus SVLQ32 overflow"))
     }
 
     fn vlq64_raw(&mut self, signed: bool) -> Result<i128> {
@@ -493,9 +505,10 @@ impl Scalar {
             dt::STRUCT => Scalar::Struct(Box::new(decode_struct(c, depth)?)),
             dt::S7STRING => Scalar::S7String(c.vlq32()?),
             other => {
-                return Err(Error::comm(format!(
-                    "S7comm-plus unknown datatype 0x{other:02X}"
-                )));
+                return Err(Error::comm(
+                    CommKind::Protocol,
+                    format!("S7comm-plus unknown datatype 0x{other:02X}"),
+                ));
             }
         })
     }
@@ -538,7 +551,10 @@ impl Scalar {
 
 fn decode_struct(c: &mut Cursor<'_>, depth: usize) -> Result<Struct> {
     if depth >= MAX_DEPTH {
-        return Err(Error::comm("S7comm-plus structs nested too deep"));
+        return Err(Error::comm(
+            CommKind::Protocol,
+            "S7comm-plus structs nested too deep",
+        ));
     }
     let id = c.u32()?;
     if is_packed_id(id) {
@@ -679,9 +695,10 @@ impl WireValue {
                 Payload::Sparse(items)
             }
             _ => {
-                return Err(Error::comm(format!(
-                    "S7comm-plus value flags 0x{flags:02X} combine shapes"
-                )));
+                return Err(Error::comm(
+                    CommKind::Protocol,
+                    format!("S7comm-plus value flags 0x{flags:02X} combine shapes"),
+                ));
             }
         };
         Ok(WireValue {

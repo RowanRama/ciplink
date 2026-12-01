@@ -7,12 +7,12 @@
 
 use std::time::Duration;
 
-use ciplink::Error;
 use ciplink::cip::TagResult;
 use ciplink::session::{
     Changes, ConnectionCallback, ConnectionEvent, ConnectionState, SessionOptions, SessionStats,
     SubscribeOptions, Subscription,
 };
+use ciplink::{CommKind, Error};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -176,17 +176,21 @@ fn changes_callback(f: Py<PyAny>) -> impl Fn(Changes) + Send + Sync + 'static {
     }
 }
 
-/// The connection callback: `f(event, error, attempt, delay)` with `event` 'connected', 'disconnected'
+/// The connection callback: `f(event, error, attempt, delay, comm)` with `event` 'connected', 'disconnected'
 /// (`error` its message) or 'reconnecting' (`attempt` from 1, `delay` in seconds, `error` why the link is down:
-/// the loss for attempt 1, else the previous attempt's failure).
+/// the loss for attempt 1, else the previous attempt's failure); `comm` is that error's comm kind.
 pub(crate) fn connection_callback(f: Py<PyAny>) -> ConnectionCallback {
     Box::new(move |event| {
         Python::try_attach(|py| {
             let args = match event {
-                ConnectionEvent::Connected => ("connected", None, None, None),
-                ConnectionEvent::Disconnected { error } => {
-                    ("disconnected", Some(error.to_string()), None, None)
-                }
+                ConnectionEvent::Connected => ("connected", None, None, None, None),
+                ConnectionEvent::Disconnected { error } => (
+                    "disconnected",
+                    Some(error.to_string()),
+                    None,
+                    None,
+                    error.comm_kind().map(CommKind::as_str),
+                ),
                 ConnectionEvent::Reconnecting {
                     attempt,
                     delay,
@@ -196,6 +200,7 @@ pub(crate) fn connection_callback(f: Py<PyAny>) -> ConnectionCallback {
                     Some(cause.to_string()),
                     Some(*attempt),
                     Some(delay.as_secs_f64()),
+                    cause.comm_kind().map(CommKind::as_str),
                 ),
             };
             call_reporting(py, &f, args);

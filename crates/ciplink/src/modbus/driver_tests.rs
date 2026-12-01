@@ -850,7 +850,7 @@ fn tcp_timeout_drops_the_link() {
     let (d, fake) = driver_with("tcp://h", ModbusOptions::default());
     fake.dev().drop_next = 1;
     match d.read(&["hr0"]) {
-        Err(Error::Comm(message)) => assert_eq!(message, "no reply from unit 1 within 1 s"),
+        Err(Error::Comm { message, .. }) => assert_eq!(message, "no reply from unit 1 within 1 s"),
         other => panic!("{other:?}"),
     }
     assert!(!d.connected());
@@ -889,7 +889,7 @@ fn rtu_short_reply_is_a_bad_frame_and_a_timeout() {
 fn tcp_short_reply_is_a_bad_frame_and_a_timeout() {
     let (d, fake) = driver_with("tcp://h", ModbusOptions::default());
     fake.dev().cut_next = Some(9);
-    assert!(matches!(d.read(&["hr0"]), Err(Error::Comm(_))));
+    assert!(matches!(d.read(&["hr0"]), Err(Error::Comm { .. })));
     let s = d.stats();
     assert_eq!((s.bad_frames, s.timeouts), (1, 1), "{s:?}");
 }
@@ -899,7 +899,7 @@ fn bad_mbap_header_drops_the_link() {
     let (d, fake) = driver_with("tcp://h", ModbusOptions::default());
     fake.dev().drop_next = 1;
     fake.dev().output.extend([0, 1, 0, 7, 0, 3, 1, 3, 0]);
-    assert!(matches!(d.read(&["hr0"]), Err(Error::Comm(_))));
+    assert!(matches!(d.read(&["hr0"]), Err(Error::Comm { .. })));
     assert!(!d.connected());
 }
 
@@ -1110,7 +1110,9 @@ fn tcp_connector_on_localhost() {
         Value::UInt(0x1234)
     );
     match d.read(&["hr0"]) {
-        Err(Error::Comm(message)) => assert_eq!(message, "no reply from unit 1 within 0.1 s"),
+        Err(Error::Comm { message, .. }) => {
+            assert_eq!(message, "no reply from unit 1 within 0.1 s")
+        }
         other => panic!("{other:?}"),
     }
     assert!(!d.connected());
@@ -1118,7 +1120,7 @@ fn tcp_connector_on_localhost() {
     let refused = ModbusDriver::new(&format!("tcp://127.0.0.1:{port}"), ModbusOptions::default())
         .expect("driver");
     match refused.open() {
-        Err(Error::Comm(message)) => {
+        Err(Error::Comm { message, .. }) => {
             // the OS error (refused) follows the address
             let prefix = format!("Failed to open socket to 127.0.0.1:{port}: ");
             assert!(message.starts_with(&prefix), "{message}");

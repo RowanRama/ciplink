@@ -8,7 +8,7 @@ use indexmap::IndexMap;
 use crate::Result;
 use crate::epath::tag_request_path;
 use crate::logix::driver::{AOI_REFUSED, AoiProbe, Logix, Packet, Request};
-use crate::logix::types::{DataType, PyObj, TagDef, TagInfo, TypeRef, is_aoi, read_reply_size};
+use crate::logix::types::{DataType, TagDef, TagInfo, TypeRef, is_aoi, read_reply_size};
 use crate::packets::{self, Reply};
 
 impl Logix {
@@ -324,42 +324,6 @@ impl AppliedProbes {
         }
         for member in dt.internal_tags.values() {
             self.copy_reachable(&member.data_type, out, seen);
-        }
-    }
-}
-
-/// Adds the probes to the data type dict `obj` of `data_type` and to those of its struct members.
-pub(super) fn add_aoi(obj: &mut PyObj, data_type: &DataType, applied: &AppliedProbes) {
-    let PyObj::Dict(items) = obj else {
-        return;
-    };
-    for (key, value) in items.iter_mut() {
-        let (PyObj::Str(key), PyObj::Dict(members)) = (key, value) else {
-            continue;
-        };
-        if key != "internal_tags" {
-            continue;
-        }
-        for (name, member) in members.iter_mut() {
-            let PyObj::Str(name) = name else { continue };
-            if let Some(info) = data_type.internal_tags.get(name) {
-                add_aoi_under(member, &info.data_type, applied);
-            }
-        }
-    }
-    if let Some(probe) = applied.get(data_type) {
-        items.push((PyObj::Str("aoi".into()), probe.to_py()));
-    }
-}
-
-/// Adds the probes under the `data_type` entry of a tag or member dict `obj`.
-pub(super) fn add_aoi_under(obj: &mut PyObj, data_type: &TypeRef, applied: &AppliedProbes) {
-    let (TypeRef::Struct(dt), PyObj::Dict(items)) = (data_type, obj) else {
-        return;
-    };
-    for (key, value) in items.iter_mut() {
-        if matches!(key, PyObj::Str(k) if k == "data_type") {
-            add_aoi(value, dt, applied);
         }
     }
 }
