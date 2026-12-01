@@ -30,7 +30,7 @@ Every read, write, description and generic message returns one result per item:
 | error message | `error` | `error: Option<TagError>` | `Error` | `error->message` | `"error"."message"` |
 | error kind | `error_kind` | `error.kind` | `ErrorKind` | `error->kind` | `"error"."kind"` |
 | CIP status, extended status | `error.status`, `error.ext` | `error.status`, `error.ext` | `Status`, `ExtendedStatus` | `error->status`, `error->ext` | `"error"."status"`, `"error"."ext"` |
-| [comm kind](errors.md#communication-failure-kinds) of a `comm` error | – | `error.comm` | `CommKind` | `error->comm` | `"error"."comm"` |
+| [comm kind](errors.md#communication-failure-kinds) of a `comm` error | `error.comm` | `error.comm` | `CommKind` | `error->comm` | `"error"."comm"` |
 | success | `bool(tag)` | `is_ok()` | `IsOk` | `bool(tag)` | `"error"` is null |
 
 In Python, reading or writing one tag returns one `Tag` and several return a list. In the other languages the calls

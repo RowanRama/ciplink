@@ -461,11 +461,12 @@ pub struct ModuleInfo {
 
 /// The programs, tasks and I/O modules found while isolating user tags (the driver's `info` entries). JSON:
 /// `{"programs", "tasks", "modules"}`, a task as `{"instance_id"}`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ScopeInfo {
     /// Programs by name.
     pub programs: IndexMap<String, ProgramInfo>,
     /// Task instance ids by task name.
+    #[serde(serialize_with = "tasks_json")]
     pub tasks: IndexMap<String, u32>,
     /// I/O modules by name.
     pub modules: IndexMap<String, ModuleInfo>,
@@ -487,6 +488,17 @@ impl Serialize for ModuleInfo {
     }
 }
 
+/// [`tasks_json`] of a known `tasks` (the field is skipped when None).
+pub(crate) fn some_tasks_json<S: Serializer>(
+    tasks: &Option<IndexMap<String, u32>>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match tasks {
+        Some(tasks) => tasks_json(tasks, s),
+        None => s.serialize_none(),
+    }
+}
+
 /// Task instance ids by name as `{name: {"instance_id": id}}`.
 pub(crate) fn tasks_json<S: Serializer>(
     tasks: &IndexMap<String, u32>,
@@ -497,22 +509,6 @@ pub(crate) fn tasks_json<S: Serializer>(
             .iter()
             .map(|(name, id)| (name, IndexMap::from([("instance_id", *id)]))),
     )
-}
-
-impl Serialize for ScopeInfo {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        struct Tasks<'a>(&'a IndexMap<String, u32>);
-        impl Serialize for Tasks<'_> {
-            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                tasks_json(self.0, s)
-            }
-        }
-        let mut m = s.serialize_map(Some(3))?;
-        m.serialize_entry("programs", &self.programs)?;
-        m.serialize_entry("tasks", &Tasks(&self.tasks))?;
-        m.serialize_entry("modules", &self.modules)?;
-        m.end()
-    }
 }
 
 /// The user tags of a scope's symbol list as (tag name, symbol), recording its programs, routines, tasks and

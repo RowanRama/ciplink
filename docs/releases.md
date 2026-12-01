@@ -11,21 +11,23 @@
   C `ciplink_s7_new` / `ciplink_s7_pdu_size`, C++ `ciplink::S7`, C# `S7Driver`, tag server `protocol = "s7"` with
   `[plc.X.s7.tags]`, and a classic S7 simulator (`"s7"` configs). Tested against the simulator only. See
   [Siemens S7 (classic S7comm)](s7.md).
-
-- :recycle: Rust: the core no longer builds Python objects. `PyObj` and `LogixDriver::tags_py`, `data_types_py`,
-  `tag_list_py` and `get_tag_info_py` are gone: the tag model (`TagDef`, `DataType`, `MemberInfo`,
-  `TagDefinition`) implements serde, and `WithProbes::new(&tags, &driver.aoi_probes())` adds the AOI probes. Python
-  and C return the same dicts and JSON as before.
-- :recycle: Rust: `LogixDriver::info()` returns a typed `ControllerInfo` (identity, keyswitch, program name,
-  programs, tasks, modules) in place of `info_py()`; Python's `plc.info` is the same dict as before. C:
-  `ciplink_info`'s `status` is now `{"$bytes": "<hex>"}` like `ciplink_get_plc_info`'s (it was a list of the two
-  bytes).
+- :boom: Rust: the core no longer builds Python objects. `PyObj` and `LogixDriver::tags_py`, `data_types_py`,
+  `tag_list_py`, `get_tag_info_py` and `info_py` are gone: the tag model (`TagDef`, `DataType`, `MemberInfo`,
+  `TagDefinition`) implements serde, and `WithProbes::new(&defs.tags, &defs.probes)` (with
+  `defs = driver.definitions()`) adds the AOI probes. `LogixDriver::info()` returns a typed `ControllerInfo`
+  (identity, keyswitch, program name, programs, tasks, modules). Python and C return the same dicts and JSON as
+  before.
+- :boom: Rust: `Error::Comm` is now a struct variant (`Error::Comm { kind, message }`), `Error::comm` takes the
+  kind first, and `TagError` has a new public field `comm` (struct literals need it, or use `TagError::new` /
+  `TagError::comm`).
+- :boom: C: `ciplink_info`'s `status` is now `{"$bytes": "<hex>"}` like `ciplink_get_plc_info`'s (it was a list of
+  the two bytes).
 - :sparkles: communication failures say what failed: a `CommKind` (`connect`, `refused`, `dns`, `timeout`, `lost`,
   `not_connected`, `reconnecting`, `closed`, `tls`, `protocol`, `queue_full`, `deadline`, `internal`, `other`) on
-  Python `CommError.comm_kind`, Rust `Error::Comm { kind, .. }` and `TagError::comm`, the `comm` key of C tag
-  errors and connection events, C++ `TagError::comm` and `ConnectionEvent::comm`, C# `Tag.CommKind` and
-  `ConnectionEventArgs.CommKind`. Messages are unchanged. Rust: `Error::Comm` is now a struct variant and
-  `Error::comm` takes the kind first. See [Errors](errors.md#communication-failure-kinds).
+  Python `CommError.comm_kind`, `TagError.comm` and `ConnectionEvent.comm`, Rust `Error::Comm { kind, .. }` and
+  `TagError::comm`, the `comm` key of C tag errors and connection events, C++ `TagError::comm` and
+  `ConnectionEvent::comm`, C# `Tag.CommKind` and `ConnectionEventArgs.CommKind`. Messages are unchanged. See
+  [Errors](errors.md#communication-failure-kinds).
 - :recycle: Rust: the public value, result, error, session, option, identity, S7comm-plus and Modbus types implement
   serde, and the C ABI and the tag server's session stats produce their JSON from them (one codec). The C JSON is
   unchanged except that floats are formatted by `serde_json` (`1e100` is now `1e+100`, the same number).

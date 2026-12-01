@@ -305,11 +305,6 @@ fn to_json(v: &impl serde::Serialize) -> String {
     serde_json::to_string(v).unwrap_or_default()
 }
 
-/// A value as JSON text (see the crate docs for the forms).
-fn value_json(v: &Value, out: &mut String) {
-    out.push_str(&to_json(v));
-}
-
 /// A write value from JSON.
 fn json_value(j: &Json) -> FfiResult<Value> {
     <Value as serde::Deserialize>::deserialize(j).map_err(|e| FfiError::Invalid(e.to_string()))
@@ -328,14 +323,6 @@ fn parse_hex(hex: &str) -> FfiResult<Vec<u8>> {
                 .ok_or_else(bad)
         })
         .collect()
-}
-
-fn result_json(r: &TagResult, out: &mut String) {
-    out.push_str(&to_json(r));
-}
-
-fn results_json(results: &[TagResult]) -> String {
-    to_json(&results)
 }
 
 // ------------------------------------------------------------------------------------------------ options
@@ -749,7 +736,7 @@ pub unsafe extern "C" fn ciplink_read(
             Driver::S7Plus(d) => d.read(&names)?,
             Driver::S7(d) => d.read(&names)?,
         };
-        put_string(out_json, results_json(&results))
+        put_string(out_json, to_json(&results))
     })
 }
 
@@ -776,7 +763,7 @@ pub unsafe extern "C" fn ciplink_write(
             Driver::S7Plus(d) => d.write(&pairs)?,
             Driver::S7(d) => d.write(&pairs)?,
         };
-        put_string(out_json, results_json(&results))
+        put_string(out_json, to_json(&results))
     })
 }
 
@@ -827,10 +814,10 @@ pub unsafe extern "C" fn ciplink_tags(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::tags(d));
         }
-        let d = logix(h, "tags")?;
+        let defs = logix(h, "tags")?.definitions();
         put_string(
             out_json,
-            to_json(&WithProbes::new(&d.tags(), &d.aoi_probes())),
+            to_json(&WithProbes::new(&defs.tags, &defs.probes)),
         )
     })
 }
@@ -838,7 +825,7 @@ pub unsafe extern "C" fn ciplink_tags(
 /// Uploads the tag list of `program` (NULL for controller tags, `"*"` for all, else a program name) as a JSON
 /// array of tag dicts (Logix `get_tag_list`). With `cache` the result replaces the cached definitions
 /// ([`ciplink_tags`]); `tag_namespace_filter` (NULL or `""` for none) keeps only the tags whose name, without
-/// `Program:X.`, starts with it.
+/// `Program:X.`, starts with it. The `aoi` entries are the probes as of just after the upload.
 ///
 /// # Safety
 /// `program` and `tag_namespace_filter` are NULL or NUL-terminated strings; `out_json` is writable.
@@ -866,7 +853,8 @@ pub unsafe extern "C" fn ciplink_tag_list(
     })
 }
 
-/// The definition of a tag or member (Logix `get_tag_info`) as a JSON object.
+/// The definition of a tag or member (Logix `get_tag_info`) as a JSON object, with the AOI probes as of just
+/// after the call (an `aoi` entry is missing if the definitions were replaced in between).
 ///
 /// # Safety
 /// `tag_name` is a NUL-terminated string; `out_json` is writable.
@@ -902,10 +890,10 @@ pub unsafe extern "C" fn ciplink_data_types(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::data_types(d));
         }
-        let d = logix(h, "data_types")?;
+        let defs = logix(h, "data_types")?.definitions();
         put_string(
             out_json,
-            to_json(&WithProbes::new(&d.data_types(), &d.aoi_probes())),
+            to_json(&WithProbes::new(&defs.data_types, &defs.probes)),
         )
     })
 }
@@ -944,7 +932,7 @@ pub unsafe extern "C" fn ciplink_get_plc_time(
         check_out(out_json)?;
         let r = logix(h, "get_plc_time")?.get_plc_time()?;
         let mut out = String::new();
-        result_json(&r, &mut out);
+        out.push_str(&to_json(&r));
         put_string(out_json, out)
     })
 }
@@ -965,7 +953,7 @@ pub unsafe extern "C" fn ciplink_set_plc_time(
         let us = u64::try_from(microseconds).ok();
         let r = logix(h, "set_plc_time")?.set_plc_time(us)?;
         let mut out = String::new();
-        result_json(&r, &mut out);
+        out.push_str(&to_json(&r));
         put_string(out_json, out)
     })
 }
@@ -1019,7 +1007,7 @@ pub unsafe extern "C" fn ciplink_generic_message(
             Driver::S7(_) => return Err(FfiError::Unsupported("generic_message")),
         };
         let mut out = String::new();
-        result_json(&reply.tag, &mut out);
+        out.push_str(&to_json(&reply.tag));
         put_string(out_json, out)
     })
 }
@@ -1126,14 +1114,6 @@ pub unsafe extern "C" fn ciplink_send_unconnected(
 }
 
 // ------------------------------------------------------------------------------------------------ controller info
-
-fn value_string(v: &Value) -> String {
-    to_json(v)
-}
-
-fn tag_result_string(r: &TagResult) -> String {
-    to_json(r)
-}
 
 /// Reads the controller program name (Logix `get_plc_name`) as a JSON string.
 ///
@@ -1292,7 +1272,7 @@ pub unsafe extern "C" fn ciplink_get_tag_descriptions(
         let encoding = text_encoding(opt_str(encoding, "encoding")?)?;
         let results =
             logix(h, "get_tag_descriptions")?.get_tag_descriptions(&names, language, encoding)?;
-        put_string(out_json, results_json(&results))
+        put_string(out_json, to_json(&results))
     })
 }
 
@@ -1332,7 +1312,7 @@ pub unsafe extern "C" fn ciplink_authenticate_metadata(
             }
         };
         let r = d.authenticate_metadata(credentials.as_ref());
-        put_string(out_json, tag_result_string(&r))
+        put_string(out_json, to_json(&r))
     })
 }
 
@@ -1380,7 +1360,7 @@ pub unsafe extern "C" fn ciplink_slc_datalog_queue(
                 out.push(',');
             }
             match v {
-                Some(v) => value_json(v, &mut out),
+                Some(v) => out.push_str(&to_json(v)),
                 None => out.push_str("null"),
             }
         }
@@ -1441,7 +1421,7 @@ fn node_json(n: &Node) -> FfiResult<Json> {
         None => Json::Null,
     };
     let app = match &n.app {
-        Some(app) => parse_json(&value_string(&app.to_value()), "app")?,
+        Some(app) => serde_json::to_value(app.to_value()).unwrap_or_default(),
         None => Json::Null,
     };
     Ok(serde_json::json!({
@@ -1525,7 +1505,7 @@ pub unsafe extern "C" fn ciplink_get_app(
             Driver::S7(_) => return Err(FfiError::Unsupported("get_app")),
         };
         let json = match app {
-            Some(app) => value_string(&app.to_value()),
+            Some(app) => to_json(&app.to_value()),
             None => "null".to_owned(),
         };
         put_string(out_json, json)
@@ -1794,7 +1774,7 @@ pub unsafe extern "C" fn ciplink_trend_read(
                 "{{\"timestamp_us\":{},\"elapsed_us\":{},\"values\":",
                 s.timestamp_us, s.elapsed_us
             );
-            value_json(&Value::Array(s.values.clone()), &mut out);
+            out.push_str(&to_json(&s.values));
             out.push('}');
         }
         out.push(']');
