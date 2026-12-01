@@ -46,7 +46,7 @@ typedef enum CiplinkConnectionState {
 // the calling thread: [`ciplink_last_error`](super::ciplink_last_error) with NULL.
 typedef struct CiplinkAdapter CiplinkAdapter;
 
-// A driver handle: a Logix, SLC, plain CIP, Modbus or S7comm-plus driver.
+// A driver handle: a Logix, SLC, plain CIP, Modbus, S7comm-plus or classic S7 driver.
 typedef struct CiplinkDriver CiplinkDriver;
 
 // A read or write queued by [`ciplink_read_async`] or [`ciplink_write_async`]: poll it with
@@ -760,6 +760,36 @@ enum CiplinkStatus ciplink_modbus_send_pdu(const struct CiplinkDriver *handle,
                                            size_t len,
                                            uint8_t **out,
                                            size_t *out_len);
+
+// Creates a classic S7comm driver (ISO-on-TCP) for a Siemens S7-300 / S7-400, or an S7-1200 / S7-1500 with
+// PUT/GET access enabled, at `path` (`host` or `host:port`, default port 102). Not connected until
+// [`ciplink_open`]; a CPU refusing the COTP connection (a wrong rack or slot) is a [`CiplinkStatus::Comm`] error
+// there.
+//
+// `options_json` may be NULL or `{}`; keys (all optional): `socket_timeout` (seconds, default 5), `rack` (0),
+// `slot` (1; 2 on an S7-300), `connection_type` (1 PG, 2 OP, 3 S7 basic; default 1), `local_tsap` (0x0100 =
+// 256), `remote_tsap` (instead of the one made of connection type, rack and slot; default null), `pdu_size`
+// (asked for in setup communication, default 960), `max_items` (most items per request, default 20), and
+// `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive` (default 30), `max_queue`, `request_deadline`,
+// `hex_dump` as [`ciplink_logix_new`].
+//
+// Tag names are absolute addresses: `DB1.DBX0.0`, `DB1.DBW2:INT`, `DB1.DBD4:REAL{10}`, `MW10`, `I0.1`, `Q1.0`,
+// `DB2.DBB0:STRING[20]`, `T5`, `C3`. Besides the session calls (read, write, async, subscribe, connection
+// events, socket timeout) [`ciplink_get_plc_info`] and [`ciplink_info`] give the CPU identity `{"order_number",
+// "firmware", "module_type", "module_name", "station_name", "serial_number" (each str|null), "pdu_size": int}`;
+// the CIP-only and symbol calls return [`CiplinkStatus::Unsupported`].
+//
+// # Safety
+// As [`ciplink_logix_new`].
+enum CiplinkStatus ciplink_s7_new(const char *path,
+                                  const char *options_json,
+                                  struct CiplinkDriver **out);
+
+// The PDU size setup communication negotiated in `*out_size`, 0 before the first open. No I/O.
+//
+// # Safety
+// `handle` is NULL or a live handle; `out_size` is writable.
+enum CiplinkStatus ciplink_s7_pdu_size(const struct CiplinkDriver *handle, uint16_t *out_size);
 
 // Creates an S7comm-plus driver for a Siemens S7-1500 / S7-1200 CPU with secure PG/HMI communication (TLS,
 // firmware 2.9 and later) at `path` (`host` or `host:port`, default port 102). Not connected until

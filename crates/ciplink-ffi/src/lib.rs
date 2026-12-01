@@ -55,6 +55,7 @@ use ciplink_core::logix::metadata::TextEncoding;
 use ciplink_core::logix::trend::{Trend, TrendOptions};
 use ciplink_core::logix::types::WithProbes;
 use ciplink_core::modbus::ModbusDriver;
+use ciplink_core::s7::S7Driver;
 use ciplink_core::s7plus::S7PlusDriver;
 use ciplink_core::slc::driver::SlcDriver;
 use ciplink_core::transport::tcp_connector;
@@ -95,7 +96,7 @@ pub enum CiplinkStatus {
     Timeout = 8,
 }
 
-/// A driver handle: a Logix, SLC, plain CIP, Modbus or S7comm-plus driver.
+/// A driver handle: a Logix, SLC, plain CIP, Modbus, S7comm-plus or classic S7 driver.
 pub struct CiplinkDriver {
     driver: Driver,
     last_error: Mutex<Option<String>>,
@@ -107,6 +108,7 @@ enum Driver {
     Cip(CipDriver),
     Modbus(Box<ModbusDriver>),
     S7Plus(Box<S7PlusDriver>),
+    S7(Box<S7Driver>),
 }
 
 /// A generic CIP message (like a Logix MSG instruction).
@@ -525,6 +527,7 @@ pub unsafe extern "C" fn ciplink_driver_free(handle: *mut CiplinkDriver) {
             Driver::Cip(d) => d.close(),
             Driver::Modbus(d) => d.close(),
             Driver::S7Plus(d) => d.close(),
+            Driver::S7(d) => d.close(),
         };
     });
 }
@@ -543,6 +546,7 @@ pub unsafe extern "C" fn ciplink_open(handle: *const CiplinkDriver) -> CiplinkSt
             Driver::Cip(d) => d.open()?,
             Driver::Modbus(d) => d.open()?,
             Driver::S7Plus(d) => d.open()?,
+            Driver::S7(d) => d.open()?,
         };
         if ok {
             Ok(())
@@ -567,6 +571,7 @@ pub unsafe extern "C" fn ciplink_close(handle: *const CiplinkDriver) -> CiplinkS
             Driver::Cip(d) => d.close()?,
             Driver::Modbus(d) => d.close()?,
             Driver::S7Plus(d) => d.close()?,
+            Driver::S7(d) => d.close()?,
         }
         Ok(())
     })
@@ -588,6 +593,7 @@ pub unsafe extern "C" fn ciplink_connected(handle: *const CiplinkDriver) -> bool
         Driver::Cip(d) => d.connected(),
         Driver::Modbus(d) => d.connected(),
         Driver::S7Plus(d) => d.connected(),
+        Driver::S7(d) => d.connected(),
     }))
     .unwrap_or(false)
 }
@@ -613,6 +619,7 @@ pub unsafe extern "C" fn ciplink_connection_size(
             Driver::Cip(d) => d.connection_size(),
             Driver::Modbus(_) => return Err(FfiError::Unsupported("connection_size")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("connection_size")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("connection_size")),
         };
         // SAFETY: not NULL and the caller passes a writable u16.
         unsafe { *out_size = size };
@@ -643,6 +650,7 @@ pub unsafe extern "C" fn ciplink_set_connection_size(
             Driver::Cip(d) => d.set_connection_size(size)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("set_connection_size")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("set_connection_size")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("set_connection_size")),
         }
         Ok(())
     })
@@ -667,6 +675,7 @@ pub unsafe extern "C" fn ciplink_socket_timeout(
             Driver::Cip(d) => d.socket_timeout(),
             Driver::Modbus(d) => Some(d.socket_timeout()),
             Driver::S7Plus(d) => d.socket_timeout(),
+            Driver::S7(d) => Some(d.socket_timeout()),
         };
         // SAFETY: not NULL and the caller passes a writable double.
         unsafe { *out_seconds = t.map_or(-1.0, |t| t.as_secs_f64()) };
@@ -705,6 +714,11 @@ pub unsafe extern "C" fn ciplink_set_socket_timeout(
                 )
             })?)?,
             Driver::S7Plus(d) => d.set_socket_timeout(timeout)?,
+            Driver::S7(d) => d.set_socket_timeout(timeout.ok_or_else(|| {
+                FfiError::Invalid(
+                    "an S7 driver cannot block forever: socket_timeout must be positive".into(),
+                )
+            })?)?,
         }
         Ok(())
     })
@@ -733,6 +747,7 @@ pub unsafe extern "C" fn ciplink_read(
             Driver::Cip(_) => return Err(FfiError::Unsupported("read")),
             Driver::Modbus(d) => d.read(&names)?,
             Driver::S7Plus(d) => d.read(&names)?,
+            Driver::S7(d) => d.read(&names)?,
         };
         put_string(out_json, results_json(&results))
     })
@@ -759,6 +774,7 @@ pub unsafe extern "C" fn ciplink_write(
             Driver::Cip(_) => return Err(FfiError::Unsupported("write")),
             Driver::Modbus(d) => d.write(&pairs)?,
             Driver::S7Plus(d) => d.write(&pairs)?,
+            Driver::S7(d) => d.write(&pairs)?,
         };
         put_string(out_json, results_json(&results))
     })
@@ -908,6 +924,9 @@ pub unsafe extern "C" fn ciplink_info(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::plc_info(d, true)?);
         }
+        if let Driver::S7(d) = &h.driver {
+            return put_string(out_json, to_json(&d.cpu_info()?));
+        }
         put_string(out_json, to_json(&logix(h, "info")?.info()))
     })
 }
@@ -997,6 +1016,7 @@ pub unsafe extern "C" fn ciplink_generic_message(
             Driver::Cip(d) => d.generic_message(&msg)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("generic_message")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("generic_message")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("generic_message")),
         };
         let mut out = String::new();
         result_json(&reply.tag, &mut out);
@@ -1043,6 +1063,7 @@ fn raw_send(
             Driver::Cip(d) => d,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("raw CIP send")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("raw CIP send")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("raw CIP send")),
         };
         let reply = match kind {
             Raw::Connected => cip.send_connected_raw(message)?,
@@ -1147,6 +1168,9 @@ pub unsafe extern "C" fn ciplink_get_plc_info(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::plc_info(d, false)?);
         }
+        if let Driver::S7(d) = &h.driver {
+            return put_string(out_json, to_json(&d.cpu_info()?));
+        }
         put_string(
             out_json,
             to_json(&logix(h, "get_plc_info")?.get_plc_info()?),
@@ -1172,6 +1196,7 @@ pub unsafe extern "C" fn ciplink_get_module_info(
             Driver::Cip(d) => d.get_module_info(slot)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("get_module_info")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("get_module_info")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("get_module_info")),
         };
         put_string(out_json, to_json(&id))
     })
@@ -1468,6 +1493,7 @@ pub unsafe extern "C" fn ciplink_get_identity(
             Driver::Cip(d) => d.identity_at(route)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("get_identity")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("get_identity")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("get_identity")),
         };
         put_string(out_json, to_json(&id))
     })
@@ -1496,6 +1522,7 @@ pub unsafe extern "C" fn ciplink_get_app(
             Driver::Cip(d) => d.app_at(route)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("get_app")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("get_app")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("get_app")),
         };
         let json = match app {
             Some(app) => value_string(&app.to_value()),
@@ -1527,6 +1554,7 @@ pub unsafe extern "C" fn ciplink_get_ports(
             Driver::Cip(d) => d.ports_at(route)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("get_ports")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("get_ports")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("get_ports")),
         };
         put_string(
             out_json,
@@ -1564,6 +1592,7 @@ pub unsafe extern "C" fn ciplink_browse_port(
             Driver::Cip(d) => d.browse_port(route, port, nodes, workers)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("browse_port")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("browse_port")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("browse_port")),
         };
         let found = found.iter().map(node_json).collect::<FfiResult<Vec<_>>>()?;
         put_string(out_json, Json::Array(found).to_string())
@@ -1609,6 +1638,7 @@ pub unsafe extern "C" fn ciplink_scan_port(
             Driver::Cip(d) => d.scan_port(route, port, nodes, workers, &mut found)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("scan_port")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("scan_port")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("scan_port")),
         }
         failed.map_or(Ok(()), Err)
     })
@@ -1946,7 +1976,9 @@ mod adapter;
 pub use adapter::CiplinkAdapter;
 
 mod modbus;
+mod s7;
 mod s7plus;
+pub use s7::{ciplink_s7_new, ciplink_s7_pdu_size};
 pub use s7plus::{ciplink_s7plus_fingerprint, ciplink_s7plus_new, ciplink_s7plus_refresh_tags};
 
 mod session;
