@@ -33,7 +33,8 @@ class OpcUaDriver(_Session):
 
     ``reconnect``, ``keep_alive``, ``max_queue``, ``request_deadline``, ``hex_dump``, :meth:`stats`,
     :meth:`read_async`, :meth:`write_async`, :meth:`subscribe` and :meth:`on_connection` are those of
-    :class:`~ciplink.LogixDriver`.
+    :class:`~ciplink.LogixDriver`; ``hex_dump`` has no effect (the library does not expose its frames) and the
+    byte counts of :meth:`stats` stay 0.
 
     :param url: ``opc.tcp://host:port/path`` (port 4840 by default)
     :param security_policy: ``"None"``, ``"Basic256Sha256"``, ``"Aes128_Sha256_RsaOaep"`` or ``"Aes256_Sha256_RsaPss"``
@@ -42,9 +43,10 @@ class OpcUaDriver(_Session):
     :param password: its password
     :param certificate_path: the client certificate (DER or PEM), absolute or relative to ``pki_dir``; None makes a
                              self-signed one there on first use (when the policy is not None)
-    :param private_key_path: its private key (PEM)
+    :param private_key_path: its private key (PEM); set both or neither
     :param pki_dir: the PKI directory (own certificate, ``trusted/`` and ``rejected/`` server certificates); None is
-                    ``ciplink-opcua-pki`` in the temporary directory
+                    per user: ``ciplink/opcua-pki`` in ``%LOCALAPPDATA%`` on Windows, else in ``$XDG_DATA_HOME``
+                    (or ``~/.local/share``)
     :param trust_server_certs: accept any server certificate (else it must be in ``pki_dir/trusted``)
     :param timeout: seconds to wait for each request
     :param reconnect: reconnect in the background when the link is lost

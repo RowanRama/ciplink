@@ -10,7 +10,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -33,8 +33,8 @@ use tokio::sync::{oneshot, watch};
 use super::values::{self, builtin, comm_error, decode, encode, status_error, status_text};
 use crate::cip::TagResult;
 use crate::session::{
-    ConnectionCallback, ConnectionState, Handle, Protocol, Session as Core, SessionOptions,
-    SessionStats, SubShared, SubscribeOptions, Subscription, Traffic,
+    ConnectionCallback, ConnectionState, Handle, LinkWatch, Protocol, Session as Core,
+    SessionOptions, SessionStats, SubShared, SubscribeOptions, Subscription, Traffic,
 };
 use crate::{CommKind, Error, ErrorKind, Result, TagError, Value};
 
@@ -46,6 +46,9 @@ const REOPEN_WAIT: Duration = Duration::from_secs(1);
 const TYPES_CAP: usize = 100_000;
 /// Missed notification messages asked for again at most, after a lost connection.
 const MAX_REPUBLISH: u32 = 100;
+/// How long the server keeps a subscription without a client at least (its lifetime): an outage shorter than
+/// this loses no subscription.
+const SUB_LIFETIME: Duration = Duration::from_secs(60);
 
 /// The security policy of the endpoint. JSON: its OPC UA name (`"None"`, `"Basic256Sha256"`,
 /// `"Aes128_Sha256_RsaOaep"`, `"Aes256_Sha256_RsaPss"`).
@@ -178,11 +181,12 @@ pub struct OpcUaOptions {
     /// The client's application instance certificate (DER or PEM), absolute or relative to `pki_dir`. None (the
     /// default) creates a self-signed one in `pki_dir` on first use.
     pub certificate_path: Option<PathBuf>,
-    /// The private key (PEM) of `certificate_path`.
+    /// The private key (PEM) of `certificate_path`; set both or neither.
     pub private_key_path: Option<PathBuf>,
     /// The PKI directory: the client's own certificate and key (`own/`, `private/`) and the trusted and rejected
-    /// server certificates (`trusted/`, `rejected/`). None (the default) is `ciplink-opcua-pki` in the system
-    /// temporary directory; set it to keep the client certificate a server was told to trust.
+    /// server certificates (`trusted/`, `rejected/`). None (the default) is a per-user directory:
+    /// `%LOCALAPPDATA%\ciplink\opcua-pki` on Windows, `$XDG_DATA_HOME/ciplink/opcua-pki` (else
+    /// `~/.local/share/ciplink/opcua-pki`) elsewhere.
     pub pki_dir: Option<PathBuf>,
     /// Accept any server certificate (and remember it in `trusted/`). False requires the server certificate to be
     /// in `pki_dir/trusted` and valid (time, host name, application URI). Default true.
@@ -357,6 +361,103 @@ async fn resolve(session: &Session, tag: &str) -> std::result::Result<NodeId, Ta
     tag.parse().map_err(|_| bad())
 }
 
+/// Resolves every tag: the nodes (with the tag's index) and the tags that failed.
+async fn resolve_all(
+    session: &Session,
+    tags: &[String],
+) -> (Vec<(usize, NodeId)>, Vec<(usize, TagResult)>) {
+    let mut nodes = Vec::new();
+    let mut failures = Vec::new();
+    for (i, tag) in tags.iter().enumerate() {
+        match resolve(session, tag).await {
+            Ok(node) => nodes.push((i, node)),
+            Err(e) => failures.push((i, failed(tag, e))),
+        }
+    }
+    (nodes, failures)
+}
+
+/// Reads in requests of at most `max` nodes (the server's MaxNodesPerRead; 0: no limit).
+async fn read_all(
+    session: &Session,
+    request: &[ReadValueId],
+    max: usize,
+) -> Result<Vec<DataValue>> {
+    let mut values = Vec::with_capacity(request.len());
+    for chunk in request.chunks(if max == 0 { request.len().max(1) } else { max }) {
+        let part = session
+            .read(chunk, TimestampsToReturn::Neither, 0.0)
+            .await
+            .map_err(|e| comm_error(&e))?;
+        values.extend(part);
+    }
+    Ok(values)
+}
+
+/// Reads the Value attribute of every tag: a result per tag that resolved and got a value, with its index.
+async fn read_values(
+    session: &Session,
+    tags: &[String],
+    max: usize,
+) -> Result<Vec<(usize, TagResult)>> {
+    let (nodes, mut items) = resolve_all(session, tags).await;
+    if !nodes.is_empty() {
+        let request: Vec<ReadValueId> = nodes
+            .iter()
+            .map(|(_, n)| read_id(n, AttributeId::Value))
+            .collect();
+        let values = read_all(session, &request, max).await?;
+        for ((i, _), dv) in nodes.iter().zip(values) {
+            items.push((*i, result_of(&tags[*i], &dv)));
+        }
+    }
+    Ok(items)
+}
+
+/// One result per tag in order; a tag the server gave no result for is a protocol error.
+fn in_order(tags: &[String], items: Vec<(usize, TagResult)>) -> Vec<TagResult> {
+    let mut results: Vec<Option<TagResult>> = vec![None; tags.len()];
+    for (i, r) in items {
+        results[i] = Some(r);
+    }
+    results
+        .into_iter()
+        .zip(tags)
+        .map(|(r, tag)| {
+            r.unwrap_or_else(|| {
+                failed(
+                    tag,
+                    TagError::comm(CommKind::Protocol, "no result for the node"),
+                )
+            })
+        })
+        .collect()
+}
+
+/// The default PKI directory: per user, so no other user can read the client key or plant trusted servers.
+fn default_pki_dir() -> PathBuf {
+    let env = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let base = if cfg!(windows) {
+        env("LOCALAPPDATA")
+    } else {
+        env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local").join("share")))
+    };
+    match base {
+        Some(base) => base.join("ciplink").join("opcua-pki"),
+        None => {
+            let user = env("USERNAME")
+                .or_else(|| env("USER"))
+                .map(|u| u.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            std::env::temp_dir().join(format!("ciplink-opcua-pki-{user}"))
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ the link
 
 /// What the event loop's watcher shares with the protocol state.
@@ -368,15 +469,26 @@ struct LinkState {
     ended: AtomicBool,
     /// Why the link is down.
     cause: Mutex<Option<Error>>,
+    /// The server's MaxNodesPerRead and MaxNodesPerWrite (0: no limit).
+    max_read: AtomicUsize,
+    max_write: AtomicUsize,
+    /// Tells the session core about a loss while nothing is queued.
+    watch: Option<LinkWatch>,
+    /// Held while subscriptions are moved, made again or deleted.
+    subs_turn: tokio::sync::Mutex<()>,
 }
 
 impl LinkState {
-    fn new(up: Arc<AtomicBool>) -> Self {
+    fn new(up: Arc<AtomicBool>, watch: Option<LinkWatch>) -> Self {
         LinkState {
             up,
             up_tx: watch::Sender::new(false),
             ended: AtomicBool::new(false),
             cause: Mutex::new(None),
+            max_read: AtomicUsize::new(0),
+            max_write: AtomicUsize::new(0),
+            watch,
+            subs_turn: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -391,7 +503,18 @@ impl LinkState {
 
     fn down(&self, error: Error) {
         self.set_up(false);
-        *lock(&self.cause) = Some(error);
+        *lock(&self.cause) = Some(error.clone());
+        if let Some(watch) = &self.watch {
+            watch.lost(error);
+        }
+    }
+
+    fn max_read(&self) -> usize {
+        self.max_read.load(Ordering::SeqCst)
+    }
+
+    fn max_write(&self) -> usize {
+        self.max_write.load(Ordering::SeqCst)
     }
 
     fn cause(&self) -> Error {
@@ -410,7 +533,6 @@ struct Link {
 /// A subscription the driver pushes data changes to (OPC UA monitored items).
 struct PushSub {
     shared: Arc<SubShared>,
-    interval: Duration,
     /// The OPC UA subscription id on the current session.
     id: Mutex<Option<u32>>,
     /// Per tag, the sequence number of the notification message its value last came from.
@@ -511,38 +633,54 @@ fn fail_subs(subs: &Subs, error: &Error) {
     }
 }
 
-/// After a reconnect: restarts publishing (the library's new publish loop waits for a trigger after a
-/// reactivation) and reads every subscribed node once, so the subscriptions report good values again (a
-/// reactivated session only reports what changes).
-async fn refresh(session: Arc<Session>, subs: Subs) {
+/// After a reconnect (a reactivated session or a new one): moves the subscriptions to the session, makes again
+/// the ones the server no longer has (a new id each), restarts publishing (the library's new publish loop waits
+/// for a trigger after a reactivation) and reads every subscribed node once, so the subscriptions report good
+/// values again (a moved subscription only reports what changes).
+async fn refresh(session: Arc<Session>, state: Arc<LinkState>, subs: Subs) {
+    let _turn = state.subs_turn.lock().await;
     session.trigger_publish_now();
+    // closed ones too (not deleted yet): prune must not delete an id the server has given another one since
+    let known: Vec<(Arc<PushSub>, u32)> = lock(&subs)
+        .iter()
+        .filter_map(|s| lock(&s.id).map(|id| (Arc::clone(s), id)))
+        .collect();
+    if !known.is_empty() {
+        let ids: Vec<u32> = known.iter().map(|(_, id)| *id).collect();
+        let moved = session
+            .transfer_subscriptions(&ids, true)
+            .await
+            .unwrap_or_default();
+        let gone: Vec<&(Arc<PushSub>, u32)> = known
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !moved.get(*i).is_some_and(|r| r.status_code.is_good()))
+            .map(|(_, k)| k)
+            .collect();
+        if !gone.is_empty() {
+            // forget them (on the server if it has them, and in the library) before any is made again: the
+            // server may give a new one the same id
+            let ids: Vec<u32> = gone.iter().map(|(_, id)| *id).collect();
+            log::info!("ciplink opcua: subscriptions {ids:?} are gone; making them again");
+            let _ = session.delete_subscriptions(&ids).await;
+            for (sub, _) in gone {
+                *lock(&sub.id) = None;
+                sub.created.store(false, Ordering::SeqCst);
+            }
+        }
+    }
     for sub in live(&subs) {
         if !sub.created.load(Ordering::SeqCst) {
-            // made while the link was down: create it now (the server sends its values)
+            // made while the link was down, or gone from the server: create it (the server sends its values)
             if let Err(e) = create_on(Arc::clone(&session), Arc::clone(&sub)).await {
                 sub.shared.deliver(Err(e));
             }
             continue;
         }
         let before = lock(&sub.applied).clone();
-        let tags = sub.shared.tags();
-        let mut ids = Vec::new();
-        let mut items = Vec::new();
-        for (i, tag) in tags.iter().enumerate() {
-            match resolve(&session, tag).await {
-                Ok(node) => ids.push((i, read_id(&node, AttributeId::Value))),
-                Err(e) => items.push((i, failed(tag, e))),
-            }
-        }
-        let request: Vec<ReadValueId> = ids.iter().map(|(_, r)| r.clone()).collect();
-        if let Ok(values) = session
-            .read(&request, TimestampsToReturn::Neither, 0.0)
-            .await
-        {
-            for ((i, _), dv) in ids.iter().zip(values) {
-                items.push((*i, result_of(&tags[*i], &dv)));
-            }
-        }
+        let Ok(mut items) = read_values(&session, sub.shared.tags(), state.max_read()).await else {
+            continue;
+        };
         // a notification that came during the read is newer
         let applied = lock(&sub.applied);
         items.retain(|(i, _)| applied.get(*i) == before.get(*i));
@@ -566,14 +704,7 @@ async fn create_on(session: Arc<Session>, sub: Arc<PushSub>) -> Result<()> {
 
 async fn create_now(session: &Arc<Session>, sub: &Arc<PushSub>) -> Result<()> {
     let tags = sub.shared.tags().to_vec();
-    let mut nodes = Vec::new();
-    let mut errors = Vec::new();
-    for (i, tag) in tags.iter().enumerate() {
-        match resolve(session, tag).await {
-            Ok(node) => nodes.push((i, node)),
-            Err(e) => errors.push((i, failed(tag, e))),
-        }
-    }
+    let (nodes, errors) = resolve_all(session, &tags).await;
     sub.shared.deliver_items(errors);
     lock(&sub.applied).fill(0);
     let callback = Notifier {
@@ -582,21 +713,18 @@ async fn create_now(session: &Arc<Session>, sub: &Arc<PushSub>) -> Result<()> {
         last: 0,
     };
     // a keep-alive message about every second (or every interval, if longer): it also shows messages
-    // lost with a connection; the subscription is kept for 3 of them without a client
-    let millis = sub.interval.as_millis().max(1);
+    // lost with a connection; the server keeps the subscription for SUB_LIFETIME without a client (or what it
+    // allows; at least 3 keep-alives)
+    let interval = sub.shared.interval();
+    let millis = interval.as_millis().max(1);
     let keep_alive = u32::try_from(1000_u128.div_ceil(millis))
         .unwrap_or(1)
         .clamp(1, 1000);
+    let lifetime = u32::try_from(SUB_LIFETIME.as_millis().div_ceil(millis))
+        .unwrap_or(u32::MAX)
+        .max(keep_alive * 3);
     let id = session
-        .create_subscription(
-            sub.interval,
-            keep_alive * 3,
-            keep_alive,
-            0,
-            0,
-            true,
-            callback,
-        )
+        .create_subscription(interval, lifetime, keep_alive, 0, 0, true, callback)
         .await
         .map_err(|e| comm_error(&e))?;
     *lock(&sub.id) = Some(id);
@@ -610,7 +738,7 @@ async fn create_now(session: &Arc<Session>, sub: &Arc<PushSub>) -> Result<()> {
             monitoring_mode: MonitoringMode::Reporting,
             requested_parameters: MonitoringParameters {
                 client_handle: *i as u32 + 1,
-                sampling_interval: sub.interval.as_secs_f64() * 1000.0,
+                sampling_interval: interval.as_secs_f64() * 1000.0,
                 filter: ExtensionObject::null(),
                 queue_size: 1,
                 discard_oldest: true,
@@ -660,7 +788,11 @@ async fn watch_events(
                     }
                     None => {
                         log::info!("ciplink opcua: reconnected ({mode:?})");
-                        tokio::spawn(refresh(Arc::clone(&session), Arc::clone(&subs)));
+                        tokio::spawn(refresh(
+                            Arc::clone(&session),
+                            Arc::clone(&state),
+                            Arc::clone(&subs),
+                        ));
                     }
                 }
             }
@@ -703,18 +835,39 @@ static CLIENT_LOCK: Mutex<()> = Mutex::new(());
 
 // ------------------------------------------------------------------------------------------------ protocol
 
+/// The driver's runtime. Dropped without waiting for its threads: the last owner of the driver state may be
+/// one of them (the link watch).
+struct Rt(Option<Runtime>);
+
+impl std::ops::Deref for Rt {
+    type Target = Runtime;
+
+    fn deref(&self) -> &Runtime {
+        self.0.as_ref().expect("the runtime lives until drop")
+    }
+}
+
+impl Drop for Rt {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
 pub(crate) struct OpcUa {
     url: String,
     options: OpcUaOptions,
     /// The library's reconnect backoff (initial, max); None: reconnecting is off.
     reconnect: Option<(Duration, Duration)>,
-    rt: Runtime,
+    rt: Rt,
     link: Option<Link>,
     subs: Subs,
     /// Built-in type of each written node.
     types: HashMap<NodeId, VariantScalarTypeId>,
     traffic: Arc<Traffic>,
     up: Arc<AtomicBool>,
+    watch: Option<LinkWatch>,
 }
 
 impl OpcUa {
@@ -736,12 +889,13 @@ impl OpcUa {
             reconnect: session
                 .reconnect
                 .then_some((session.reconnect_min, session.reconnect_max)),
-            rt,
+            rt: Rt(Some(rt)),
             link: None,
             subs: Arc::default(),
             types: HashMap::new(),
             traffic: Arc::default(),
             up: Arc::default(),
+            watch: None,
         })
     }
 
@@ -781,6 +935,13 @@ impl OpcUa {
             .ok_or_else(not_connected)
     }
 
+    /// The server's MaxNodesPerRead and MaxNodesPerWrite (0: no limit).
+    fn limits(&self) -> (usize, usize) {
+        self.link
+            .as_ref()
+            .map_or((0, 0), |l| (l.state.max_read(), l.state.max_write()))
+    }
+
     fn identity(&self) -> IdentityToken {
         match &self.options.username {
             Some(user) => IdentityToken::UserName(
@@ -793,10 +954,12 @@ impl OpcUa {
 
     fn connect(&mut self) -> Result<Link> {
         let o = &self.options;
-        let pki = o
-            .pki_dir
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("ciplink-opcua-pki"));
+        if o.certificate_path.is_some() != o.private_key_path.is_some() {
+            return Err(Error::request(
+                "OPC UA: certificate_path and private_key_path go together",
+            ));
+        }
+        let pki = o.pki_dir.clone().unwrap_or_else(default_pki_dir);
         let (initial, max) = self
             .reconnect
             .unwrap_or((Duration::from_millis(100), Duration::from_secs(10)));
@@ -813,6 +976,8 @@ impl OpcUa {
             .session_retry_initial(initial)
             .session_retry_max(max)
             .request_timeout(o.timeout)
+            // the driver moves or makes again the subscriptions itself after a reconnect, to know their ids
+            .recreate_subscriptions(false)
             .ignore_clock_skew(true);
         if let (Some(cert), Some(key)) = (&o.certificate_path, &o.private_key_path) {
             builder = builder.certificate_path(cert).private_key_path(key);
@@ -831,7 +996,7 @@ impl OpcUa {
         )
             .into();
         let identity = self.identity();
-        let state = Arc::new(LinkState::new(Arc::clone(&self.up)));
+        let state = Arc::new(LinkState::new(Arc::clone(&self.up), self.watch.clone()));
         let subs = Arc::clone(&self.subs);
         let timeout = o.timeout;
         let reconnect = self.reconnect.is_some();
@@ -868,11 +1033,31 @@ impl OpcUa {
                 tx,
             ));
             match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(Ok(()))) => Ok(Link {
-                    session,
-                    task,
-                    state: link_state,
-                }),
+                Ok(Ok(Ok(()))) => {
+                    // the server's operation limits (0 or none: no limit)
+                    let limits = [
+                        VariableId::Server_ServerCapabilities_OperationLimits_MaxNodesPerRead,
+                        VariableId::Server_ServerCapabilities_OperationLimits_MaxNodesPerWrite,
+                    ]
+                    .map(|v| read_id(&v.into(), AttributeId::Value));
+                    let values = session
+                        .read(&limits, TimestampsToReturn::Neither, 0.0)
+                        .await
+                        .unwrap_or_default();
+                    for (dv, max) in values
+                        .iter()
+                        .zip([&link_state.max_read, &link_state.max_write])
+                    {
+                        if let Some(Variant::UInt32(n)) = &dv.value {
+                            max.store(*n as usize, Ordering::SeqCst);
+                        }
+                    }
+                    Ok(Link {
+                        session,
+                        task,
+                        state: link_state,
+                    })
+                }
                 other => {
                     task.abort();
                     Err(match other {
@@ -889,21 +1074,32 @@ impl OpcUa {
 
     /// Deletes the subscriptions their owners closed.
     fn prune(&mut self) {
-        let closed: Vec<Arc<PushSub>> = {
-            let mut subs = lock(&self.subs);
-            let (closed, open) = std::mem::take(&mut *subs)
-                .into_iter()
-                .partition(|s| s.shared.is_closed());
-            *subs = open;
-            closed
-        };
-        let ids: Vec<u32> = closed.iter().filter_map(|s| *lock(&s.id)).collect();
-        if let (Some(link), false) = (&self.link, ids.is_empty()) {
-            let session = Arc::clone(&link.session);
-            self.rt.spawn(async move {
-                let _ = session.delete_subscriptions(&ids).await;
-            });
+        if !lock(&self.subs).iter().any(|s| s.shared.is_closed()) {
+            return;
         }
+        let Some(link) = &self.link else {
+            lock(&self.subs).retain(|s| !s.shared.is_closed());
+            return;
+        };
+        let session = Arc::clone(&link.session);
+        let state = Arc::clone(&link.state);
+        let subs = Arc::clone(&self.subs);
+        self.rt.spawn(async move {
+            // not while a reconnect moves or makes again the subscriptions: their ids change
+            let _turn = state.subs_turn.lock().await;
+            let closed: Vec<Arc<PushSub>> = {
+                let mut subs = lock(&subs);
+                let (closed, open) = std::mem::take(&mut *subs)
+                    .into_iter()
+                    .partition(|s| s.shared.is_closed());
+                *subs = open;
+                closed
+            };
+            let ids: Vec<u32> = closed.iter().filter_map(|s| *lock(&s.id)).collect();
+            if !ids.is_empty() {
+                let _ = session.delete_subscriptions(&ids).await;
+            }
+        });
     }
 
     /// Creates `sub` on the server (see [`create_on`]).
@@ -930,38 +1126,11 @@ impl OpcUa {
             return Ok(Vec::new());
         }
         let session = self.session()?;
+        let max = self.limits().0;
         let tags: Vec<String> = tags.iter().map(|t| (*t).to_string()).collect();
         self.run(async move {
-            let mut results: Vec<Option<TagResult>> = vec![None; tags.len()];
-            let mut ids = Vec::new();
-            for (i, tag) in tags.iter().enumerate() {
-                match resolve(&session, tag).await {
-                    Ok(node) => ids.push((i, read_id(&node, AttributeId::Value))),
-                    Err(e) => results[i] = Some(failed(tag, e)),
-                }
-            }
-            if !ids.is_empty() {
-                let request: Vec<ReadValueId> = ids.iter().map(|(_, r)| r.clone()).collect();
-                let values = session
-                    .read(&request, TimestampsToReturn::Neither, 0.0)
-                    .await
-                    .map_err(|e| comm_error(&e))?;
-                for ((i, _), dv) in ids.iter().zip(values) {
-                    results[*i] = Some(result_of(&tags[*i], &dv));
-                }
-            }
-            Ok(results
-                .into_iter()
-                .zip(&tags)
-                .map(|(r, tag)| {
-                    r.unwrap_or_else(|| {
-                        failed(
-                            tag,
-                            TagError::comm(CommKind::Protocol, "no result for the node"),
-                        )
-                    })
-                })
-                .collect())
+            let items = read_values(&session, &tags, max).await?;
+            Ok(in_order(&tags, items))
         })
     }
 
@@ -976,15 +1145,10 @@ impl OpcUa {
             .map(|(t, v)| ((*t).to_string(), v.clone()))
             .collect();
         let known = self.types.clone();
+        let (max_read, max_write) = self.limits();
         let (results, learned, stale) = self.run(async move {
-            let mut results: Vec<Option<TagResult>> = vec![None; items.len()];
-            let mut nodes = Vec::new();
-            for (i, (tag, _)) in items.iter().enumerate() {
-                match resolve(&session, tag).await {
-                    Ok(node) => nodes.push((i, node)),
-                    Err(e) => results[i] = Some(failed(tag, e)),
-                }
-            }
+            let tags: Vec<String> = items.iter().map(|(t, _)| t.clone()).collect();
+            let (nodes, mut results) = resolve_all(&session, &tags).await;
             // the built-in type of each node not written before: its DataType, else its current value's type
             let mut learned = HashMap::new();
             let unknown: Vec<&NodeId> = nodes
@@ -1002,13 +1166,20 @@ impl OpcUa {
                         ]
                     })
                     .collect();
-                let values = session
-                    .read(&request, TimestampsToReturn::Neither, 0.0)
-                    .await
-                    .map_err(|e| comm_error(&e))?;
+                let values = read_all(&session, &request, max_read).await?;
                 for (node, pair) in unknown.iter().zip(values.chunks(2)) {
+                    // BaseDataType (Variant), Structure (ExtensionObject) and the like say nothing: the current
+                    // value's type does
                     let declared = match pair.first().and_then(|dv| dv.value.as_ref()) {
-                        Some(Variant::NodeId(id)) => builtin(id),
+                        Some(Variant::NodeId(id)) => builtin(id).filter(|t| {
+                            !matches!(
+                                t,
+                                VariantScalarTypeId::Variant
+                                    | VariantScalarTypeId::ExtensionObject
+                                    | VariantScalarTypeId::DataValue
+                                    | VariantScalarTypeId::DiagnosticInfo
+                            )
+                        }),
                         _ => None,
                     };
                     let current = pair
@@ -1030,9 +1201,12 @@ impl OpcUa {
                     .copied()
                     .or_else(|| values::natural_type(value))
                 else {
-                    results[*i] = Some(failed(
-                        tag,
-                        TagError::new("the node's data type is unknown", ErrorKind::BadRequest),
+                    results.push((
+                        *i,
+                        failed(
+                            tag,
+                            TagError::new("the node's data type is unknown", ErrorKind::BadRequest),
+                        ),
                     ));
                     continue;
                 };
@@ -1050,17 +1224,26 @@ impl OpcUa {
                         });
                         written.push((*i, data_type));
                     }
-                    Err(e) => {
-                        results[*i] = Some(TagResult {
+                    Err(e) => results.push((
+                        *i,
+                        TagResult {
                             data_type: Some(data_type),
                             ..failed(tag, e)
-                        })
-                    }
+                        },
+                    )),
                 }
             }
             let mut stale = Vec::new();
             if !writes.is_empty() {
-                let statuses = session.write(&writes).await.map_err(|e| comm_error(&e))?;
+                let mut statuses = Vec::with_capacity(writes.len());
+                let size = if max_write == 0 {
+                    writes.len()
+                } else {
+                    max_write
+                };
+                for chunk in writes.chunks(size) {
+                    statuses.extend(session.write(chunk).await.map_err(|e| comm_error(&e))?);
+                }
                 for (((i, data_type), status), write) in
                     written.into_iter().zip(statuses).zip(writes)
                 {
@@ -1073,27 +1256,18 @@ impl OpcUa {
                         // the node's type may have changed: look it up again next time
                         stale.push(write.node_id);
                     }
-                    results[i] = Some(TagResult {
-                        tag: tag.clone(),
-                        value: Some(value.clone()),
-                        data_type: Some(data_type),
-                        error,
-                    });
+                    results.push((
+                        i,
+                        TagResult {
+                            tag: tag.clone(),
+                            value: Some(value.clone()),
+                            data_type: Some(data_type),
+                            error,
+                        },
+                    ));
                 }
             }
-            let results = results
-                .into_iter()
-                .zip(&items)
-                .map(|(r, (tag, _))| {
-                    r.unwrap_or_else(|| {
-                        failed(
-                            tag,
-                            TagError::comm(CommKind::Protocol, "no result for the node"),
-                        )
-                    })
-                })
-                .collect::<Vec<_>>();
-            Ok((results, learned, stale))
+            Ok((in_order(&tags, results), learned, stale))
         })?;
         if self.types.len() + learned.len() > TYPES_CAP {
             self.types.clear();
@@ -1108,6 +1282,7 @@ impl OpcUa {
     fn browse(&mut self, node: &str) -> Result<Vec<OpcUaNode>> {
         self.prune();
         let session = self.session()?;
+        let max_read = self.limits().0;
         let node = node.to_string();
         self.run(async move {
             let id = resolve(&session, &node)
@@ -1212,10 +1387,7 @@ impl OpcUa {
                     ]
                 })
                 .collect();
-            let attributes = session
-                .read(&request, TimestampsToReturn::Neither, 0.0)
-                .await
-                .map_err(|e| comm_error(&e))?;
+            let attributes = read_all(&session, &request, max_read).await?;
             let mut types: Vec<(usize, Option<NodeId>, i32)> = Vec::new();
             for (i, pair) in variables.iter().zip(attributes.chunks(2)) {
                 let data_type = match pair.first().and_then(|dv| dv.value.as_ref()) {
@@ -1239,10 +1411,7 @@ impl OpcUa {
                     .iter()
                     .map(|t| read_id(t, AttributeId::BrowseName))
                     .collect();
-                if let Ok(values) = session
-                    .read(&request, TimestampsToReturn::Neither, 0.0)
-                    .await
-                {
+                if let Ok(values) = read_all(&session, &request, max_read).await {
                     for (t, dv) in others.iter().zip(values) {
                         if let Some(Variant::QualifiedName(q)) = &dv.value {
                             names.insert(t.clone(), q.name.as_ref().to_string());
@@ -1278,12 +1447,15 @@ impl Protocol for OpcUa {
     }
 
     fn open(&mut self) -> Result<bool> {
-        if self
-            .link
-            .as_ref()
-            .is_some_and(|l| !l.state.ended.load(Ordering::SeqCst))
+        if let Some(link) = &self.link
+            && !link.state.ended.load(Ordering::SeqCst)
         {
-            return Ok(true);
+            // up, or the library is reconnecting: wait for it
+            return if link.state.is_up() {
+                Ok(true)
+            } else {
+                self.reopen()
+            };
         }
         self.drop_link();
         let link = self.connect()?;
@@ -1292,6 +1464,7 @@ impl Protocol for OpcUa {
         self.prune();
         for sub in live(&self.subs) {
             sub.created.store(false, Ordering::SeqCst);
+            *lock(&sub.id) = None;
             if let Err(e) = self.create(&sub) {
                 sub.shared.deliver(Err(e));
             }
@@ -1376,6 +1549,10 @@ impl Protocol for OpcUa {
 
     fn attach_traffic(&mut self, traffic: Arc<Traffic>) {
         self.traffic = traffic;
+    }
+
+    fn attach_link_watch(&mut self, watch: LinkWatch) {
+        self.watch = Some(watch);
     }
 }
 
@@ -1523,12 +1700,10 @@ impl OpcUaDriver {
     /// (or while reconnecting), it is created on the server at the next connect. A NodeId the server refuses is
     /// that tag's error.
     pub fn subscribe(&self, tags: &[&str], options: SubscribeOptions) -> Result<Subscription> {
-        let interval = options.interval;
         let (subscription, shared) = self.session.subscribe_pushed(tags, options)?;
         let sub = Arc::new(PushSub {
             applied: Mutex::new(vec![0; tags.len()]),
             shared,
-            interval,
             id: Mutex::new(None),
             created: AtomicBool::new(false),
         });

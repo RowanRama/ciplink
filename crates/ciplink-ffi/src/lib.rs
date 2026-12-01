@@ -6,7 +6,7 @@
 //!   [`ciplink_cip_new`], `ciplink_modbus_new`, [`ciplink_s7plus_new`] (Siemens S7-1500 / S7-1200) or
 //!   [`ciplink_opcua_new`] (any OPC UA server) and freed
 //!   with [`ciplink_driver_free`]. Calls a driver kind does not support return [`CiplinkStatus::Unsupported`]. A
-//!   handle can be used from several threads at once: a Logix, SLC, Modbus or S7comm-plus driver queues every call
+//!   handle can be used from several threads at once: a Logix, SLC, Modbus, S7comm-plus or OPC UA driver queues every call
 //!   for its session thread, which does all of the driver's I/O, sends the reads queued together as one read, and
 //!   reconnects in the background after a lost link (option `reconnect`).
 //! - Async reads and writes ([`ciplink_read_async`], [`ciplink_write_async`]) take a completion callback and give

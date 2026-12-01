@@ -11,11 +11,12 @@ use ciplink_core::opcua::{OpcUaDriver, OpcUaOptions};
 /// `options_json` may be NULL or `{}`; keys (all optional): `security_policy` (`"None"`, `"Basic256Sha256"`,
 /// `"Aes128_Sha256_RsaOaep"` or `"Aes256_Sha256_RsaPss"`, default `"None"`), `security_mode` (`"None"`, `"Sign"`
 /// or `"SignAndEncrypt"`, default `"None"`), `username` and `password` (a username identity; anonymous without),
-/// `certificate_path` and `private_key_path` (the client certificate, absolute or relative to `pki_dir`; default a
-/// self-signed one made on first use), `pki_dir` (default `ciplink-opcua-pki` in the temporary directory),
-/// `trust_server_certs` (accept any server certificate, true), `timeout` (seconds per request, 10), and
-/// `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline`, `hex_dump` as
-/// [`ciplink_logix_new`]. A malformed URL or option is a [`CiplinkStatus::Request`] or
+/// `certificate_path` and `private_key_path` (the client certificate, absolute or relative to `pki_dir`, both or
+/// neither; default a self-signed one made on first use), `pki_dir` (default per user: `ciplink/opcua-pki` in
+/// `%LOCALAPPDATA%` on Windows, else in `$XDG_DATA_HOME` or `~/.local/share`), `trust_server_certs` (accept any
+/// server certificate, true), `timeout` (seconds per request, 10), and `reconnect`, `reconnect_min`,
+/// `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline` as [`ciplink_logix_new`] (`hex_dump` is accepted
+/// and has no effect: the library does not expose its frames). A malformed URL or option is a [`CiplinkStatus::Request`] or
 /// [`CiplinkStatus::InvalidArgument`] error.
 ///
 /// Tags are NodeId strings: `ns=2;s=Line1.Speed`, `i=2258`, `nsu=urn:example;s=Line1.Speed`. A result's `type` is

@@ -1242,7 +1242,7 @@ public:
 /// Driver and the socket timeout throw ciplink::Error (Unsupported).
 class OpcUa : public Driver {
 public:
-    /// `url` like "opc.tcp://192.168.0.10:4840"; `options_json` see ciplink_opcua_new, e.g.
+    /// `url` like "opc.tcp://192.0.2.10:4840"; `options_json` see ciplink_opcua_new, e.g.
     /// {"security_policy": "Basic256Sha256", "security_mode": "SignAndEncrypt", "username": "operator",
     /// "password": "..."}.
     explicit OpcUa(const std::string& url, const std::string& options_json = "")

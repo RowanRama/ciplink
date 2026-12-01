@@ -79,7 +79,7 @@ fn seconds(j: &Json, key: &str) -> FfiResult<Duration> {
         .ok_or_else(|| FfiError::Invalid(format!("option {key} must be positive seconds")))
 }
 
-/// The session keys of a Logix, SLC, Modbus or S7comm-plus options object: `reconnect`, `reconnect_min`,
+/// The session keys of a Logix, SLC, Modbus, S7comm-plus or OPC UA options object: `reconnect`, `reconnect_min`,
 /// `reconnect_max`, `keep_alive`, `max_queue` (most requests waiting, null for no limit), `request_deadline`
 /// (seconds a request may wait in the queue, null for no limit), `hex_dump` (log every frame as hex, false).
 pub(crate) fn session_options(o: &Map<String, Json>) -> FfiResult<SessionOptions> {

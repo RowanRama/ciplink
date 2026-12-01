@@ -11,8 +11,11 @@
 //!   "variables": [
 //!     {"name": "Line1.Speed", "type": "Double", "value": 1.5},
 //!     {"name": "Line1.Count", "type": "Int32", "value": 3, "writable": false},
-//!     {"name": "Line1.Recipe", "type": "Int16", "value": [1, 2, 3]}
-//!   ]
+//!     {"name": "Line1.Recipe", "type": "Int16", "value": [1, 2, 3]},
+//!     {"name": "Line1.Any", "type": "Int32", "value": 5, "untyped": true}
+//!   ],
+//!   "max_nodes_per_read": 100,
+//!   "max_nodes_per_write": 100
 //! }}
 //! ```
 //!
@@ -20,6 +23,8 @@
 //! `ns=<namespace>;s=Line1` under the Objects folder; the namespace index is [`OpcUaSim::namespace`] (2).
 //! Types are the OPC UA built-in names: Boolean, SByte, Byte, Int16, UInt16, Int32, UInt32, Int64, UInt64, Float,
 //! Double, String, DateTime (RFC 3339 text), ByteString (hex text); a JSON array value makes an array variable.
+//! An `untyped` variable declares the DataType BaseDataType (its value still has the type given). The optional
+//! `max_nodes_per_read` and `max_nodes_per_write` set the server's operation limits.
 //! Endpoints: security None, and Basic256Sha256 with Sign and SignAndEncrypt; any client certificate is trusted.
 
 use std::net::SocketAddr;
@@ -33,8 +38,8 @@ use opcua::server::diagnostics::NamespaceMetadata;
 use opcua::server::node_manager::memory::{SimpleNodeManager, simple_node_manager};
 use opcua::server::{ANONYMOUS_USER_TOKEN_ID, ServerBuilder, ServerHandle, ServerUserToken};
 use opcua::types::{
-    Array, ByteString, DataValue, DateTime, MessageSecurityMode, NodeId, ObjectId, StatusCode,
-    TimestampsToReturn, Variant, VariantScalarTypeId,
+    Array, ByteString, DataTypeId, DataValue, DateTime, MessageSecurityMode, NodeId, ObjectId,
+    StatusCode, TimestampsToReturn, Variant, VariantScalarTypeId,
 };
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
@@ -56,6 +61,9 @@ pub struct OpcUaVariable {
     /// Clients may write it. Default true.
     #[serde(default = "yes")]
     pub writable: bool,
+    /// Declare the DataType BaseDataType instead of the value's type. Default false.
+    #[serde(default)]
+    pub untyped: bool,
 }
 
 fn yes() -> bool {
@@ -81,6 +89,12 @@ pub struct OpcUaSimConfig {
     /// The variables.
     #[serde(default)]
     pub variables: Vec<OpcUaVariable>,
+    /// The server's MaxNodesPerRead; None: the library's default.
+    #[serde(default)]
+    pub max_nodes_per_read: Option<usize>,
+    /// The server's MaxNodesPerWrite; None: the library's default.
+    #[serde(default)]
+    pub max_nodes_per_write: Option<usize>,
 }
 
 impl OpcUaSimConfig {
@@ -97,14 +111,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The TCP relay in front of the server.
-#[derive(Default)]
 struct Relay {
     refuse: AtomicBool,
     connections: Mutex<Vec<AbortHandle>>,
+    /// Where the server listens (it changes when the server restarts).
+    target: Mutex<SocketAddr>,
 }
 
 impl Relay {
-    async fn run(self: Arc<Self>, listener: TcpListener, target: SocketAddr) {
+    async fn run(self: Arc<Self>, listener: TcpListener) {
         loop {
             let Ok((mut inbound, _)) = listener.accept().await else {
                 continue;
@@ -112,6 +127,7 @@ impl Relay {
             if self.refuse.load(Ordering::SeqCst) {
                 continue; // dropped: closed at once
             }
+            let target = *lock(&self.target);
             let task = tokio::spawn(async move {
                 if let Ok(mut outbound) = TcpStream::connect(target).await {
                     let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
@@ -133,16 +149,160 @@ impl Relay {
 /// Keypair creation in the shared PKI directory is not safe in parallel.
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
 
+/// Builds and starts the server on a free internal port, advertising `public_addr` (the relay).
+fn start(rt: &Runtime, config: &OpcUaSimConfig, public_addr: SocketAddr) -> Result<Server, String> {
+    // the server starts tasks as it is built
+    let _context = rt.enter();
+    let internal = rt
+        .block_on(TcpListener::bind("127.0.0.1:0"))
+        .map_err(|e| format!("cannot listen: {e}"))?;
+    let internal_addr = internal.local_addr().map_err(|e| e.to_string())?;
+
+    let mut tokens: Vec<String> = Vec::new();
+    if config.anonymous {
+        tokens.push(ANONYMOUS_USER_TOKEN_ID.to_string());
+    }
+    let mut builder = ServerBuilder::new()
+        .application_name("ciplink-sim")
+        .application_uri("urn:ciplink:sim:server")
+        .product_uri("urn:ciplink:sim")
+        .create_sample_keypair(true)
+        .pki_dir(std::env::temp_dir().join("ciplink-sim-opcua-pki"))
+        .trust_client_certs(true)
+        .host(public_addr.ip().to_string())
+        .port(public_addr.port())
+        .discovery_urls(vec![format!("opc.tcp://{public_addr}/")])
+        .with_node_manager(simple_node_manager(
+            NamespaceMetadata {
+                namespace_uri: config.namespace.clone(),
+                ..Default::default()
+            },
+            "ciplink-sim",
+        ));
+    if let Some(n) = config.max_nodes_per_read {
+        builder.limits_mut().operational.max_nodes_per_read = n;
+    }
+    if let Some(n) = config.max_nodes_per_write {
+        builder.limits_mut().operational.max_nodes_per_write = n;
+    }
+    for (user, pass) in &config.users {
+        let id = format!("user_{user}");
+        builder = builder.add_user_token(&id, ServerUserToken::user_pass(user.as_str(), pass));
+        tokens.push(id);
+    }
+    let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    for (id, policy, mode) in [
+        ("none", SecurityPolicy::None, MessageSecurityMode::None),
+        (
+            "basic256sha256_sign",
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::Sign,
+        ),
+        (
+            "basic256sha256_sign_encrypt",
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::SignAndEncrypt,
+        ),
+    ] {
+        builder = builder.add_endpoint(id, ("/", policy, mode, tokens.as_slice()));
+    }
+    let (server, handle) = {
+        let _lock = lock(&BUILD_LOCK);
+        builder.build()?
+    };
+    rt.spawn(server.run_with(internal));
+    // run_with advertises the port it listens on: once it has, advertise the relay's instead, so clients
+    // connect through the relay
+    let info = Arc::clone(handle.info());
+    let started = std::time::Instant::now();
+    while info.port.load(Ordering::SeqCst) != internal_addr.port() {
+        if started.elapsed() > std::time::Duration::from_secs(10) {
+            return Err("the server did not start".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    info.port.store(public_addr.port(), Ordering::SeqCst);
+
+    let manager = handle
+        .node_managers()
+        .get_of_type::<SimpleNodeManager>()
+        .ok_or("no node manager")?;
+    let namespace = handle
+        .get_namespace_index(&config.namespace)
+        .ok_or("namespace not registered")?;
+    let mut nodes = IndexMap::new();
+    {
+        let mut space = manager.address_space().write();
+        let mut folders: IndexMap<String, NodeId> = IndexMap::new();
+        for v in &config.variables {
+            let t = scalar_type(&v.data_type)?;
+            let value = variant(t, &v.value)?;
+            let parts: Vec<&str> = v.name.split('.').collect();
+            let mut parent: NodeId = ObjectId::ObjectsFolder.into();
+            for depth in 1..parts.len() {
+                let path = parts[..depth].join(".");
+                if let Some(id) = folders.get(&path) {
+                    parent = id.clone();
+                    continue;
+                }
+                let id = NodeId::new(namespace, path.clone());
+                space.add_folder(&id, parts[depth - 1], parts[depth - 1], &parent);
+                folders.insert(path, id.clone());
+                parent = id;
+            }
+            let id = NodeId::new(namespace, v.name.clone());
+            let leaf = parts.last().copied().unwrap_or_default();
+            let access = if v.writable {
+                AccessLevel::CURRENT_READ | AccessLevel::CURRENT_WRITE
+            } else {
+                AccessLevel::CURRENT_READ
+            };
+            let data_type = if v.untyped {
+                NodeId::new(0, DataTypeId::BaseDataType as u32)
+            } else {
+                NodeId::new(0, t as u32)
+            };
+            let mut b = VariableBuilder::new(&id, leaf, leaf)
+                .data_type(data_type)
+                .access_level(access)
+                .user_access_level(access)
+                .organized_by(parent);
+            if let Variant::Array(a) = &value {
+                b = b.value_rank(1).array_dimensions(&[a.values.len() as u32]);
+            } else {
+                b = b.value_rank(-1);
+            }
+            b.value(value).insert(&mut *space);
+            nodes.insert(v.name.clone(), (id, t));
+        }
+    }
+    Ok(Server {
+        handle,
+        manager,
+        nodes,
+        namespace,
+        internal: internal_addr,
+    })
+}
+
 /// A running OPC UA server. Dropping it stops the server.
 pub struct OpcUaSim {
     /// Runs the server and the relay; dropped last.
-    _rt: Runtime,
+    rt: Runtime,
+    config: OpcUaSimConfig,
+    server: Server,
+    addr: SocketAddr,
+    relay: Arc<Relay>,
+}
+
+/// The server behind the relay.
+struct Server {
     handle: ServerHandle,
     manager: Arc<SimpleNodeManager>,
     nodes: IndexMap<String, (NodeId, VariantScalarTypeId)>,
     namespace: u16,
-    addr: SocketAddr,
-    relay: Arc<Relay>,
+    /// Where it listens.
+    internal: SocketAddr,
 }
 
 fn scalar_type(name: &str) -> Result<VariantScalarTypeId, String> {
@@ -271,137 +431,35 @@ impl OpcUaSim {
             .enable_all()
             .build()
             .map_err(|e| format!("cannot start the runtime: {e}"))?;
-        // the server starts tasks as it is built
-        let _context = rt.enter();
-        let (public, internal) = rt
-            .block_on(async {
-                let public = TcpListener::bind(addr).await?;
-                let internal = TcpListener::bind("127.0.0.1:0").await?;
-                Ok::<_, std::io::Error>((public, internal))
-            })
+        let public = rt
+            .block_on(TcpListener::bind(addr))
             .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
         let public_addr = public.local_addr().map_err(|e| e.to_string())?;
-        let internal_addr = internal.local_addr().map_err(|e| e.to_string())?;
-
-        let mut tokens: Vec<String> = Vec::new();
-        if config.anonymous {
-            tokens.push(ANONYMOUS_USER_TOKEN_ID.to_string());
-        }
-        let mut builder = ServerBuilder::new()
-            .application_name("ciplink-sim")
-            .application_uri("urn:ciplink:sim:server")
-            .product_uri("urn:ciplink:sim")
-            .create_sample_keypair(true)
-            .pki_dir(std::env::temp_dir().join("ciplink-sim-opcua-pki"))
-            .trust_client_certs(true)
-            .host(public_addr.ip().to_string())
-            .port(public_addr.port())
-            .discovery_urls(vec![format!("opc.tcp://{public_addr}/")])
-            .with_node_manager(simple_node_manager(
-                NamespaceMetadata {
-                    namespace_uri: config.namespace.clone(),
-                    ..Default::default()
-                },
-                "ciplink-sim",
-            ));
-        for (user, pass) in &config.users {
-            let id = format!("user_{user}");
-            builder = builder.add_user_token(&id, ServerUserToken::user_pass(user.as_str(), pass));
-            tokens.push(id);
-        }
-        let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
-        for (id, policy, mode) in [
-            ("none", SecurityPolicy::None, MessageSecurityMode::None),
-            (
-                "basic256sha256_sign",
-                SecurityPolicy::Basic256Sha256,
-                MessageSecurityMode::Sign,
-            ),
-            (
-                "basic256sha256_sign_encrypt",
-                SecurityPolicy::Basic256Sha256,
-                MessageSecurityMode::SignAndEncrypt,
-            ),
-        ] {
-            builder = builder.add_endpoint(id, ("/", policy, mode, tokens.as_slice()));
-        }
-        let (server, handle) = {
-            let _lock = lock(&BUILD_LOCK);
-            builder.build()?
-        };
-        rt.spawn(server.run_with(internal));
-        // run_with advertises the port it listens on: once it has, advertise the relay's instead, so clients
-        // connect through the relay
-        let info = Arc::clone(handle.info());
-        let started = std::time::Instant::now();
-        while info.port.load(Ordering::SeqCst) != internal_addr.port() {
-            if started.elapsed() > std::time::Duration::from_secs(10) {
-                return Err("the server did not start".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        info.port.store(public_addr.port(), Ordering::SeqCst);
-        let relay = Arc::new(Relay::default());
-        rt.spawn(Arc::clone(&relay).run(public, internal_addr));
-
-        let manager = handle
-            .node_managers()
-            .get_of_type::<SimpleNodeManager>()
-            .ok_or("no node manager")?;
-        let namespace = handle
-            .get_namespace_index(&config.namespace)
-            .ok_or("namespace not registered")?;
-        let mut nodes = IndexMap::new();
-        {
-            let mut space = manager.address_space().write();
-            let mut folders: IndexMap<String, NodeId> = IndexMap::new();
-            for v in &config.variables {
-                let t = scalar_type(&v.data_type)?;
-                let value = variant(t, &v.value)?;
-                let parts: Vec<&str> = v.name.split('.').collect();
-                let mut parent: NodeId = ObjectId::ObjectsFolder.into();
-                for depth in 1..parts.len() {
-                    let path = parts[..depth].join(".");
-                    if let Some(id) = folders.get(&path) {
-                        parent = id.clone();
-                        continue;
-                    }
-                    let id = NodeId::new(namespace, path.clone());
-                    space.add_folder(&id, parts[depth - 1], parts[depth - 1], &parent);
-                    folders.insert(path, id.clone());
-                    parent = id;
-                }
-                let id = NodeId::new(namespace, v.name.clone());
-                let leaf = parts.last().copied().unwrap_or_default();
-                let access = if v.writable {
-                    AccessLevel::CURRENT_READ | AccessLevel::CURRENT_WRITE
-                } else {
-                    AccessLevel::CURRENT_READ
-                };
-                let mut b = VariableBuilder::new(&id, leaf, leaf)
-                    .data_type(NodeId::new(0, t as u32))
-                    .access_level(access)
-                    .user_access_level(access)
-                    .organized_by(parent);
-                if let Variant::Array(a) = &value {
-                    b = b.value_rank(1).array_dimensions(&[a.values.len() as u32]);
-                } else {
-                    b = b.value_rank(-1);
-                }
-                b.value(value).insert(&mut *space);
-                nodes.insert(v.name.clone(), (id, t));
-            }
-        }
-        drop(_context);
+        let server = start(&rt, config, public_addr)?;
+        let relay = Arc::new(Relay {
+            refuse: AtomicBool::new(false),
+            connections: Mutex::new(Vec::new()),
+            target: Mutex::new(server.internal),
+        });
+        rt.spawn(Arc::clone(&relay).run(public));
         Ok(OpcUaSim {
-            _rt: rt,
-            handle,
-            manager,
-            nodes,
-            namespace,
+            rt,
+            config: config.clone(),
+            server,
             addr: public_addr,
             relay,
         })
+    }
+
+    /// Restarts the server, as a power cycle would: every session and subscription is gone, the variables have
+    /// their configured values again and new subscription ids start from 1. Clients reconnect to the same URL.
+    pub fn restart(&mut self) -> Result<(), String> {
+        self.server.handle.cancel();
+        let server = start(&self.rt, &self.config, self.addr)?;
+        *lock(&self.relay.target) = server.internal;
+        self.relay.close_all();
+        self.server = server;
+        Ok(())
     }
 
     /// Where clients connect.
@@ -416,16 +474,17 @@ impl OpcUaSim {
 
     /// The namespace index of the variables.
     pub fn namespace(&self) -> u16 {
-        self.namespace
+        self.server.namespace
     }
 
     /// The NodeId string of a variable: `ns=2;s=Line1.Speed`.
     pub fn node_id(&self, name: &str) -> String {
-        format!("ns={};s={name}", self.namespace)
+        format!("ns={};s={name}", self.server.namespace)
     }
 
     fn node(&self, name: &str) -> Result<&(NodeId, VariantScalarTypeId), String> {
-        self.nodes
+        self.server
+            .nodes
             .get(name)
             .ok_or_else(|| format!("no variable {name:?}"))
     }
@@ -433,7 +492,7 @@ impl OpcUaSim {
     /// The value of a variable as JSON.
     pub fn value(&self, name: &str) -> Result<Json, String> {
         let (id, _) = self.node(name)?;
-        let space = self.manager.address_space().read();
+        let space = self.server.manager.address_space().read();
         let Some(opcua::server::address_space::NodeType::Variable(v)) = space.find(id) else {
             return Err(format!("no variable {name:?}"));
         };
@@ -450,9 +509,10 @@ impl OpcUaSim {
     pub fn set(&self, name: &str, value: &Json) -> Result<(), String> {
         let (id, t) = self.node(name)?;
         let value = variant(*t, value)?;
-        self.manager
+        self.server
+            .manager
             .set_value(
-                self.handle.subscriptions(),
+                self.server.handle.subscriptions(),
                 id,
                 None,
                 DataValue::new_now(value),
@@ -509,7 +569,7 @@ impl OpcUaSim {
 
 impl Drop for OpcUaSim {
     fn drop(&mut self) {
-        self.handle.cancel();
+        self.server.handle.cancel();
         self.relay.close_all();
     }
 }

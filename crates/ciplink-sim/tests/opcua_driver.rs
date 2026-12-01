@@ -26,7 +26,8 @@ const CONFIG: &str = r#"{"opcua": {
     {"name": "Types.UInt64", "type": "UInt64", "value": 18000000000000000000},
     {"name": "Types.Float", "type": "Float", "value": 2.5},
     {"name": "Types.Stamp", "type": "DateTime", "value": "2026-11-18T16:34:46Z"},
-    {"name": "Types.Raw", "type": "ByteString", "value": "00ab"}
+    {"name": "Types.Raw", "type": "ByteString", "value": "00ab"},
+    {"name": "Types.Any", "type": "Int32", "value": 5, "untyped": true}
   ]
 }}"#;
 
@@ -213,6 +214,49 @@ fn writes_convert_to_the_node_type() {
         ]
     );
     assert_eq!(sim.value("Line1.Count"), Ok(json!(42)));
+
+    // a variable declared BaseDataType takes its current value's type
+    let any = sim.node_id("Types.Any");
+    let r = d.write(&[(any.as_str(), Value::LInt(12))]).expect("write");
+    assert_eq!(r[0].error, None, "{r:?}");
+    assert_eq!(r[0].data_type.as_deref(), Some("Int32"));
+    assert_eq!(sim.value("Types.Any"), Ok(json!(12)));
+}
+
+#[test]
+fn requests_are_split_at_the_server_operation_limits() {
+    let config = OpcUaSimConfig {
+        max_nodes_per_read: Some(2),
+        max_nodes_per_write: Some(2),
+        ..OpcUaSimConfig::from_json(CONFIG).expect("config")
+    };
+    let sim = OpcUaSim::serve(&config, "127.0.0.1:0").expect("serve");
+    let d = open(&sim);
+    let names: Vec<String> = [
+        "Line1.Speed",
+        "Line1.Count",
+        "Line1.Name",
+        "Types.Byte",
+        "Types.Float",
+    ]
+    .iter()
+    .map(|n| sim.node_id(n))
+    .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let results = d.read(&refs).expect("read");
+    assert!(results.iter().all(|r| r.value.is_some()), "{results:?}");
+    let writes: Vec<(&str, Value)> = refs[..3]
+        .iter()
+        .zip([
+            Value::LReal(2.0),
+            Value::LInt(3),
+            Value::String("Mix9".into()),
+        ])
+        .map(|(n, v)| (*n, v))
+        .collect();
+    let results = d.write(&writes).expect("write");
+    assert!(results.iter().all(|r| r.error.is_none()), "{results:?}");
+    assert_eq!(sim.value("Line1.Name"), Ok(json!("Mix9")));
 }
 
 #[test]
@@ -369,11 +413,30 @@ fn a_lost_connection_reconnects_and_subscriptions_resume() {
             .is_some_and(|c| c.results[0].value.is_some())
     });
 
+    let events_now = || {
+        events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    };
     sim.close_connections();
     // the subscription reports the loss
     wait_for("the loss on the subscription", || {
         sub.recv_timeout(Duration::from_millis(100))
             .is_some_and(|c| c.results[0].error.is_some())
+    });
+    // with no request made, the connection state follows the library: disconnected, then connected again
+    wait_for("the disconnected event", || {
+        events_now()
+            .iter()
+            .any(|e| matches!(e, ConnectionEvent::Disconnected { .. }))
+    });
+    wait_for("the connected event after it", || {
+        let events = events_now();
+        let lost = events
+            .iter()
+            .position(|e| matches!(e, ConnectionEvent::Disconnected { .. }));
+        lost.is_some_and(|i| events[i..].contains(&ConnectionEvent::Connected))
     });
     // the library reconnects (reactivating the session); reads work again
     wait_for("a read after the reconnect", || {
@@ -393,15 +456,52 @@ fn a_lost_connection_reconnects_and_subscriptions_resume() {
         });
     }
     d.close().expect("close");
-    let events = events
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+    let events = events_now();
     assert_eq!(
         events.first(),
         Some(&ConnectionEvent::Connected),
         "{events:?}"
     );
+}
+
+#[test]
+fn after_a_server_restart_subscriptions_are_made_again_with_their_new_ids() {
+    let mut sim = sim();
+    let d = OpcUaDriver::with_session(&sim.url(), options(), fast_reconnect()).expect("driver");
+    assert!(d.open().expect("open"));
+    let count = sim.node_id("Line1.Count");
+    let speed = sim.node_id("Line1.Speed");
+    let fast = SubscribeOptions {
+        interval: Duration::from_millis(50),
+        deadband: None,
+    };
+    // server ids 1 and 2
+    let a = d
+        .subscribe(&[count.as_str()], fast.clone())
+        .expect("subscribe a");
+    let b = d.subscribe(&[speed.as_str()], fast).expect("subscribe b");
+    let value_on = |sub: &ciplink::session::Subscription, value: Value| {
+        wait_for("a value", || {
+            sub.recv_timeout(Duration::from_millis(100))
+                .is_some_and(|c| c.results[0].value.as_ref() == Some(&value))
+        });
+    };
+    value_on(&a, Value::DInt(-300));
+    sim.set("Line1.Speed", &json!(2.5)).expect("set");
+    value_on(&b, Value::LReal(2.5));
+    // a closes; it is deleted on the server at the next request, after the restart
+    a.close();
+    sim.restart().expect("restart");
+    // b is made again on the new server (and gets id 1, a's old id): the restarted server's value
+    value_on(&b, Value::LReal(1.5));
+    // the request deletes a: not b
+    wait_for("a read", || d.read(&[count.as_str()]).is_ok());
+    sim.set("Line1.Speed", &json!(7.0)).expect("set");
+    value_on(&b, Value::LReal(7.0));
+    // and b goes on reporting after the delete has surely run
+    assert_eq!(read_one(&d, &speed).value, Some(Value::LReal(7.0)));
+    sim.set("Line1.Speed", &json!(8.0)).expect("set");
+    value_on(&b, Value::LReal(8.0));
 }
 
 #[test]
@@ -541,10 +641,22 @@ fn stats_count_the_requests() {
         d.to_string()
             .starts_with("OpcUaDriver(opc.tcp://127.0.0.1:")
     );
-    // concurrent reads share one Read request
+    // concurrent reads (merged by the session when they queue together)
     let handles: Vec<_> = (0..5).map(|_| d.read_async(&[count.as_str()])).collect();
     for h in handles {
         assert_eq!(h.wait().expect("read")[0].value, Some(Value::DInt(-300)));
     }
-    assert!(d.stats().requests <= 3 + 5);
+}
+
+#[test]
+fn a_certificate_without_its_key_is_refused() {
+    let sim = sim();
+    let d = OpcUaDriver::with_session(
+        &sim.url(),
+        options().with_certificate(Some("own/cert.der".into()), None),
+        SessionOptions::off(),
+    )
+    .expect("driver");
+    let e = d.open().expect_err("no key");
+    assert!(e.to_string().contains("private_key_path"), "{e}");
 }

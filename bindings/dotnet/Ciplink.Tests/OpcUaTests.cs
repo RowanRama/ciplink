@@ -100,7 +100,7 @@ public sealed class OpcUaTests
     [Fact]
     public void Reads_writes_and_browses()
     {
-        using var ua = new OpcUaDriver(_sim.Url, new OpcUaOptions { SocketTimeout = TimeSpan.FromSeconds(5) });
+        using var ua = new OpcUaDriver(_sim.Url, new OpcUaOptions { Timeout = TimeSpan.FromSeconds(5) });
         ua.Open();
         Assert.True(ua.Connected);
         IReadOnlyList<Tag> r = ua.Read(_sim.Node("Line1.Speed"), _sim.Node("Line1.Stamp"), _sim.Node("No.Such"), "bad id");

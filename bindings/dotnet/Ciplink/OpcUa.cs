@@ -7,16 +7,14 @@ using System.Text.Json.Nodes;
 namespace Ciplink;
 
 /// <summary>
-/// Options for <see cref="OpcUaDriver"/>. <see cref="DriverOptions.SocketTimeout"/> is the timeout of each request
-/// (default 10 s; it cannot be infinite); <see cref="DriverOptions.ConnectionSize"/> is ignored.
+/// Options for <see cref="OpcUaDriver"/>. <see cref="DriverOptions.SocketTimeout"/> and
+/// <see cref="DriverOptions.ConnectionSize"/> are ignored (<see cref="Timeout"/> is the request timeout), and so is
+/// <see cref="DriverOptions.HexDump"/> (the library does not expose its frames).
 /// </summary>
 public sealed class OpcUaOptions : DriverOptions
 {
-    /// <summary>Default options: a 10 s request timeout.</summary>
-    public OpcUaOptions()
-    {
-        SocketTimeout = TimeSpan.FromSeconds(10);
-    }
+    /// <summary>The timeout of each request, and of connecting (default 10 s).</summary>
+    public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <summary>"None" (the default), "Basic256Sha256", "Aes128_Sha256_RsaOaep" or "Aes256_Sha256_RsaPss".</summary>
     public string SecurityPolicy { get; init; } = "None";
@@ -36,12 +34,12 @@ public sealed class OpcUaOptions : DriverOptions
     /// </summary>
     public string? CertificatePath { get; init; }
 
-    /// <summary>The private key (PEM) of <see cref="CertificatePath"/>.</summary>
+    /// <summary>The private key (PEM) of <see cref="CertificatePath"/>; set both or neither.</summary>
     public string? PrivateKeyPath { get; init; }
 
     /// <summary>
-    /// The PKI directory (own certificate, trusted and rejected server certificates); null is "ciplink-opcua-pki" in
-    /// the temporary directory.
+    /// The PKI directory (own certificate, trusted and rejected server certificates); null is per user:
+    /// "ciplink/opcua-pki" in %LOCALAPPDATA% on Windows, else in $XDG_DATA_HOME (or ~/.local/share).
     /// </summary>
     public string? PkiDir { get; init; }
 
@@ -53,7 +51,7 @@ public sealed class OpcUaOptions : DriverOptions
         base.AddTo(json);
         json.Remove("connection_size");
         json.Remove("socket_timeout");
-        json["timeout"] = SocketTimeout == System.Threading.Timeout.InfiniteTimeSpan ? null : SocketTimeout.TotalSeconds;
+        json["timeout"] = Timeout.TotalSeconds;
         json["security_policy"] = SecurityPolicy;
         json["security_mode"] = SecurityMode;
         json["username"] = Username;

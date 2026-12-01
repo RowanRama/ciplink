@@ -149,11 +149,19 @@ def test_connection_events_and_reconnect(sim):
     with OpcUaDriver(sim.url, timeout=5.0) as ua:
         ua.on_connection(events.append)
         sim.cmd("fault", fault={"close_connections": True})
-        # the library reconnects (reactivating the session); a request meanwhile may fail
-        assert wait_for(lambda: _reads(ua, sim))
-        assert ua.connection_state == "connected"
+        # with no request made, the state follows the library: disconnected, then connected again
+        assert wait_for(lambda: any(e.event == "disconnected" for e in events))
+        assert wait_for(lambda: [e.event for e in events].count("connected") >= 1
+                        and _after(events, "disconnected", "connected"))
         assert all(isinstance(e, ConnectionEvent) for e in events)
+        assert ua.connection_state == "connected"
+        assert wait_for(lambda: _reads(ua, sim))
     assert ua.connection_state == "closed"
+
+
+def _after(events, first, then):
+    names = [e.event for e in events]
+    return first in names and then in names[names.index(first):]
 
 
 def _reads(ua, sim):
