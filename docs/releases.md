@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- :sparkles: tag server OPC UA server (off by default; an `[opcua]` table turns it on): SCADA and MES clients
+  browse one folder per PLC with its tags as variables (`ns=<urn:ciplink-server:tags>;s=<plc>/<tag>`, structure
+  members as children), read, monitor and write them. Tags are polled only while an OPC UA client monitors them
+  or read them in the last 10 s, quality maps to `Good` / `UncertainLastUsableValue` / `Bad_*` status codes, and
+  writes go through the same tag settings, token write patterns and audit log as WebSocket writes (user name =
+  token name, password = its secret; anonymous sessions only read). Security policies `None` and
+  `Basic256Sha256`, with a self-signed certificate made on the first start. Built on the async-opcua crates
+  (MPL-2.0). See [The tag server](server.md#opc-ua).
 - :sparkles: tag server diagnostics: `GET /metrics` serves the server's and each PLC's counters in the Prometheus
   text format (labelled by PLC name, never the address), and `GET /status` is a self-refreshing status page for
   technicians (connection state and how long it has been up or down, last error, reconnects, cycle times, missing tags, clients,
