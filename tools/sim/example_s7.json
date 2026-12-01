@@ -1,0 +1,16 @@
+{"s7": {
+  "pdu_size": 480,
+  "order_number": "6ES7 000-0SIM0-0AB0",
+  "firmware": [3, 2, 6],
+  "module_type": "CPU SIM-2 PN/DP",
+  "module_name": "Line_CPU",
+  "station_name": "Line_Station",
+  "serial_number": "S C-SIM000000042",
+  "inputs": {"size": 128, "data": {"0": "02"}},
+  "outputs": {"size": 128},
+  "markers": {"size": 256, "data": {"10": "0007"}},
+  "dbs": [
+    {"number": 1, "size": 512, "data": {"0": "3fc00000", "4": "fed4", "6": "0a03616263", "20": "01"}},
+    {"number": 3, "size": 16}
+  ]
+}}
