@@ -47,11 +47,13 @@ fn tagged(v: &impl serde::Serialize) -> Json {
 
 /// the tags, data types and AOI probes as the Python driver renders them
 fn tags_json(d: &LogixDriver) -> Json {
-    tagged(&WithProbes::new(&d.tags(), &d.aoi_probes()))
+    let defs = d.definitions();
+    tagged(&WithProbes::new(&defs.tags, &defs.probes))
 }
 
 fn data_types_json(d: &LogixDriver) -> Json {
-    tagged(&WithProbes::new(&d.data_types(), &d.aoi_probes()))
+    let defs = d.definitions();
+    tagged(&WithProbes::new(&defs.data_types, &defs.probes))
 }
 
 /// the info dict, its status word as bytes

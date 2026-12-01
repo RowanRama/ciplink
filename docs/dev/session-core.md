@@ -238,9 +238,9 @@ Errors and messages, all existing variants:
 
 | Case | Error |
 |---|---|
-| Request queued when `close()`, `stop()` or drop ran | `Error::Comm("driver closed")` |
-| Read, write or poll while reconnecting | `Error::Comm(format!("not connected, reconnecting: {cause}"))`, `cause` being the Disconnected error. No attempt count, so the text stays the same during an outage and a subscription reports it once. |
-| A panic inside a job | `Error::Comm(format!("internal error: {panic message}"))`; the link is dropped (`drop_link`), the session keeps running. A blocking `wait` (every sync method) resumes the panic on the caller's thread instead, as a call panicked before sessions; `try_take`, `wait_timeout`, `.await` and `on_complete` get the CommError |
+| Request queued when `close()`, `stop()` or drop ran | `Error::comm(CommKind::Closed, "driver closed")` |
+| Read, write or poll while reconnecting | `Error::comm(CommKind::Reconnecting, format!("not connected, reconnecting: {cause}"))`, `cause` being the Disconnected error. No attempt count, so the text stays the same during an outage and a subscription reports it once. |
+| A panic inside a job | `Error::comm(CommKind::Internal, format!("internal error: {panic message}"))`; the link is dropped (`drop_link`), the session keeps running. A blocking `wait` (every sync method) resumes the panic on the caller's thread instead, as a call panicked before sessions; `try_take`, `wait_timeout`, `.await` and `on_complete` get the CommError |
 | A blocking wait on the session thread (a Python log handler or send hook calling back into the driver) | `Error::request("cannot wait for the driver on its own session thread")`, returned at once instead of deadlocking |
 
 ## The session thread
@@ -330,7 +330,7 @@ loop {
 **Lost link.** After any Batch or KeepAlive, while `state` is still locked, the session thread reads
 `p.connected()`. If the queue's state was `Connected` and `connected()` is now false, the link is lost:
 
-1. `cause` = the job's error if it was an `Error::Comm`, else `Error::comm("connection lost")`.
+1. `cause` = the job's error if it was an `Error::Comm`, else `Error::comm(CommKind::Lost, "connection lost")`.
 2. Fail every queued Read, Write and Poll with the reconnecting error (or with `cause` itself when reconnect is
    off). Queued Open and Call jobs stay and run.
 3. Give every subscription a `Changes` with each tag failed (`TagError` kind `Comm`, message `cause`).

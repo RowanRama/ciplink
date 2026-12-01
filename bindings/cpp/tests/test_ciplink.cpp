@@ -675,6 +675,14 @@ int main(int argc, char** argv) {
         // the Logix simulator reads its commands from this file (build_and_test.sh)
         const char* commands = std::getenv("CIPLINK_TEST_LOGIX_COMMANDS");
         ciplink::Logix plc(logix_path, "{\"socket_timeout\": 0.3, \"reconnect_min\": 0.02}");
+        std::mutex m;
+        std::condition_variable cv;
+        std::vector<std::optional<std::string>> lost;  // the comm kind of each disconnected event
+        plc.on_connection([&](const ciplink::ConnectionEvent& e) {
+            std::lock_guard<std::mutex> lock(m);
+            if (e.event == "disconnected") lost.push_back(e.comm);
+            cv.notify_all();
+        });
         plc.open();
         CHECK(plc.read_tag("dint1"));
         ciplink::SessionStats s = plc.stats();
@@ -701,6 +709,13 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         CHECK(plc.stats().reconnects == 1);
+        {
+            // the event of the drop carries its kind, from the C ABI's JSON
+            std::unique_lock<std::mutex> lock(m);
+            CHECK(cv.wait_for(lock, std::chrono::seconds(5), [&] { return !lost.empty(); }));
+            CHECK(lost.size() == 1 && lost[0] == std::optional<std::string>("timeout"));
+        }
+        plc.on_connection(nullptr);
         plc.reset_stats();
         CHECK(plc.stats().requests == 0 && plc.stats().reconnects == 0);
         ciplink::Cip cip(logix_path);

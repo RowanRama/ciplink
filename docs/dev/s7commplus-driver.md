@@ -175,8 +175,8 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
 - Fingerprint: SHA-256 of the DER end-entity certificate (not of the public key: it is what operators see in a
   browser or `openssl x509 -fingerprint -sha256`). Formatted as 32 upper-case hex pairs joined by `:`; the option
   accepts upper or lower case, with or without `:` or spaces, and a malformed pin is `Error::Request` from `new`.
-- A pin mismatch fails the handshake; `open` returns `Error::Comm("TLS certificate fingerprint AB:.. does not match
-  the pinned CD:..")`. During a reconnect the attempt fails the same way and the session keeps retrying (a new
+- A pin mismatch fails the handshake; `open` returns `Error::comm(CommKind::Tls, "TLS certificate fingerprint AB:..
+  does not match the pinned CD:..")`. During a reconnect the attempt fails the same way and the session keeps retrying (a new
   hardware configuration download changes the certificate; the operator must re-pin).
 - The fingerprint of the latest handshake (successful or refused by the pin) stays readable through
   `certificate_fingerprint()`, so a UI can show it for trust-on-first-use. The driver itself does not prompt.
