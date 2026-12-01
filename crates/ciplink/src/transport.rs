@@ -140,7 +140,8 @@ impl Transport for TcpTransport {
 
 /// A TCP stream whose reads share one deadline per reply: a reply has the timeout in all, however many reads it
 /// takes, as a Modbus reply has. The deadline starts at the first read after a write (or after
-/// [`start_reply`](Self::start_reply)); each read waits only for what is left of it. None blocks forever.
+/// [`start_reply`](Self::start_reply)); each read waits only for what is left of it. None blocks forever, as does a
+/// timeout too large to add to the current time.
 pub(crate) struct DeadlineStream {
     stream: TcpStream,
     timeout: Option<Duration>,
@@ -171,19 +172,17 @@ impl DeadlineStream {
     pub(crate) fn start_reply(&mut self) {
         self.deadline = None;
     }
-
-    pub(crate) fn get_ref(&self) -> &TcpStream {
-        &self.stream
-    }
 }
 
 impl Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(timeout) = self.timeout {
-            let now = Instant::now();
-            let deadline = *self
-                .deadline
-                .get_or_insert_with(|| now.checked_add(timeout).unwrap_or(now));
+        let now = Instant::now();
+        // a timeout too large to add to now has no deadline: the socket's own read timeout applies
+        let deadline = self
+            .deadline
+            .or_else(|| self.timeout.and_then(|t| now.checked_add(t)));
+        if let Some(deadline) = deadline {
+            self.deadline = Some(deadline);
             let left = deadline.saturating_duration_since(now);
             if left.is_zero() {
                 return Err(std::io::ErrorKind::TimedOut.into());
@@ -277,13 +276,74 @@ mod tests {
         server.join().expect("join");
     }
 
+    /// A connected pair: the client side wrapped with `timeout`, and the server side.
+    fn deadline_pair(timeout: Option<Duration>) -> (DeadlineStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        let mut stream = DeadlineStream::new(client);
+        stream.set_timeout(timeout).expect("timeout");
+        (stream, server)
+    }
+
+    #[test]
+    fn a_write_starts_a_new_reply_deadline() {
+        let (mut t, mut s) = deadline_pair(Some(Duration::from_millis(500)));
+        let server = std::thread::spawn(move || {
+            let mut request = [0u8; 1];
+            for _ in 0..2 {
+                s.read_exact(&mut request).expect("request");
+                s.write_all(&[request[0]; 4]).expect("reply");
+            }
+            s.read_exact(&mut request).expect("request");
+            // each byte well within the timeout of the one before, the whole reply far past it
+            for _ in 0..30 {
+                if s.write_all(&[3]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let mut reply = [0u8; 4];
+        t.write_all(&[1]).expect("send 1");
+        t.read_exact(&mut reply).expect("reply 1");
+        assert_eq!(reply, [1; 4]);
+        // the first reply's deadline, as if it had run out: the next write must clear it
+        t.deadline = Some(Instant::now());
+        t.write_all(&[2]).expect("send 2");
+        assert_eq!(t.deadline, None);
+        t.read_exact(&mut reply)
+            .expect("reply 2 after a stale deadline");
+        assert_eq!(reply, [2; 4]);
+        t.write_all(&[3]).expect("send 3");
+        let err = t.read_exact(&mut [0u8; 30]).expect_err("trickled reply");
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "{err:?}"
+        );
+        drop(t);
+        server.join().expect("join");
+    }
+
+    #[test]
+    fn a_timeout_too_large_for_a_deadline_waits() {
+        let (mut t, mut s) = deadline_pair(Some(Duration::MAX));
+        s.write_all(&[7; 4]).expect("reply");
+        let mut reply = [0u8; 4];
+        t.read_exact(&mut reply).expect("reply");
+        assert_eq!(reply, [7; 4]);
+    }
+
     #[test]
     fn tcp_connections_have_keep_alive() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let t = TcpTransport::connect("127.0.0.1", port, Some(Duration::from_secs(5)))
             .expect("connect");
-        let socket = socket2::SockRef::from(t.stream.get_ref());
+        let socket = socket2::SockRef::from(&t.stream.stream);
         assert!(socket.keepalive().expect("keepalive"));
     }
 }

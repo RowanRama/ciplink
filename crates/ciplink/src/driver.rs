@@ -32,9 +32,22 @@ mod sealed {
         fn write(&self, items: &[(&str, Value)]) -> Handle<Vec<TagResult>>;
         fn subscribe(&self, tags: &[&str], options: SubscribeOptions) -> Result<Subscription>;
     }
+
+    /// How a [`Cip`] driver's calls reach its CIP connection: what [`Cip`]'s default methods call. Sealed, so
+    /// callers outside the crate can neither call nor implement it.
+    pub trait CipHooks {
+        /// Runs `f` with the CIP connection, in the driver's order of requests.
+        fn with_connection<R: Send + 'static>(
+            &self,
+            f: impl FnOnce(&mut CipConnection) -> Result<R> + Send + 'static,
+        ) -> Result<R>;
+
+        /// Changes the CIP connection without I/O (after the request in flight).
+        fn update_connection<R>(&self, f: impl FnOnce(&mut CipConnection) -> R) -> R;
+    }
 }
 
-pub(crate) use sealed::SessionCore;
+pub(crate) use sealed::{CipHooks, SessionCore};
 
 impl<P: Protocol> SessionCore for Session<P> {
     fn open(&self) -> Handle<bool> {
@@ -162,19 +175,7 @@ pub trait Driver {
 /// The CIP connection's settings and services: connection size, socket timeout, generic and raw messages, module
 /// identity and browsing. Implemented by `CipDriver` (calls take the connection's lock) and by `LogixDriver` and
 /// `SlcDriver` (calls run on the session thread, in queue order).
-pub trait Cip {
-    /// Runs `f` with the CIP connection, in the driver's order of requests. Not for callers: the trait's methods
-    /// use it.
-    #[doc(hidden)]
-    fn with_connection<R: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut CipConnection) -> Result<R> + Send + 'static,
-    ) -> Result<R>;
-
-    /// Changes the CIP connection without I/O (after the request in flight). Not for callers.
-    #[doc(hidden)]
-    fn update_connection<R>(&self, f: impl FnOnce(&mut CipConnection) -> R) -> R;
-
+pub trait Cip: sealed::CipHooks {
     /// Maximum connected message size. A driver on a session answers as of the latest request or setter,
     /// without waiting for I/O.
     fn connection_size(&self) -> u16;

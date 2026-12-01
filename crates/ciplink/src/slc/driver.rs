@@ -142,7 +142,7 @@ impl crate::Driver for SlcDriver {
     }
 }
 
-impl crate::Cip for SlcDriver {
+impl crate::driver::CipHooks for SlcDriver {
     fn with_connection<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut CipConnection) -> Result<R> + Send + 'static,
@@ -153,7 +153,9 @@ impl crate::Cip for SlcDriver {
     fn update_connection<R>(&self, f: impl FnOnce(&mut CipConnection) -> R) -> R {
         self.session.update(|slc| f(&mut slc.cip.lock()))
     }
+}
 
+impl crate::Cip for SlcDriver {
     fn connection_size(&self) -> u16 {
         self.session.facts().connection_size
     }

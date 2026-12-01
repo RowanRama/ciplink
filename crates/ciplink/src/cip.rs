@@ -961,7 +961,7 @@ impl CipDriver {
     }
 }
 
-impl crate::Cip for CipDriver {
+impl crate::driver::CipHooks for CipDriver {
     fn with_connection<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut CipConnection) -> Result<R> + Send + 'static,
@@ -972,7 +972,9 @@ impl crate::Cip for CipDriver {
     fn update_connection<R>(&self, f: impl FnOnce(&mut CipConnection) -> R) -> R {
         f(&mut self.lock())
     }
+}
 
+impl crate::Cip for CipDriver {
     fn connection_size(&self) -> u16 {
         self.lock().connection_size()
     }

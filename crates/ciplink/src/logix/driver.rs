@@ -1180,7 +1180,7 @@ impl crate::Driver for LogixDriver {
     }
 }
 
-impl crate::Cip for LogixDriver {
+impl crate::driver::CipHooks for LogixDriver {
     fn with_connection<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut CipConnection) -> Result<R> + Send + 'static,
@@ -1191,7 +1191,9 @@ impl crate::Cip for LogixDriver {
     fn update_connection<R>(&self, f: impl FnOnce(&mut CipConnection) -> R) -> R {
         self.session.update(|state| f(&mut state.conn))
     }
+}
 
+impl crate::Cip for LogixDriver {
     fn connection_size(&self) -> u16 {
         self.session.facts().connection_size
     }

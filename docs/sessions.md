@@ -63,21 +63,26 @@ Every driver with a session takes them: Logix, SLC, Modbus and S7comm-plus.
 
 ## Socket timeout
 
-Every driver bounds a request it has sent the same way: the reply has `socket_timeout` **in all**, counted from
-when the driver starts waiting for it, however many pieces it arrives in. A reply that trickles in slower than
-that times out like a missing one. The same timeout bounds connecting and each send. A call that takes several
-requests (a tag list upload, a fragmented or multi-packet read) gives each request its own timeout; to bound how
-long a call may wait in the queue before it is sent, see `request_deadline` above.
+`socket_timeout` bounds connecting, each send and the wait for a reply. How it counts the reply depends on the
+driver:
 
-| Driver | Default `socket_timeout` | None |
-|---|---|---|
-| Logix, SLC, `CIPDriver` | 5 s | waits forever |
-| S7comm-plus | 10 s | waits forever |
-| Modbus | 1 s | not allowed |
+| Driver | Default `socket_timeout` | A reply has the timeout | None |
+|---|---|---|---|
+| Logix, SLC, `CIPDriver` | 5 s | in all | waits forever |
+| Modbus | 1 s | in all | not allowed |
+| S7comm-plus | 10 s | per read (between pieces) | waits forever |
 
-A timeout fails the request with a connection error (kind `timeout`), counts in `stats().timeouts` and drops the
-link: the session reconnects. Modbus RTU keeps the link and fails only that request's tags (see
-[Modbus](modbus.md)).
+**In all** counts from when the driver starts waiting for the reply, however many pieces it arrives in: a reply
+that trickles in slower than that times out like a missing one. S7comm-plus counts **per read** instead, since a
+large program's browse reply streams in for several seconds: it times out only when nothing arrives for the
+timeout. A call that takes several requests (a tag list upload, a fragmented or multi-packet read) gives each
+request its own timeout; to bound how long a call may wait in the queue before it is sent, see `request_deadline`
+above.
+
+On Logix, SLC, Modbus and S7comm-plus a timeout fails the request with a connection error (kind `timeout`), counts
+in `stats().timeouts` and drops the link: the session reconnects. Modbus RTU keeps the link and fails only that
+request's tags (see [Modbus](modbus.md)). `CIPDriver` has no session: a timeout returns the connection error and
+closes the connection, with no stats and no reconnect.
 
 ## Accessors never wait
 

@@ -3,7 +3,7 @@
 
 use crate::CommKind;
 use std::io::{Read, Write};
-use std::net::Shutdown;
+use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,10 +18,10 @@ use super::pdu::{
 };
 use super::tls::{self, Fingerprint, PIN_MISMATCH, SeenFingerprint};
 use crate::session::Traffic;
-use crate::transport::{DeadlineStream, tcp_stream};
+use crate::transport::tcp_stream;
 use crate::{Error, Result};
 
-type Tls = StreamOwned<ClientConnection, CotpStream<DeadlineStream>>;
+type Tls = StreamOwned<ClientConnection, CotpStream<TcpStream>>;
 
 /// The integrity counter a request takes (spec 6.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,16 +53,18 @@ fn comm(kind: CommKind, context: &str, e: impl std::fmt::Display) -> Error {
     Error::comm(kind, format!("S7comm-plus {context}: {e}"))
 }
 
-/// TCP connect within `timeout`, nodelay, keep-alive ([`tcp_stream`]), then the timeouts: each reply has
-/// `timeout` in all ([`DeadlineStream`]).
-fn tcp_connect(host: &str, port: u16, timeout: Option<Duration>) -> Result<DeadlineStream> {
-    let mut stream = DeadlineStream::new(tcp_stream(host, port, timeout)?);
-    stream.set_timeout(timeout).map_err(|e| {
-        Error::comm(
-            CommKind::Connect,
-            format!("Failed to open socket to {host}:{port}: {e}"),
-        )
-    })?;
+/// TCP connect within `timeout`, nodelay, keep-alive ([`tcp_stream`]), then the read and write timeouts.
+fn tcp_connect(host: &str, port: u16, timeout: Option<Duration>) -> Result<TcpStream> {
+    let stream = tcp_stream(host, port, timeout)?;
+    stream
+        .set_read_timeout(timeout)
+        .and_then(|()| stream.set_write_timeout(timeout))
+        .map_err(|e| {
+            Error::comm(
+                CommKind::Connect,
+                format!("Failed to open socket to {host}:{port}: {e}"),
+            )
+        })?;
     Ok(stream)
 }
 
@@ -158,7 +160,6 @@ impl Link {
     ) -> Result<Option<Link>> {
         let mut tcp = tcp_connect(host, port, timeout)?;
         let peer = tcp
-            .get_ref()
             .peer_addr()
             .map_err(|e| comm(CommKind::Connect, "socket", e))?;
         tcp.write_all(&cotp::connect_request())
@@ -271,12 +272,11 @@ impl Link {
         Ok(())
     }
 
-    /// Sets the timeout of later replies (each in all) and writes.
-    pub(crate) fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<()> {
-        self.tls
-            .sock
-            .get_mut()
-            .set_timeout(timeout)
+    /// Sets the timeout of later socket reads and writes.
+    pub(crate) fn set_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        let tcp = self.tls.sock.get_ref();
+        tcp.set_read_timeout(timeout)
+            .and_then(|()| tcp.set_write_timeout(timeout))
             .map_err(|e| comm(CommKind::Connect, "socket", e))
     }
 
@@ -376,7 +376,7 @@ impl Link {
             .and_then(|reply| pdu::parse_delete_object(&pdu::parse_response(&reply)?).map(|_| ()));
         self.tls.conn.send_close_notify();
         let _ = self.tls.flush();
-        let _ = self.tls.sock.get_ref().get_ref().shutdown(Shutdown::Both);
+        let _ = self.tls.sock.get_ref().shutdown(Shutdown::Both);
         result
     }
 }
