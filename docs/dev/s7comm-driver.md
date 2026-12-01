@@ -1,8 +1,8 @@
 # Classic S7comm driver: protocol notes and design
 
-Status: implemented on `wave3/s7-classic`: the Rust core (`crates/ciplink/src/s7`), the simulator
-(`crates/ciplink-sim/src/s7.rs`), every binding, the tag server (`protocol = "s7"`) and the user guide
-(`docs/s7.md`). Simulator only: no hardware run yet.
+Status: implemented (simulator only; no hardware run yet): the Rust core (`crates/ciplink/src/s7`), the
+simulator (`crates/ciplink-sim/src/s7.rs`), every binding, the tag server (`protocol = "s7"`) and the user guide
+(`docs/s7.md`).
 
 This page is for the engineers who build it; it is not part of the published wiki. Read
 [session-core.md](session-core.md) first: queue, session thread, reconnect, keep-alive, subscriptions and stats are

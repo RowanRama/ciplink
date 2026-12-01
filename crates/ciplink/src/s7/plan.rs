@@ -107,6 +107,9 @@ pub fn write_items(address: &Address, data: &[u8], max_bytes: usize) -> Vec<(Ite
             })
             .collect();
     }
+    if let S7Type::String(_) | S7Type::WString(_) = address.data_type {
+        return string_items(address, data, max_bytes);
+    }
     let items = match address.area {
         Area::Timer | Area::Counter => read_items(address, max_bytes),
         _ => byte_items(area, db, address.start, data.len(), max_bytes),
@@ -121,6 +124,32 @@ pub fn write_items(address: &Address, data: &[u8], max_bytes: usize) -> Vec<(Ite
             (item, bytes)
         })
         .collect()
+}
+
+/// A STRING / WSTRING write leaves each element's max-length field alone (the CPU's own value, which may differ
+/// from the address's) and sends only its current length and characters.
+fn string_items(address: &Address, data: &[u8], max_bytes: usize) -> Vec<(Item, Vec<u8>)> {
+    let (area, db) = base(address);
+    let size = address.data_type.size();
+    let mut out = Vec::new();
+    for (k, element) in data.chunks(size).enumerate() {
+        let (header, len) = match address.data_type {
+            S7Type::String(_) => (1, 1 + usize::from(element[1])),
+            _ => (
+                2,
+                2 + 2 * usize::from(u16::from_be_bytes([element[2], element[3]])),
+            ),
+        };
+        let bytes = &element[header..header + len];
+        let start = address.start + (k * size + header) as u32;
+        let mut at = 0;
+        for item in byte_items(area, db, start, bytes.len(), max_bytes) {
+            let n = item.bytes();
+            out.push((item, bytes[at..at + n].to_vec()));
+            at += n;
+        }
+    }
+    out
 }
 
 /// Consecutive groups of `items` that each fit one Read Var request and its reply.
@@ -221,10 +250,30 @@ mod tests {
             w.iter().map(|(i, d)| (i.address, d[0])).collect::<Vec<_>>(),
             [(7, 1), (8, 0), (9, 1)]
         );
-        let data: Vec<u8> = (0..=255).collect();
+        let mut data = vec![254, 254];
+        data.extend([b'x'; 254]);
         let w = write_items(&a("DB2.DBB0:STRING[254]"), &data, 212);
+        // the max-length byte is not written
         assert_eq!(w.len(), 2);
-        assert_eq!((w[1].0.address, w[1].1.len()), (212 * 8, 44));
+        assert_eq!((w[0].0.address, w[0].1[0]), (8, 254));
+        assert_eq!((w[1].0.address, w[1].1.len()), (213 * 8, 43));
+    }
+
+    #[test]
+    fn string_array_writes_skip_each_max_length() {
+        let w = write_items(
+            &a("MB10:STRING[3]{2}"),
+            &[3, 1, b'a', 0, 0, 3, 2, b'b', b'c'],
+            212,
+        );
+        assert_eq!(
+            w.iter()
+                .map(|(i, d)| (i.address / 8, d.clone()))
+                .collect::<Vec<_>>(),
+            [(11, vec![1, b'a']), (16, vec![2, b'b', b'c'])]
+        );
+        let w = write_items(&a("MB0:WSTRING[2]"), &[0, 2, 0, 1, 0, b'x'], 212);
+        assert_eq!((w[0].0.address, w[0].1.clone()), (16, vec![0, 1, 0, b'x']));
     }
 
     #[test]

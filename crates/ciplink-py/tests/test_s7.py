@@ -69,6 +69,7 @@ def test_reads_of_every_area(plc):
 
 
 def test_writes_land_as_the_simulator_encodes_them(sim, plc):
+    sim.cmd("set_bytes", area="DB", db=1, start=60, values=[8])  # the STRING's max length, which a write keeps
     w = plc.write(("DB1.DBD40:REAL", -2.5), ("DB1.DBW44:INT{3}", [1, 2, -1]), ("Q0.3", True), ("C2", 123),
                   ("DB1.DBB60:STRING[8]", "hi"))
     assert all(t.error is None for t in w), w

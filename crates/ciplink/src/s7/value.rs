@@ -8,6 +8,9 @@ use crate::s7plus::values::{
 };
 use crate::{TagError, Value};
 
+/// 2168-12-31, the last S7 DATE, in days since 1970-01-01.
+const DATE_LAST: i64 = DATE_EPOCH_1990 + 65_378;
+
 /// The value of `address` from its bytes (exactly [`Address::byte_len`] of them).
 pub fn decode(address: &Address, bytes: &[u8]) -> Value {
     if let (S7Type::Bool, Some(first)) = (address.data_type, address.bit) {
@@ -69,8 +72,8 @@ fn decode_one(t: S7Type, b: &[u8]) -> Value {
     }
 }
 
-/// The bytes of a write of `value` to `address` (BOOLs: one byte, 0 or 1, per bit). `name` is the tag for the
-/// error message.
+/// The bytes of a write of `value` to `address` (BOOLs: one byte, 0 or 1, per bit; a STRING / WSTRING: its
+/// header and characters, array elements padded to their declared size). `name` is the tag for the error message.
 pub fn encode(name: &str, address: &Address, value: &Value) -> Result<Vec<u8>, TagError> {
     if address.count == 1 {
         return encode_one(name, address.data_type, value);
@@ -89,8 +92,11 @@ pub fn encode(name: &str, address: &Address, value: &Value) -> Result<Vec<u8>, T
             &format!("expected {} values, got {}", address.count, items.len()),
         ));
     }
+    // a STRING / WSTRING is shorter than its declared size: pad it so element k starts at k * size
+    let size = address.data_type.size();
     let mut out = Vec::with_capacity(address.byte_len());
-    for item in items {
+    for (k, item) in items.iter().enumerate() {
+        out.resize(k * size, 0);
         out.extend(encode_one(name, address.data_type, item)?);
     }
     Ok(out)
@@ -153,10 +159,10 @@ fn encode_one(name: &str, t: S7Type, value: &Value) -> Result<Vec<u8>, TagError>
         }
         S7Type::Date => {
             let days = parse_date(text(name, value)?).ok_or_else(|| bad("expected YYYY-MM-DD"))?;
-            u16::try_from(days - DATE_EPOCH_1990)
-                .map_err(|_| bad("DATE holds 1990-01-01 to 2168-12-31"))?
-                .to_be_bytes()
-                .to_vec()
+            if !(DATE_EPOCH_1990..=DATE_LAST).contains(&days) {
+                return Err(bad("DATE holds 1990-01-01 to 2168-12-31"));
+            }
+            ((days - DATE_EPOCH_1990) as u16).to_be_bytes().to_vec()
         }
         S7Type::TimeOfDay => {
             let ns = parse_time(text(name, value)?).ok_or_else(|| bad("expected HH:MM:SS.mmm"))?;
@@ -270,6 +276,16 @@ mod tests {
             encode("t", &a("M0.0"), &Value::Bool(true)).expect("bool"),
             [1]
         );
+        // array elements start at their declared offsets
+        let ab = Value::Array(vec![Value::String("a".into()), Value::String("b".into())]);
+        assert_eq!(
+            encode("t", &a("MB0:STRING[3]{2}"), &ab).expect("strings"),
+            [3, 1, b'a', 0, 0, 3, 1, b'b']
+        );
+        assert_eq!(
+            encode("t", &a("MB0:DATE"), &Value::String("2168-12-31".into())).expect("date"),
+            [0xFF, 0x62]
+        );
     }
 
     #[test]
@@ -283,6 +299,7 @@ mod tests {
             ("MW0:INT{2}", Value::Array(vec![Value::Int(1)])),
             ("C0", Value::Int(1000)),
             ("MW0:DATE", Value::String("1989-12-31".into())),
+            ("MW0:DATE", Value::String("2169-01-01".into())),
         ] {
             let e = encode("t", &a(address), &value).expect_err(address);
             assert_eq!(e.kind, ErrorKind::BadValue, "{address}");

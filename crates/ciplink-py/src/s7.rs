@@ -1,25 +1,13 @@
 //! The classic S7 driver for Python (`ciplink.S7Driver`'s core): S7-300 / S7-400, and S7-1200 / S7-1500 with
 //! PUT/GET, over S7comm.
 
-use std::time::Duration;
-
 use ciplink::s7::{CpuInfo, S7Driver, S7Options};
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 
+use crate::modbus::seconds;
 use crate::session::{self, PySubscription};
 use crate::{IntoPy, pairs, sync_log_level, tag_results, write_items, written_results};
-
-fn seconds(s: f64) -> PyResult<Duration> {
-    if s.is_finite() && s > 0.0 {
-        Ok(Duration::from_secs_f64(s))
-    } else {
-        Err(PyValueError::new_err(
-            "socket_timeout must be a positive finite number of seconds",
-        ))
-    }
-}
 
 fn info_dict<'py>(py: Python<'py>, i: &CpuInfo) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -70,7 +58,7 @@ impl PyS7Driver {
         hex_dump: bool,
     ) -> PyResult<Self> {
         let options = S7Options {
-            socket_timeout: seconds(socket_timeout)?,
+            socket_timeout: seconds(socket_timeout, "socket_timeout")?,
             rack,
             slot,
             connection_type,
@@ -217,7 +205,7 @@ impl PyS7Driver {
     }
 
     fn set_socket_timeout(&self, py: Python<'_>, seconds_: f64) -> PyResult<()> {
-        let timeout = seconds(seconds_)?;
+        let timeout = seconds(seconds_, "socket_timeout")?;
         py.detach(|| self.inner.set_socket_timeout(timeout)).py()
     }
 

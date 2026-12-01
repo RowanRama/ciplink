@@ -47,9 +47,31 @@ fn byte_type() -> impl Strategy<Value = S7Type> {
     ]
 }
 
+/// `a` moved down (and its count cut) until its last value fits the address field, as a parsed address must.
+fn fit(mut a: Address) -> Address {
+    let timer_or_counter = matches!(a.area, Area::Timer | Area::Counter);
+    let limit = if timer_or_counter {
+        0x1_0000
+    } else {
+        0x20_0000
+    };
+    let len = |a: &Address| {
+        if timer_or_counter {
+            usize::from(a.count)
+        } else {
+            a.byte_len()
+        }
+    };
+    while len(&a) > limit {
+        a.count /= 2;
+    }
+    a.start = a.start.min((limit - len(&a)) as u32);
+    a
+}
+
 fn address() -> impl Strategy<Value = Address> {
     let count = prop_oneof![Just(1u16), 1u16..=u16::MAX];
-    prop_oneof![
+    let any_address = prop_oneof![
         (area(), 0u32..=0x1F_FFFF, 0u8..8, count.clone()).prop_map(|(area, start, bit, count)| {
             Address {
                 area,
@@ -79,7 +101,8 @@ fn address() -> impl Strategy<Value = Address> {
             },
             count,
         }),
-    ]
+    ];
+    any_address.prop_map(fit)
 }
 
 proptest! {

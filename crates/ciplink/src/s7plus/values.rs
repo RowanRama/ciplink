@@ -14,7 +14,7 @@ pub(crate) const DTL_RID: u32 = 0x0200_0043;
 // ------------------------------------------------------------------------------------------------ dates
 
 /// Days since 1970-01-01 of a civil date (proleptic Gregorian).
-pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -25,7 +25,7 @@ pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 /// The civil date of days since 1970-01-01.
-pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -39,11 +39,11 @@ pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 /// 1 = Sunday ... 7 = Saturday.
-pub(crate) fn weekday(days: i64) -> u8 {
+fn weekday(days: i64) -> u8 {
     ((days + 4).rem_euclid(7) + 1) as u8
 }
 
-pub(crate) const DAY_NS: u64 = 86_400_000_000_000;
+const DAY_NS: u64 = 86_400_000_000_000;
 pub(crate) const DATE_EPOCH_1990: i64 = 7305; // days from 1970-01-01 to 1990-01-01
 
 pub(crate) fn fmt_date(days: i64) -> String {
@@ -60,7 +60,7 @@ pub(crate) fn fmt_time(ns_of_day: u64, digits: usize) -> String {
     format!("{base}.{}", &frac[..digits])
 }
 
-pub(crate) fn fmt_datetime(ns_since_1970: i128, digits: usize) -> String {
+fn fmt_datetime(ns_since_1970: i128, digits: usize) -> String {
     let days = ns_since_1970.div_euclid(i128::from(DAY_NS)) as i64;
     let ns = ns_since_1970.rem_euclid(i128::from(DAY_NS)) as u64;
     format!("{}T{}", fmt_date(days), fmt_time(ns, digits))
@@ -109,7 +109,7 @@ pub(crate) fn parse_date(s: &str) -> Option<i64> {
 }
 
 /// Parses `YYYY-MM-DD[T| ]HH:MM:SS[.f]` (the time is optional) to ns since 1970-01-01.
-pub(crate) fn parse_datetime(s: &str) -> Option<i128> {
+fn parse_datetime(s: &str) -> Option<i128> {
     let s = s.trim();
     let (date, time) = match s.find(['T', ' ']) {
         Some(i) => (&s[..i], Some(&s[i + 1..])),

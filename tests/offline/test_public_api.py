@@ -7,7 +7,7 @@ import pytest
 # module -> names imported from it in docs/, examples/ or the API reference (docs/api-python.md, cip-reference.md)
 PUBLIC = {
     "ciplink": [
-        "LogixDriver", "SLCDriver", "CIPDriver", "ModbusDriver", "S7PlusDriver", "Subscription", "ConnectionEvent",
+        "LogixDriver", "SLCDriver", "CIPDriver", "ModbusDriver", "S7PlusDriver", "S7Driver", "Subscription", "ConnectionEvent",
         "Tag", "ErrorKind", "TagError", "Trend", "TrendSample", "TrendPen", "LogixMetadataCredentials", "Adapter",
         "PycommError", "CommError", "DataError", "BufferEmptyError", "ResponseError", "RequestError",
         "Services", "ClassCode", "DataTypes", "Struct", "Array", "DINT", "INT", "USINT", "UINT", "REAL", "STRING",
@@ -49,6 +49,7 @@ PUBLIC = {
     "ciplink.slc_driver": ["SLCDriver"],
     "ciplink.modbus_driver": ["ModbusDriver"],
     "ciplink.s7plus_driver": ["S7PlusDriver"],
+    "ciplink.s7_driver": ["S7Driver"],
 }
 
 

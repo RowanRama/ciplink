@@ -1,6 +1,6 @@
 # Connection diagnostics
 
-Every driver with a session (Logix, SLC, Modbus and S7comm-plus) keeps counters of its connection: what it sent and
+Every driver with a session (Logix, SLC, Modbus, classic S7 and S7comm-plus) keeps counters of its connection: what it sent and
 received, how long replies took, what failed, how often it reconnected and what is waiting in its queue. Ask for
 them with `stats()`. It never waits for I/O, so you can call it from a health check or a status page while a request
 or a reconnect is in flight. The plain CIP driver has no session and no stats.
@@ -10,8 +10,8 @@ the last error and reconnect cause; the connection state and the queue stay as t
 
 ## What each field means
 
-Frame counters count what went over the wire, one per request frame: a CIP encapsulation frame, a Modbus ADU or an
-S7comm-plus PDU. The driver's own frames count too: Register Session, Forward Open, the tag list upload and the
+Frame counters count what went over the wire, one per request frame: a CIP encapsulation frame, a Modbus ADU, a classic S7
+PDU or an S7comm-plus PDU. The driver's own frames count too: Register Session, Forward Open, the tag list upload and the
 keep-alive. Call counters count your requests as the session ran them. Reads of several callers that went out as one
 read count once.
 
@@ -33,7 +33,7 @@ read count once.
 | `oldest_queued` | how long the oldest of them has waited, in seconds; none with an empty queue |
 | `bytes_sent`, `bytes_received` | bytes of the frames sent and received. S7comm-plus counts the PDUs inside TLS |
 | `crc_errors` | Modbus RTU replies with a bad CRC. 0 for other drivers |
-| `bad_frames` | Modbus replies that were malformed or short (part of a reply, then silence: also a timeout), came from the wrong unit or function, or did not answer the request (a Modbus TCP reply with another transaction id; it is not counted in `replies`). 0 for other drivers |
+| `bad_frames` | Modbus replies that were malformed or short (part of a reply, then silence: also a timeout), came from the wrong unit or function, or did not answer the request (a Modbus TCP reply with another transaction id; it is not counted in `replies`); classic S7 replies that were malformed or carried the wrong PDU reference. 0 for other drivers |
 
 A few patterns to read them by:
 

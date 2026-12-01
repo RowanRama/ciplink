@@ -390,14 +390,14 @@ Options (C keys; C# properties of `S7Options` in brackets):
 | `ciplink_s7_pdu_size` | `pdu_size()` | `PduSize` | the negotiated PDU size, 0 before the first open; no I/O |
 
 ```cpp
-ciplink::S7 plc("192.168.0.40", "{\"slot\": 2}");
+ciplink::S7 plc("192.0.2.40", "{\"slot\": 2}");
 plc.open();
 auto r = plc.read({"DB1.DBD0:REAL", "DB1.DBW4:INT", "Q0.0"});
 plc.write_tag("DB2.DBB0:STRING[20]", "Batch7");
 ```
 
 ```csharp
-using var plc = new S7Driver("192.168.0.40", new S7Options { Slot = 2 });
+using var plc = new S7Driver("192.0.2.40", new S7Options { Slot = 2 });
 plc.Open();
 IReadOnlyList<Tag> r = await plc.ReadAsync("DB1.DBD0:REAL", "MW10");
 plc.Write(("DB1.DBD0:REAL", 2.5), ("M10.0", true));

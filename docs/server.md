@@ -177,7 +177,7 @@ names their addresses:
 ```toml
 [plc.Press]
 protocol = "s7"
-path = "192.168.1.30"
+path = "192.0.2.30"
 [plc.Press.s7]                       # optional driver options
 rack = 0
 slot = 2                             # an S7-300 (1 on an S7-1200 / S7-1500)

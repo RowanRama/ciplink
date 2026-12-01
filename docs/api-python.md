@@ -108,7 +108,7 @@ A Siemens S7-300 / S7-400, or an S7-1200 / S7-1500 with PUT/GET enabled, over cl
 ```python
 from ciplink import S7Driver
 
-with S7Driver("10.20.30.50", rack=0, slot=2) as plc:
+with S7Driver("192.0.2.50", rack=0, slot=2) as plc:
     speed, label = plc.read("DB1.DBD0:REAL", "DB2.DBB0:STRING[20]")
     plc.write(("DB1.DBW4:INT", -3), ("Q0.0", True))
     print(plc.pdu_size, plc.get_plc_info())

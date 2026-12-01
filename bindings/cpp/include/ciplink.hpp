@@ -1242,7 +1242,7 @@ public:
 /// get_identity, connection_size, ...) throw ciplink::Error (Unsupported).
 class S7 : public Driver {
 public:
-    /// `path` like "192.168.0.10" or "192.168.0.10:102"; `options_json` see ciplink_s7_new, e.g.
+    /// `path` like "192.0.2.10" or "192.0.2.10:102"; `options_json` see ciplink_s7_new, e.g.
     /// {"rack": 0, "slot": 2}.
     explicit S7(const std::string& path, const std::string& options_json = "")
         : Driver(ciplink_s7_new, path, options_json) {}

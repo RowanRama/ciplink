@@ -120,10 +120,6 @@ pub(crate) struct S7 {
     traffic: Arc<Traffic>,
 }
 
-fn comm(kind: CommKind, message: impl Into<String>) -> Error {
-    Error::comm(kind, message)
-}
-
 fn failed(tag: &str, data_type: Option<String>, error: TagError) -> TagResult {
     TagResult {
         tag: tag.to_owned(),
@@ -139,7 +135,7 @@ type ItemData = std::result::Result<Vec<u8>, u8>;
 /// A malformed reply: counted, and a protocol CommError.
 fn bad_frame(traffic: &Traffic, e: &dyn fmt::Display) -> Error {
     traffic.bad_frame();
-    comm(CommKind::Protocol, format!("S7 reply malformed: {e}"))
+    Error::comm(CommKind::Protocol, format!("S7 reply malformed: {e}"))
 }
 
 /// The error of a request the CPU answered with an error class and code in its header.
@@ -213,7 +209,7 @@ impl S7 {
         let endpoint = format!("{}:{}", self.host, self.port);
         let traffic = Arc::clone(&self.traffic);
         let Some(stream) = self.stream.as_mut() else {
-            return Err(comm(
+            return Err(Error::comm(
                 CommKind::NotConnected,
                 "not connected: call open() first",
             ));
@@ -225,14 +221,14 @@ impl S7 {
             stream
                 .write_all(&frames)
                 .and_then(|()| stream.flush())
-                .map_err(|e| comm(CommKind::of_io(&e), format!("S7 send failed: {e}")))?;
+                .map_err(|e| Error::comm(CommKind::of_io(&e), format!("S7 send failed: {e}")))?;
             let mut raw = Vec::new();
             let mut reply = Vec::new();
             loop {
                 let frame = Self::read_frame(stream).map_err(|e| match CommKind::of_io(&e) {
                     CommKind::Timeout => {
                         traffic.timeout();
-                        comm(
+                        Error::comm(
                             CommKind::Timeout,
                             format!(
                                 "no reply from {endpoint} within {} s",
@@ -241,7 +237,7 @@ impl S7 {
                         )
                     }
                     CommKind::Other if e.kind() == io::ErrorKind::Other => bad_frame(&traffic, &e),
-                    kind => comm(kind, format!("S7 connection broken: {e}")),
+                    kind => Error::comm(kind, format!("S7 connection broken: {e}")),
                 })?;
                 let (payload, eot) =
                     pdu::dt_payload(&frame).map_err(|e| bad_frame(&traffic, &e))?;
@@ -281,8 +277,9 @@ impl S7 {
         self.set_link(None);
         let timeout = self.options.socket_timeout;
         let mut stream = tcp_stream(&self.host, self.port, Some(timeout))?;
-        let cotp =
-            |e: &dyn fmt::Display| comm(CommKind::Connect, format!("S7 COTP connect failed: {e}"));
+        let cotp = |e: &dyn fmt::Display| {
+            Error::comm(CommKind::Connect, format!("S7 COTP connect failed: {e}"))
+        };
         stream
             .set_read_timeout(Some(timeout))
             .and_then(|()| stream.set_write_timeout(Some(timeout)))
@@ -312,11 +309,11 @@ impl S7 {
         let negotiated = (|| {
             let r = pdu::parse_reply(&reply).map_err(|e| self.bad(e))?;
             if r.error != 0 {
-                return Err(comm(CommKind::Refused, header_message(r.error)));
+                return Err(Error::comm(CommKind::Refused, header_message(r.error)));
             }
             let n = pdu::parse_setup(r.param).map_err(|e| self.bad(e))?;
             if n.pdu_size < 64 {
-                return Err(comm(
+                return Err(Error::comm(
                     CommKind::Protocol,
                     format!(
                         "S7 setup communication negotiated a PDU of {} bytes",
@@ -542,10 +539,9 @@ impl S7 {
     }
 
     fn cpu_info(&mut self) -> Result<CpuInfo> {
-        let pdu_size = self
-            .negotiated
-            .map(|n| n.pdu_size)
-            .ok_or_else(|| comm(CommKind::NotConnected, "not connected: call open() first"))?;
+        let pdu_size = self.negotiated.map(|n| n.pdu_size).ok_or_else(|| {
+            Error::comm(CommKind::NotConnected, "not connected: call open() first")
+        })?;
         let field = |r: &Option<Vec<u8>>, range: std::ops::Range<usize>| {
             r.as_ref()
                 .and_then(|r| r.get(range.start..range.end.min(r.len())))
@@ -798,7 +794,7 @@ impl S7Driver {
                     stream
                         .set_read_timeout(Some(timeout))
                         .and_then(|()| stream.set_write_timeout(Some(timeout)))
-                        .map_err(|e| comm(CommKind::Other, e.to_string()))?;
+                        .map_err(|e| Error::comm(CommKind::Other, e.to_string()))?;
                 }
                 Ok(())
             })

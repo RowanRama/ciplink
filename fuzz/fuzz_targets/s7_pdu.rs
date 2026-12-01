@@ -32,7 +32,7 @@ fuzz_target!(|data: &[u8]| {
     }
     if let Ok(reply) = parse_reply(data) {
         let _ = parse_setup(reply.param);
-        // the first data byte picks how many items the reply should hold
+        // the last data byte picks how many items the reply should hold
         let expected = usize::from(data.last().copied().unwrap_or(0) % 32);
         if let Ok(items) = parse_read_reply(&reply, expected) {
             assert_eq!(items.len(), expected);

@@ -179,6 +179,10 @@ fn every_type_reads_and_writes() {
         sim.bytes(DB1, 100, 7).unwrap(),
         [10, 5, b'h', b'e', b'l', b'l', b'o']
     );
+    // a write leaves the CPU's max length alone, even when the address gives another one
+    write_ok(&d, "DB1.DBB100:STRING", Value::String("hi".into()));
+    assert_eq!(sim.bytes(DB1, 100, 4).unwrap(), [10, 2, b'h', b'i']);
+    sim.set_bytes(DB1, 120, &[0, 4]).unwrap();
     write_ok(&d, "DB1.DBB120:WSTRING[4]", Value::String("Ωx".into()));
     assert_eq!(
         sim.bytes(DB1, 120, 8).unwrap(),
@@ -188,6 +192,16 @@ fn every_type_reads_and_writes() {
         value(&d, "DB1.DBB120:WSTRING[4]"),
         Value::String("Ωx".into())
     );
+    // a STRING array: each element at its own offset
+    sim.set_bytes(DB1, 140, &[3, 0, 0, 0, 0, 3, 0, 0, 0, 0])
+        .unwrap();
+    let ab = Value::Array(vec![Value::String("a".into()), Value::String("bc".into())]);
+    write_ok(&d, "DB1.DBB140:STRING[3]{2}", ab.clone());
+    assert_eq!(
+        sim.bytes(DB1, 140, 10).unwrap(),
+        [3, 1, b'a', 0, 0, 3, 2, b'b', b'c', 0]
+    );
+    assert_eq!(value(&d, "DB1.DBB140:STRING[3]{2}"), ab);
 
     // bits: one bit of a byte, the others untouched
     sim.set_bytes(S7Area::Marker, 0, &[0b1000_0001]).unwrap();

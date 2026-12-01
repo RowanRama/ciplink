@@ -347,13 +347,23 @@ fn parse(text: &str) -> Option<Address> {
     if (data_type == S7Type::Bool) != bit.is_some() {
         return None;
     }
-    Some(Address {
+    let address = Address {
         area,
         start,
         bit,
         data_type,
         count,
-    })
+    };
+    // the last value must fit the address field too, or a later item would wrap to a low address
+    let end = match area {
+        Area::Timer | Area::Counter => u64::from(start) + u64::from(count),
+        _ => u64::from(start) + address.byte_len() as u64,
+    };
+    let limit = match area {
+        Area::Timer | Area::Counter => 0x1_0000,
+        _ => u64::from(MAX_BYTE) + 1,
+    };
+    (end <= limit).then_some(address)
 }
 
 impl fmt::Display for Address {
@@ -433,6 +443,8 @@ mod tests {
         assert_eq!(a("DB1.DBX0.6{4}").byte_len(), 2);
         assert_eq!(a("MB0:TOD").data_type, S7Type::TimeOfDay);
         assert_eq!(a("MB0:DT").data_type.size(), 8);
+        assert_eq!(a("MW2097150").start, 2_097_150);
+        assert_eq!(a("T65535").start, 65535);
     }
 
     #[test]
@@ -456,6 +468,10 @@ mod tests {
             "DB1.DBX0.0:INT",
             "DB1.DBW2:INT{",
             "IW1.2",
+            "MB2097100:STRING[254]",
+            "MW2097150:INT{2}",
+            "DB1.DBB0:WSTRING[16382]{100}",
+            "T65535{2}",
         ] {
             let e = Address::parse(s).expect_err(s);
             assert_eq!(e.kind, ErrorKind::BadRequest, "{s}");
