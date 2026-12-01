@@ -7,6 +7,7 @@ API is documented and how its calls map to the others.
 |---|---|---|
 | Rust | [`ciplink`](https://crates.io/crates/ciplink), [`ciplink-server`](https://crates.io/crates/ciplink-server) | [docs.rs/ciplink](https://docs.rs/ciplink), [docs.rs/ciplink-server](https://docs.rs/ciplink-server) |
 | C# | [`Ciplink`](https://www.nuget.org/packages/Ciplink) on NuGet | XML documentation in the package (shown by IntelliSense) |
+| Java | `io.github.rowanrama:ciplink` on Maven Central | [Java](java.md), and the Javadoc in the package |
 | C++ | `ciplink.hpp`, header-only C++17 | the comments in [`ciplink.hpp`](https://github.com/RowanRama/ciplink/blob/main/bindings/cpp/include/ciplink.hpp) |
 | C | `ciplink.h` and the libraries in the `ciplink-ffi` archives of each [release](https://github.com/RowanRama/ciplink/releases) | the comments in [`ciplink.h`](https://github.com/RowanRama/ciplink/blob/main/crates/ciplink-ffi/include/ciplink.h) |
 | Python | [`ciplink`](https://pypi.org/project/ciplink/) on PyPI | [Python API](api-python.md) |
@@ -19,35 +20,37 @@ and the CIP drivers' connection settings, generic messages and browsing (`connec
 `generic_message`, `get_module_info`, `browse_port`, ...) the `ciplink::Cip` trait's. Bring both into scope with
 `use ciplink::prelude::*;`.
 
-| Python | Rust | C# | C++ | C |
-|---|---|---|---|---|
-| `LogixDriver(path, **options)` | `LogixDriver::new(path, LogixOptions)` | `new LogixDriver(path, LogixOptions)` | `ciplink::Logix(path, options_json)` | `ciplink_logix_new` |
-| `SLCDriver` | `SlcDriver` | `SlcDriver` | `ciplink::Slc` | `ciplink_slc_new` |
-| `CIPDriver` | `CipDriver` | `CipDriver` | `ciplink::Cip` | `ciplink_cip_new` |
-| `ModbusDriver(path, map_file)` | `ModbusDriver::new(path, ModbusOptions)` | `new ModbusDriver(path, ModbusOptions)` | `ciplink::Modbus(path, options_json)` | `ciplink_modbus_new` (see [Modbus](#modbus-c-c-and-c)) |
-| `S7PlusDriver(path, **options)` | `S7PlusDriver::new(path, S7PlusOptions)` | `new S7PlusDriver(path, S7PlusOptions)` | `ciplink::S7Plus(path, options_json)` | `ciplink_s7plus_new` (see [S7comm-plus](#s7comm-plus-c-c-and-c)) |
-| `S7Driver(path, **options)` | `S7Driver::new(path, S7Options)` | `new S7Driver(path, S7Options)` | `ciplink::S7(path, options_json)` | `ciplink_s7_new` (see [classic S7](#classic-s7-c-c-and-c)) |
-| `OpcUaDriver(url, **options)` | `OpcUaDriver::new(url, OpcUaOptions)` (feature `opcua`) | `new OpcUaDriver(url, OpcUaOptions)` | `ciplink::OpcUa(url, options_json)` | `ciplink_opcua_new` (see [OPC UA](#opc-ua-c-c-and-c)) |
-| `open()`, `close()` | `open()`, `close()` | `Open()`, `Close()` | `open()`, `close()` | `ciplink_open`, `ciplink_close` |
-| `read(*tags)` | `read(&[tags])` | `Read(params tags)` | `read({tags})`, `read_tag` | `ciplink_read` |
-| `write(*(tag, value))` | `write(&[(tag, Value)])` | `Write(params (tag, value))` | `write({{tag, value}})`, `write_tag` | `ciplink_write` |
-| `tags`, `data_types`, `info` | `tags()`, `data_types()`, `info()` (a `ControllerInfo`) | `Tags()`, `DataTypes()`, `Info()` | `tags_json()`, `data_types_json()`, `info_json()` | `ciplink_tags`, `ciplink_data_types`, `ciplink_info` |
-| `get_tag_list(program)` | `get_tag_list(program, cache, filter)` | `TagList(program)` | `tag_list_json(program)` | `ciplink_tag_list` |
-| `get_tag_info(name)` | `get_tag_info(name)` | `TagInfo(name)` | `tag_info_json(name)` | `ciplink_tag_info` |
-| `get_tag_descriptions(*tags)` | `get_tag_descriptions(&[tags], language, encoding)` | `GetTagDescriptions(tags)` | `get_tag_descriptions({tags})` | `ciplink_get_tag_descriptions` |
-| `trend(*tags, period_ms=)` | `trend(&[tags], TrendOptions)` | `Trend(tags, TrendOptions)` | `trend({tags}, period_ms)` | `ciplink_trend_start` |
-| `generic_message(...)` | `generic_message(&GenericMessage)` | `GenericMessage(Message)` | `generic_message(Message)` | `ciplink_generic_message` |
-| `CIPDriver.discover()` | `CipDriver::discover(broadcast)` | `CipDriver.Discover()` | `ciplink::discover()` | `ciplink_discover` |
-| `get_ports(route)` | `ports_at(route)` | `GetPorts(route)` | `get_ports(route)` | `ciplink_get_ports` |
-| `browse_port(route, port)`, `iter_port` | `browse_port(...)`, `scan_port(...)` | `BrowsePort`, `ScanPort` | `browse_port`, `scan_port` | `ciplink_browse_port`, `ciplink_scan_port` |
-| `get_app(route)` | `app_at(route)` | `GetApp(route)` | `get_app(route)` | `ciplink_get_app` |
-| `ciplink.server.TagServer` | `ciplink_server::ServerHandle` | `TagServer` | `ciplink::Server` | `ciplink_server_start` |
-| `ciplink.Adapter(inputs=..., ...)` | `adapter::Adapter::start(AdapterConfig)` | `new Adapter(AdapterConfig)` | `ciplink::Adapter(AdapterConfig)` | `ciplink_adapter_start(config_json)` |
-| `next_event(timeout)` | `next_event(Some(timeout))` | `NextEvent(timeout)` | `next_event(timeout)` | `ciplink_adapter_next_event` |
+| Python | Rust | C# | Java | C++ | C |
+|---|---|---|---|---|---|
+| `LogixDriver(path, **options)` | `LogixDriver::new(path, LogixOptions)` | `new LogixDriver(path, LogixOptions)` | `new LogixDriver(path, LogixOptions)` | `ciplink::Logix(path, options_json)` | `ciplink_logix_new` |
+| `SLCDriver` | `SlcDriver` | `SlcDriver` | `SlcDriver` | `ciplink::Slc` | `ciplink_slc_new` |
+| `CIPDriver` | `CipDriver` | `CipDriver` | `CipDriver` | `ciplink::Cip` | `ciplink_cip_new` |
+| `ModbusDriver(path, map_file)` | `ModbusDriver::new(path, ModbusOptions)` | `new ModbusDriver(path, ModbusOptions)` | `new ModbusDriver(path, ModbusOptions)` | `ciplink::Modbus(path, options_json)` | `ciplink_modbus_new` (see [Modbus](#modbus-c-c-and-c)) |
+| `S7PlusDriver(path, **options)` | `S7PlusDriver::new(path, S7PlusOptions)` | `new S7PlusDriver(path, S7PlusOptions)` | `new S7PlusDriver(path, S7PlusOptions)` | `ciplink::S7Plus(path, options_json)` | `ciplink_s7plus_new` (see [S7comm-plus](#s7comm-plus-c-c-and-c)) |
+| `S7Driver(path, **options)` | `S7Driver::new(path, S7Options)` | `new S7Driver(path, S7Options)` | `new S7Driver(path, S7Options)` | `ciplink::S7(path, options_json)` | `ciplink_s7_new` (see [classic S7](#classic-s7-c-c-and-c)) |
+| `OpcUaDriver(url, **options)` | `OpcUaDriver::new(url, OpcUaOptions)` (feature `opcua`) | `new OpcUaDriver(url, OpcUaOptions)` | `new OpcUaDriver(url, OpcUaOptions)` | `ciplink::OpcUa(url, options_json)` | `ciplink_opcua_new` (see [OPC UA](#opc-ua-c-c-and-c)) |
+| `open()`, `close()` | `open()`, `close()` | `Open()`, `Close()` | `open()`, `disconnect()` / `close()` | `open()`, `close()` | `ciplink_open`, `ciplink_close` |
+| `read(*tags)` | `read(&[tags])` | `Read(params tags)` | `read(tags...)` | `read({tags})`, `read_tag` | `ciplink_read` |
+| `write(*(tag, value))` | `write(&[(tag, Value)])` | `Write(params (tag, value))` | `write(Map.entry(tag, value)...)` | `write({{tag, value}})`, `write_tag` | `ciplink_write` |
+| `tags`, `data_types`, `info` | `tags()`, `data_types()`, `info()` (a `ControllerInfo`) | `Tags()`, `DataTypes()`, `Info()` | `tags()`, `dataTypes()`, `info()` | `tags_json()`, `data_types_json()`, `info_json()` | `ciplink_tags`, `ciplink_data_types`, `ciplink_info` |
+| `get_tag_list(program)` | `get_tag_list(program, cache, filter)` | `TagList(program)` | `tagList(program, cache, filter)` | `tag_list_json(program)` | `ciplink_tag_list` |
+| `get_tag_info(name)` | `get_tag_info(name)` | `TagInfo(name)` | `tagInfo(name)` | `tag_info_json(name)` | `ciplink_tag_info` |
+| `get_tag_descriptions(*tags)` | `get_tag_descriptions(&[tags], language, encoding)` | `GetTagDescriptions(tags)` | `getTagDescriptions(tags...)` | `get_tag_descriptions({tags})` | `ciplink_get_tag_descriptions` |
+| `trend(*tags, period_ms=)` | `trend(&[tags], TrendOptions)` | `Trend(tags, TrendOptions)` | `trend(tags, TrendOptions)` | `trend({tags}, period_ms)` | `ciplink_trend_start` |
+| `generic_message(...)` | `generic_message(&GenericMessage)` | `GenericMessage(Message)` | `genericMessage(CipMessage)` | `generic_message(Message)` | `ciplink_generic_message` |
+| `CIPDriver.discover()` | `CipDriver::discover(broadcast)` | `CipDriver.Discover()` | `CipDriver.discover(broadcast)` | `ciplink::discover()` | `ciplink_discover` |
+| `get_ports(route)` | `ports_at(route)` | `GetPorts(route)` | `getPorts(route)` | `get_ports(route)` | `ciplink_get_ports` |
+| `browse_port(route, port)`, `iter_port` | `browse_port(...)`, `scan_port(...)` | `BrowsePort`, `ScanPort` | `browsePort`, `scanPort` | `browse_port`, `scan_port` | `ciplink_browse_port`, `ciplink_scan_port` |
+| `get_app(route)` | `app_at(route)` | `GetApp(route)` | `getApp(route)` | `get_app(route)` | `ciplink_get_app` |
+| `ciplink.server.TagServer` | `ciplink_server::ServerHandle` | `TagServer` | `new TagServer(config, mock, host, port)` | `ciplink::Server` | `ciplink_server_start` |
+| `ciplink.Adapter(inputs=..., ...)` | `adapter::Adapter::start(AdapterConfig)` | `new Adapter(AdapterConfig)` | `new Adapter(AdapterConfig)` | `ciplink::Adapter(AdapterConfig)` | `ciplink_adapter_start(config_json)` |
+| `next_event(timeout)` | `next_event(Some(timeout))` | `NextEvent(timeout)` | `nextEvent(timeout)` | `next_event(timeout)` | `ciplink_adapter_next_event` |
 
 In C# every driver is thread-safe and `IDisposable`; `ReadAsync` and `WriteAsync` queue a read or write and return a
 task that the driver completes, without a thread waiting (see [below](#async-subscriptions-and-connection-events-c)). In C++ the classes are movable RAII wrappers that throw `ciplink::Error`; `handle()` gives the raw C handle for
-calls the wrapper doesn't cover.
+calls the wrapper doesn't cover. In Java every driver is thread-safe and `AutoCloseable`; `readAsync` and
+`writeAsync` return a `CompletableFuture` that the driver completes, and subscriptions deliver to listeners and
+`Flow.Publisher` subscribers: see [Java](java.md).
 
 ## Using the C library
 
@@ -64,7 +67,8 @@ Rules of the C ABI:
   removed or its signature changed, a struct layout, an enum value or an ownership rule changed. New functions and
   new enum values keep it. Compare the two once before your first call. The C++ and C# wrappers do this on their
   first constructor and throw `ciplink.dll ABI N, wrapper expects M` on a mismatch (C++ `ciplink::Error`, C#
-  `CiplinkException`, both with status `Unsupported`).
+  `CiplinkException`, both with status `Unsupported`); the Java binding does the same with an
+  `UnsupportedException` (see [Java](java.md#how-the-native-library-is-found)).
 - Handles (`CiplinkDriver`, `CiplinkRequest`, `CiplinkSubscription`, `CiplinkTrend`, `CiplinkServer`,
   `CiplinkAdapter`) are opaque. Free each with its own function: `ciplink_driver_free`, `ciplink_request_free`,
   `ciplink_subscription_free`, `ciplink_trend_free`, `ciplink_server_stop`, `ciplink_adapter_free`.

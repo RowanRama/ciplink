@@ -2,7 +2,7 @@
 
 # ciplink
 
-**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C# or Rust.**
+**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C#, Java or Rust.**
 
 [![CI](https://github.com/RowanRama/ciplink/actions/workflows/ci.yml/badge.svg)](https://github.com/RowanRama/ciplink/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/ciplink?logo=python&logoColor=white&label=PyPI)](https://pypi.org/project/ciplink/)
@@ -30,6 +30,7 @@ flowchart LR
     PY[Python] -->|PyO3| CORE
     CPP[C / C++] -->|C ABI| CORE
     CS[C# / .NET] -->|P/Invoke| CORE
+    JV[Java] -->|JNA| CORE
     RS[Rust] --> CORE
     CORE[[ciplink core<br/>Rust]] -->|EtherNet/IP| PLC[(Logix · Micro800<br/>SLC · MicroLogix)]
 ```
@@ -196,14 +197,15 @@ cargo run -p ciplink-sim -- --config tools/sim/example_controller.json --port 44
 
 ## Build from source
 
-You need Rust (stable). The Python package also needs Python 3.9+ with [uv](https://docs.astral.sh/uv/), and the
-C# binding needs the .NET 8+ SDK.
+You need Rust (stable). The Python package also needs Python 3.9+ with [uv](https://docs.astral.sh/uv/), the
+C# binding needs the .NET 8+ SDK, and the Java binding a JDK 11+ with Maven.
 
 ```sh
 cargo test --workspace                # core, simulator, C ABI and the Python ↔ Rust parity harness
 uvx maturin build --release           # Python wheel, written to target/wheels/
 bash bindings/cpp/build_and_test.sh   # C++ binding
 dotnet test bindings/dotnet           # C# binding
+(cd bindings/java && mvn -B test)      # Java binding (after cargo build --release -p ciplink-ffi)
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how the parity fixtures are generated and how releases are published.
@@ -216,7 +218,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how the parity fixtures are generated
 | `crates/ciplink` | the Rust driver core |
 | `crates/ciplink-py`, `ciplink/` | the Python extension module and package |
 | `crates/ciplink-ffi` | the C ABI and `ciplink.h` |
-| `bindings/cpp`, `bindings/dotnet` | the C++ and C# bindings |
+| `bindings/cpp`, `bindings/dotnet`, `bindings/java` | the C++, C# and Java bindings |
 | `crates/ciplink-sim` | the simulated controller |
 </details>
 
