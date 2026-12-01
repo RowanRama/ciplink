@@ -7,6 +7,7 @@ use ciplink::cip::{CipOptions, TagResult};
 use ciplink::codes::service::{GET_INSTANCE_ATTRIBUTE_LIST, READ_TAG, WRITE_TAG};
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
+use ciplink::logix::types::WithProbes;
 use ciplink::session::{ConnectionEvent, ConnectionState, SessionOptions, SubscribeOptions};
 use ciplink::slc::driver::SlcDriver;
 use ciplink::transport::Connector;
@@ -606,8 +607,8 @@ fn logix_accessors_answer_while_a_request_is_in_flight() {
             plc.socket_timeout(),
             plc.name(),
             plc.tags().len(),
-            plc.tags_py(),
-            plc.data_types_py(),
+            serde_json::to_string(&WithProbes::new(&plc.tags(), &plc.aoi_probes())).unwrap(),
+            serde_json::to_string(&WithProbes::new(&plc.data_types(), &plc.aoi_probes())).unwrap(),
             plc.definitions().tags.len(),
             plc.to_string(),
         )

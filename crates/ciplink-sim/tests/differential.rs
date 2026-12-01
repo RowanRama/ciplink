@@ -22,7 +22,7 @@ use ciplink::identity::ModuleIdentity;
 use ciplink::logix::driver::{ControllerInfo, LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
 use ciplink::logix::tag_cache::TagCacheFile;
-use ciplink::logix::types::PyObj;
+use ciplink::logix::types::WithProbes;
 use ciplink::slc::driver::SlcDriver;
 use ciplink::{Error, Value};
 use ciplink_sim::{Fault, LogixConfig, Simulator, TagConfig, TypeConfig};
@@ -241,32 +241,9 @@ fn settle(sim: &Simulator) {
 
 // ------------------------------------------------------------------------------------------------ encoding
 
-/// A PyObj as tagged JSON (tools/fixtures/fixturelib.py `enc`).
-fn tagged(obj: &PyObj) -> Json {
-    match obj {
-        PyObj::None => Json::Null,
-        PyObj::Bool(b) => json!({ "bool": b }),
-        PyObj::Int(n) => match i64::try_from(*n) {
-            Ok(n) => json!({ "int": n }),
-            Err(_) => json!({ "int": u64::try_from(*n).unwrap() }),
-        },
-        PyObj::Str(s) => json!({ "str": s }),
-        PyObj::List(items) => json!({ "list": items.iter().map(tagged).collect::<Vec<_>>() }),
-        PyObj::Dict(items) => json!({
-            "dict": items.iter().map(|(k, v)| json!([key(k), tagged(v)])).collect::<Vec<_>>()
-        }),
-    }
-}
-
-/// Python's str() of a dict key.
-fn key(k: &PyObj) -> String {
-    match k {
-        PyObj::Str(s) => s.clone(),
-        PyObj::Int(n) => n.to_string(),
-        PyObj::None => "None".into(),
-        PyObj::Bool(b) => if *b { "True" } else { "False" }.into(),
-        other => panic!("key {other:?}"),
-    }
+/// A value's serde JSON (the Python driver's dicts) as tagged JSON (tools/fixtures/fixturelib.py `enc`).
+fn tagged(v: &impl serde::Serialize) -> Json {
+    tagged_json(&serde_json::to_value(v).unwrap())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -456,8 +433,8 @@ impl Rust {
         });
         json!({
             "connected": d.connected(),
-            "tags": tagged(&d.tags_py()),
-            "data_types": tagged(&d.data_types_py()),
+            "tags": tagged(&WithProbes::new(&d.tags(), &d.aoi_probes())),
+            "data_types": tagged(&WithProbes::new(&d.data_types(), &d.aoi_probes())),
             "info": info_json(&d.info()),
             "version": version,
             "use_ids": d.use_instance_ids(),
@@ -586,11 +563,11 @@ impl Rust {
                 }
             }
             "check" => json!(self.logix().check_tag_table()?),
-            "tag_info" => tagged(
-                &self
-                    .logix()
-                    .get_tag_info_py(step["name"].as_str().unwrap())?,
-            ),
+            "tag_info" => {
+                let d = self.logix();
+                let info = d.get_tag_info(step["name"].as_str().unwrap())?;
+                tagged(&WithProbes::new(&info, &d.aoi_probes()))
+            }
             "tag_list" => {
                 let d = self.logix();
                 let tags = d.get_tag_list(
@@ -598,7 +575,7 @@ impl Rust {
                     step.get("cache").and_then(Json::as_bool).unwrap_or(true),
                     step.get("filter").and_then(Json::as_str).unwrap_or(""),
                 )?;
-                tagged(&d.tag_list_py(&tags))
+                tagged(&WithProbes::new(&tags[..], &d.aoi_probes()))
             }
             "plc_info" => {
                 let info = self.logix().get_plc_info()?;

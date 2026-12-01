@@ -24,9 +24,9 @@ use crate::cip::{CipConnection, CipOptions, GenericMessage, GenericReply, LinkFl
 use crate::codes::{class, general_status, service};
 use crate::epath::{LogicalValue, Segment};
 use crate::identity::{ListIdentity, ModuleIdentity};
-use crate::logix::aoi::{AppliedProbes, add_aoi, add_aoi_under};
+use crate::logix::aoi::AppliedProbes;
 use crate::logix::types::{
-    DataType, MemberInfo, ModuleInfo, ProgramInfo, PyObj, ScopeInfo, Symbol, TagDef, TagInfo,
+    DataType, MemberInfo, ModuleInfo, ProgramInfo, ScopeInfo, Symbol, TagDef, TagInfo,
     TemplateMakeup, split_tag_name, tag_info, tag_key,
 };
 use crate::packets::{
@@ -102,8 +102,9 @@ impl Default for LogixOptions {
 
 // ------------------------------------------------------------------------------------------------ public types
 
-/// The result of probing an AOI type: whether a whole instance can be read, and which members can.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The result of probing an AOI type: whether a whole instance can be read, and which members can. JSON:
+/// `{"whole_read", "readable", "refused"}` (the Python driver's `data_type['aoi']`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct AoiProbe {
     /// The read of a whole instance was not refused.
     pub whole_read: bool,
@@ -111,22 +112,6 @@ pub struct AoiProbe {
     pub readable: Vec<String>,
     /// Members refused (0x04 IOI syntax error or 0x0F permission denied): local tags.
     pub refused: Vec<String>,
-}
-
-impl AoiProbe {
-    /// The probe as the Python driver's dict (`data_type['aoi']`).
-    pub fn to_py(&self) -> PyObj {
-        let list =
-            |items: &[String]| PyObj::List(items.iter().map(|s| PyObj::Str(s.clone())).collect());
-        PyObj::Dict(vec![
-            (
-                PyObj::Str("whole_read".into()),
-                PyObj::Bool(self.whole_read),
-            ),
-            (PyObj::Str("readable".into()), list(&self.readable)),
-            (PyObj::Str("refused".into()), list(&self.refused)),
-        ])
-    }
 }
 
 /// The identity read by [`LogixDriver::get_plc_info`] and its keyswitch position. JSON: the identity's keys
@@ -208,36 +193,13 @@ impl ControllerInfo {
 impl serde::Serialize for ControllerInfo {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        struct Program<'a>(&'a ProgramInfo);
-        impl serde::Serialize for Program<'_> {
+        struct Tasks<'a>(&'a IndexMap<String, u32>);
+        impl serde::Serialize for Tasks<'_> {
             fn serialize<S: serde::Serializer>(
                 &self,
                 s: S,
             ) -> std::result::Result<S::Ok, S::Error> {
-                let mut m = s.serialize_map(Some(2))?;
-                m.serialize_entry("instance_id", &self.0.instance_id)?;
-                m.serialize_entry("routines", &self.0.routines)?;
-                m.end()
-            }
-        }
-        struct Module<'a>(&'a ModuleInfo);
-        impl serde::Serialize for Module<'_> {
-            fn serialize<S: serde::Serializer>(
-                &self,
-                s: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
-                let mut m = s.serialize_map(None)?;
-                let slots: IndexMap<u64, IndexMap<&str, &Vec<String>>> = self
-                    .0
-                    .slots
-                    .iter()
-                    .map(|(slot, types)| (*slot, IndexMap::from([("types", types)])))
-                    .collect();
-                m.serialize_entry("slots", &slots)?;
-                for (k, v) in &self.0.lists {
-                    m.serialize_entry(k, v)?;
-                }
-                m.end()
+                crate::logix::types::tasks_json(self.0, s)
             }
         }
         let mut m = s.serialize_map(None)?;
@@ -257,21 +219,13 @@ impl serde::Serialize for ControllerInfo {
             m.serialize_entry("name", name)?;
         }
         if let Some(programs) = &self.programs {
-            let p: IndexMap<&String, Program<'_>> =
-                programs.iter().map(|(k, v)| (k, Program(v))).collect();
-            m.serialize_entry("programs", &p)?;
+            m.serialize_entry("programs", programs)?;
         }
         if let Some(tasks) = &self.tasks {
-            let t: IndexMap<&String, IndexMap<&str, u32>> = tasks
-                .iter()
-                .map(|(k, id)| (k, IndexMap::from([("instance_id", *id)])))
-                .collect();
-            m.serialize_entry("tasks", &t)?;
+            m.serialize_entry("tasks", &Tasks(tasks))?;
         }
         if let Some(modules) = &self.modules {
-            let md: IndexMap<&String, Module<'_>> =
-                modules.iter().map(|(k, v)| (k, Module(v))).collect();
-            m.serialize_entry("modules", &md)?;
+            m.serialize_entry("modules", modules)?;
         }
         m.end()
     }
@@ -297,7 +251,8 @@ pub struct Definitions {
     pub probes: Vec<(Arc<DataType>, AoiProbe)>,
 }
 
-/// A tag's or a member's definition returned by [`LogixDriver::get_tag_info`].
+/// A tag's or a member's definition returned by [`LogixDriver::get_tag_info`]. JSON: the tag's or the member's
+/// (see [`WithProbes`](crate::logix::types::WithProbes)).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TagDefinition {
     /// A whole tag.
@@ -1044,51 +999,6 @@ impl Logix {
         }
         tag_info(&self.tags, base, attrs)
     }
-
-    // -------------------------------------------------------------------------------------------- renderings
-
-    /// A tag's dict, its data types with their AOI probes.
-    pub(crate) fn tag_py(&self, tag: &TagDef) -> PyObj {
-        tag_py(tag, &self.aoi_applied)
-    }
-
-    /// A member's dict, its data types with their AOI probes.
-    pub(crate) fn member_py(&self, member: &MemberInfo) -> PyObj {
-        let mut obj = member.to_py();
-        add_aoi_under(&mut obj, &member.data_type, &self.aoi_applied);
-        obj
-    }
-}
-
-/// A tag's dict, its data types with their AOI probes.
-fn tag_py(tag: &TagDef, applied: &AppliedProbes) -> PyObj {
-    let mut obj = tag.to_py();
-    add_aoi_under(&mut obj, &tag.data_type, applied);
-    obj
-}
-
-fn tags_py(tags: &IndexMap<String, TagDef>, applied: &AppliedProbes) -> PyObj {
-    PyObj::Dict(
-        tags.iter()
-            .map(|(name, tag)| (PyObj::Str(name.clone()), tag_py(tag, applied)))
-            .collect(),
-    )
-}
-
-fn data_types_py(
-    data_types: &IndexMap<Option<String>, Arc<DataType>>,
-    applied: &AppliedProbes,
-) -> PyObj {
-    PyObj::Dict(
-        data_types
-            .iter()
-            .map(|(name, dt)| {
-                let mut obj = dt.to_py();
-                add_aoi(&mut obj, dt, applied);
-                (name.clone().map_or(PyObj::None, PyObj::Str), obj)
-            })
-            .collect(),
-    )
 }
 
 // ------------------------------------------------------------------------------------------------ time
@@ -1658,21 +1568,6 @@ impl LogixDriver {
         })
     }
 
-    /// [`get_tag_info`](Self::get_tag_info) as the Python driver's dict.
-    pub fn get_tag_info_py(&self, tag_name: &str) -> Result<PyObj> {
-        let (_, base, attrs) = split_tag_name(tag_name)?;
-        self.run(move |state| {
-            let info = match state.resolve_tag_info(&base, &attrs)? {
-                TagInfo::Tag(t) => TagDefinition::Tag(t.clone()),
-                TagInfo::Member(m) => TagDefinition::Member(m.clone()),
-            };
-            Ok(match &info {
-                TagDefinition::Tag(t) => state.tag_py(t),
-                TagDefinition::Member(m) => state.member_py(m),
-            })
-        })
-    }
-
     /// The tag definitions by name, as of the latest request. Never waits for I/O.
     pub fn tags(&self) -> IndexMap<String, TagDef> {
         IndexMap::clone(&self.session.facts().tags)
@@ -1760,33 +1655,19 @@ impl LogixDriver {
         IndexMap::clone(&self.session.facts().data_types)
     }
 
+    /// The AOI probes applied to the data types, each with its data type object (see
+    /// [`Definitions::probes`]), for serializing tags with them ([`WithProbes`](crate::logix::types::WithProbes)).
+    /// As of the latest request: never waits for I/O.
+    pub fn aoi_probes(&self) -> Vec<(Arc<DataType>, AoiProbe)> {
+        self.session.facts().probes.entries()
+    }
+
     /// The AOI probe of a data type, None if it is not an AOI or was not probed. As of the latest request:
     /// never waits for I/O.
     pub fn aoi_probe(&self, data_type_name: &str) -> Option<AoiProbe> {
         let facts = self.session.facts();
         let data_type = facts.data_types.get(&Some(data_type_name.to_owned()))?;
         facts.probes.get(data_type).cloned()
-    }
-
-    /// `tags` (and `tags_json`) as the Python driver's dict, without type classes, AOI probes included. As of
-    /// the latest request: never waits for I/O.
-    pub fn tags_py(&self) -> PyObj {
-        let facts = self.session.facts();
-        tags_py(&facts.tags, &facts.probes)
-    }
-
-    /// `data_types` as the Python driver's dict, without type classes, AOI probes included. As of the latest
-    /// request: never waits for I/O.
-    pub fn data_types_py(&self) -> PyObj {
-        let facts = self.session.facts();
-        data_types_py(&facts.data_types, &facts.probes)
-    }
-
-    /// A tag list (from [`get_tag_list`](Self::get_tag_list)) as the Python driver's list of dicts, with the AOI
-    /// probes as of the latest request. Never waits for I/O.
-    pub fn tag_list_py(&self, tags: &[TagDef]) -> PyObj {
-        let facts = self.session.facts();
-        PyObj::List(tags.iter().map(|tag| tag_py(tag, &facts.probes)).collect())
     }
 
     /// What the driver knows about the controller (the Python driver's `info`). Never waits for I/O.

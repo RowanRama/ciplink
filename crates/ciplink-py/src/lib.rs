@@ -23,7 +23,7 @@ use ciplink::logix::descriptions::DEFAULT_LANGUAGE;
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
 use ciplink::logix::trend::{Trend, TrendOptions};
-use ciplink::logix::types::PyObj;
+use ciplink::logix::types::WithProbes;
 use ciplink::slc::driver::SlcDriver;
 use ciplink::transport::{Connector, Transport, tcp_connector};
 use ciplink::{Error, Value};
@@ -318,29 +318,6 @@ fn value_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         "unsupported value type: {}",
         obj.get_type().name()?
     )))
-}
-
-fn pyobj_to_py<'py>(py: Python<'py>, obj: &PyObj) -> PyResult<Bound<'py, PyAny>> {
-    Ok(match obj {
-        PyObj::None => py.None().into_bound(py),
-        PyObj::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
-        PyObj::Int(n) => n.into_pyobject(py)?.into_any(),
-        PyObj::Str(s) => PyString::new(py, s).into_any(),
-        PyObj::List(items) => {
-            let items = items
-                .iter()
-                .map(|v| pyobj_to_py(py, v))
-                .collect::<PyResult<Vec<_>>>()?;
-            PyList::new(py, items)?.into_any()
-        }
-        PyObj::Dict(items) => {
-            let dict = PyDict::new(py);
-            for (k, v) in items {
-                dict.set_item(pyobj_to_py(py, k)?, pyobj_to_py(py, v)?)?;
-            }
-            dict.into_any()
-        }
-    })
 }
 
 // ------------------------------------------------------------------------------------------------ logging
@@ -1698,8 +1675,13 @@ impl PyLogixDriver {
 
     fn get_tag_info<'py>(&self, py: Python<'py>, tag_name: &str) -> PyResult<Bound<'py, PyAny>> {
         sync_log_level(py);
-        let info = py.detach(|| self.inner.get_tag_info_py(tag_name)).py()?;
-        pyobj_to_py(py, &info)
+        let (info, probes) = py
+            .detach(|| {
+                let info = self.inner.get_tag_info(tag_name)?;
+                Ok((info, self.inner.aoi_probes()))
+            })
+            .py()?;
+        Ok(pythonize::pythonize(py, &WithProbes::new(&info, &probes))?)
     }
 
     /// The reference driver's `tags`: {name: tag dict}, type classes included, kept until the definitions

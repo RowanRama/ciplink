@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ciplink::logix::types::{
-    DataType, PyObj, ScopeInfo, Symbol, TagDef, TagInfo, TemplateMakeup, TypeClass, encode_value,
+    DataType, ScopeInfo, Symbol, TagDef, TagInfo, TemplateMakeup, TypeClass, encode_value,
     get_array_index, get_tag_info, is_aoi, isolate_scopes, nested_template_ids, parse_read_reply,
     parse_structure_makeup, parse_symbol_list, parse_template, read_reply_size, split_tag_name,
     strip_array, tag_key, tag_return_size, template_read_request,
@@ -18,6 +18,40 @@ use ciplink::{Error, ErrorKind, Value};
 use common::*;
 use indexmap::IndexMap;
 use serde_json::{Value as Json, json};
+
+/// The Python objects of the generator's fixtures
+#[derive(Clone, Debug, PartialEq)]
+enum PyObj {
+    None,
+    Bool(bool),
+    Int(i128),
+    Str(String),
+    List(Vec<PyObj>),
+    Dict(Vec<(PyObj, PyObj)>),
+}
+
+/// A model item's serde JSON (the Python driver's dict) as Python objects
+fn to_py(v: &impl serde::Serialize) -> PyObj {
+    fn from_json(j: &Json) -> PyObj {
+        match j {
+            Json::Null => PyObj::None,
+            Json::Bool(b) => PyObj::Bool(*b),
+            Json::Number(n) => PyObj::Int(
+                n.as_i64()
+                    .map_or_else(|| i128::from(n.as_u64().unwrap()), i128::from),
+            ),
+            Json::String(s) => PyObj::Str(s.clone()),
+            Json::Array(items) => PyObj::List(items.iter().map(from_json).collect()),
+            Json::Object(items) => PyObj::Dict(
+                items
+                    .iter()
+                    .map(|(k, v)| (PyObj::Str(k.clone()), from_json(v)))
+                    .collect(),
+            ),
+        }
+    }
+    from_json(&serde_json::to_value(v).unwrap())
+}
 
 /// a PyObj as the generator's tagged JSON (dict keys as str())
 fn py_json(obj: &PyObj) -> Json {
@@ -122,7 +156,7 @@ impl Templates {
         let items = self
             .data_types
             .iter()
-            .map(|(k, v)| (PyObj::Str(k.clone()), v.to_py()))
+            .map(|(k, v)| (PyObj::Str(k.clone()), to_py(&**v)))
             .collect();
         py_json(&PyObj::Dict(items))
     }
@@ -176,7 +210,7 @@ fn symbol_list_pages_match_python() {
                     (PyObj::Str("next".into()), next),
                     (
                         PyObj::Str("tags".into()),
-                        PyObj::List(symbols.iter().map(Symbol::to_py).collect()),
+                        PyObj::List(symbols.iter().map(to_py).collect()),
                     ),
                 ]);
                 assert_eq!(py_json(&got), *want, "{ctx}");
@@ -192,7 +226,7 @@ fn structure_makeups_match_python() {
     for case in cases(&fixture, "makeups") {
         let ctx = case["data"].to_string();
         match parse_structure_makeup(&hex(case["data"].as_str().unwrap())) {
-            Ok(m) => assert_eq!(py_json(&m.to_py()), *ok(&case["result"], &ctx), "{ctx}"),
+            Ok(m) => assert_eq!(py_json(&to_py(&m)), *ok(&case["result"], &ctx), "{ctx}"),
             Err(err) => check_err(&err, &case["result"], &ctx),
         }
     }
@@ -254,7 +288,7 @@ fn templates_parse_like_python() {
         match result {
             Ok(dt) => {
                 let want = ok(&case["result"], ctx);
-                assert_eq!(py_json(&dt.to_py()), want["dict"][0][1], "{ctx}: data type");
+                assert_eq!(py_json(&to_py(&dt)), want["dict"][0][1], "{ctx}: data type");
                 assert_eq!(
                     templates.data_types_py(),
                     want["dict"][1][1],
@@ -293,9 +327,9 @@ fn tag_lists_match_python() {
         match result {
             Ok(tags) => {
                 let want = ok(&case["result"], ctx);
-                let got = PyObj::List(tags.iter().map(TagDef::to_py).collect());
+                let got = PyObj::List(tags.iter().map(to_py).collect());
                 assert_eq!(py_json(&got), want["dict"][0][1], "{ctx}: tags");
-                assert_eq!(py_json(&info.to_py()), want["dict"][1][1], "{ctx}: info");
+                assert_eq!(py_json(&to_py(&info)), want["dict"][1][1], "{ctx}: info");
                 assert_eq!(
                     templates.data_types_py(),
                     want["dict"][2][1],

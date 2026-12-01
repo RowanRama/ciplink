@@ -18,6 +18,8 @@ ciplink-server = { path = "../ciplink-server" }
 indexmap = "2"
 log = "0.4"
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
+# serde to Python objects: tag definitions as the reference driver's dicts
+pythonize = "0.30"
 
 [build-dependencies]
 pyo3-build-config = "0.30"

@@ -4,16 +4,19 @@
 //! The driver uploads a scope's symbol list ([`parse_symbol_list`]), keeps its user tags ([`user_symbols`]) and
 //! builds their definitions ([`create_tag`]); a structure tag's definition needs its template, read in pieces
 //! ([`template_read_request`]) after its makeup ([`parse_structure_makeup`]) and parsed by [`parse_template`],
-//! which asks a resolver for the templates nested in it.  Every model item renders to the dict the Python driver
-//! returns (`to_py`), with the same keys in the same order.
+//! which asks a resolver for the templates nested in it.  Every model item serializes (serde) to the dict the
+//! Python driver returns, with the same keys in the same order; [`WithProbes`] adds the AOI probes.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
+use serde::ser::{SerializeMap, SerializeSeq};
+use serde::{Serialize, Serializer};
 
 use crate::codes::STRUCTURE_TYPE;
 use crate::codes::general_status::{INSUFFICIENT_PACKETS, SUCCESS};
+use crate::logix::driver::{AoiProbe, TagDefinition};
 use crate::reader::Reader;
 use crate::status;
 use crate::types::{Elementary, FixedString};
@@ -27,49 +30,11 @@ pub const BASE_TAG_BIT: u32 = 1 << 26;
 /// Bytes of a member info at the start of a raw template.
 pub(crate) const TEMPLATE_MEMBER_INFO_LEN: usize = 8;
 
-/// A Python object, used to render the model as the dicts the Python driver returns.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PyObj {
-    /// `None`
-    None,
-    /// `bool`
-    Bool(bool),
-    /// `int`
-    Int(i128),
-    /// `str`
-    Str(String),
-    /// `list`
-    List(Vec<PyObj>),
-    /// `dict`, its items in order
-    Dict(Vec<(PyObj, PyObj)>),
-}
-
-impl PyObj {
-    fn str(s: &str) -> Self {
-        PyObj::Str(s.to_owned())
-    }
-
-    fn opt_str(s: Option<&str>) -> Self {
-        s.map_or(PyObj::None, PyObj::str)
-    }
-
-    fn int(n: impl Into<i128>) -> Self {
-        PyObj::Int(n.into())
-    }
-
-    fn dict<'a>(items: impl IntoIterator<Item = (&'a str, PyObj)>) -> Self {
-        PyObj::Dict(items.into_iter().map(|(k, v)| (PyObj::str(k), v)).collect())
-    }
-
-    fn str_list(items: &[String]) -> Self {
-        PyObj::List(items.iter().map(|s| PyObj::str(s)).collect())
-    }
-}
-
 // ------------------------------------------------------------------------------------------------ symbol lists
 
-/// One entry of a symbol list page (Get Instance Attribute List of the Symbol Object).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One entry of a symbol list page (Get Instance Attribute List of the Symbol Object). JSON: an object of these
+/// fields (the Python driver's dict).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Symbol {
     /// Symbol instance id.
     pub instance_id: u32,
@@ -87,29 +52,6 @@ pub struct Symbol {
     pub external_access: String,
     /// Array dimensions.
     pub dimensions: [u32; 3],
-}
-
-impl Symbol {
-    /// The symbol as the Python driver's dict.
-    pub fn to_py(&self) -> PyObj {
-        PyObj::dict([
-            ("instance_id", PyObj::int(self.instance_id)),
-            ("tag_name", PyObj::str(&self.tag_name)),
-            ("symbol_type", PyObj::int(self.symbol_type)),
-            ("symbol_address", PyObj::int(self.symbol_address)),
-            (
-                "symbol_object_address",
-                PyObj::int(self.symbol_object_address),
-            ),
-            ("software_control", PyObj::int(self.software_control)),
-            ("external_access", PyObj::str(&self.external_access)),
-            ("dimensions", dims_py(&self.dimensions)),
-        ])
-    }
-}
-
-fn dims_py(dims: &[u32; 3]) -> PyObj {
-    PyObj::List(dims.iter().map(|d| PyObj::int(*d)).collect())
 }
 
 /// Parses a symbol list page onto `out` and returns the instance the next page starts at: `None` when the
@@ -171,8 +113,8 @@ fn read_symbol(r: &mut Reader<'_>, revision_major: u32) -> Result<Symbol> {
 
 // ------------------------------------------------------------------------------------------------ templates
 
-/// The structure makeup of a template (Template Object attributes 4, 5, 2 and 1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// The structure makeup of a template (Template Object attributes 4, 5, 2 and 1). JSON: an object of these fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct TemplateMakeup {
     /// Template definition size in 32-bit words.
     pub object_definition_size: u32,
@@ -182,21 +124,6 @@ pub struct TemplateMakeup {
     pub member_count: u16,
     /// Structure handle, sent with structure writes.
     pub structure_handle: u16,
-}
-
-impl TemplateMakeup {
-    /// The makeup as the Python driver's dict.
-    pub fn to_py(&self) -> PyObj {
-        PyObj::dict([
-            (
-                "object_definition_size",
-                PyObj::int(self.object_definition_size),
-            ),
-            ("structure_size", PyObj::int(self.structure_size)),
-            ("member_count", PyObj::int(self.member_count)),
-            ("structure_handle", PyObj::int(self.structure_handle)),
-        ])
-    }
 }
 
 /// Parses the reply data of a structure makeup read (Get Attribute List of attributes 4, 5, 2, 1); trailing
@@ -309,13 +236,6 @@ impl TypeRef {
             TypeRef::Struct(dt) => dt.name.as_deref(),
         }
     }
-
-    fn to_py(&self) -> PyObj {
-        match self {
-            TypeRef::Atomic(e) => PyObj::opt_str(e.map(Elementary::name)),
-            TypeRef::Struct(dt) => dt.to_py(),
-        }
-    }
 }
 
 /// How a value of a tag or member is encoded and decoded.
@@ -360,25 +280,6 @@ pub struct MemberInfo {
     pub type_class: TypeClass,
 }
 
-impl MemberInfo {
-    /// The member as the Python driver's dict (without its type class).
-    pub fn to_py(&self) -> PyObj {
-        let mut items = vec![
-            ("offset", PyObj::int(self.offset)),
-            ("tag_type", PyObj::str(self.data_type.tag_type())),
-            ("data_type", self.data_type.to_py()),
-            ("data_type_name", PyObj::opt_str(self.data_type.name())),
-        ];
-        if let Some(bit) = self.bit {
-            items.push(("bit", PyObj::int(bit)));
-        }
-        if let Some(array) = self.array {
-            items.push(("array", PyObj::int(array)));
-        }
-        PyObj::dict(items)
-    }
-}
-
 /// A structure data type parsed from its template.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DataType {
@@ -401,28 +302,6 @@ pub struct DataType {
 }
 
 impl DataType {
-    /// The data type as the Python driver's dict (without its type class).
-    pub fn to_py(&self) -> PyObj {
-        let mut items = vec![
-            ("name", PyObj::opt_str(self.name.as_deref())),
-            (
-                "internal_tags",
-                PyObj::Dict(
-                    self.internal_tags
-                        .iter()
-                        .map(|(k, v)| (PyObj::str(k), v.to_py()))
-                        .collect(),
-                ),
-            ),
-            ("attributes", PyObj::str_list(&self.attributes)),
-            ("template", self.template.to_py()),
-        ];
-        if let Some(n) = self.string {
-            items.push(("string", PyObj::int(n)));
-        }
-        PyObj::dict(items)
-    }
-
     /// The codec of a value of this type: a string for a string type, else the structure.
     pub fn type_class(self: &Arc<Self>) -> TypeClass {
         match self.string {
@@ -562,8 +441,8 @@ fn parse_member_info(info: &[u8], resolver: &mut Resolver<'_>) -> Result<MemberI
 
 // ------------------------------------------------------------------------------------------------ tag lists
 
-/// A program found in a symbol list.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// A program found in a symbol list. JSON: `{"instance_id", "routines"}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ProgramInfo {
     /// Its symbol instance id.
     pub instance_id: u32,
@@ -571,7 +450,7 @@ pub struct ProgramInfo {
     pub routines: Vec<String>,
 }
 
-/// An I/O module found in a symbol list.
+/// An I/O module found in a symbol list. JSON: `{"slots": {slot: {"types": [...]}}}` and its `lists` entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModuleInfo {
     /// Connection types per slot, from `Module:slot:type` tags.
@@ -580,7 +459,8 @@ pub struct ModuleInfo {
     pub lists: IndexMap<String, Vec<String>>,
 }
 
-/// The programs, tasks and I/O modules found while isolating user tags (the driver's `info` entries).
+/// The programs, tasks and I/O modules found while isolating user tags (the driver's `info` entries). JSON:
+/// `{"programs", "tasks", "modules"}`, a task as `{"instance_id"}`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScopeInfo {
     /// Programs by name.
@@ -591,54 +471,47 @@ pub struct ScopeInfo {
     pub modules: IndexMap<String, ModuleInfo>,
 }
 
-impl ScopeInfo {
-    /// The `programs`, `tasks` and `modules` entries of the driver's `info` dict.
-    pub fn to_py(&self) -> PyObj {
-        let programs = self
-            .programs
+impl Serialize for ModuleInfo {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let slots: IndexMap<u64, IndexMap<&str, &Vec<String>>> = self
+            .slots
             .iter()
-            .map(|(name, p)| {
-                let value = PyObj::dict([
-                    ("instance_id", PyObj::int(p.instance_id)),
-                    ("routines", PyObj::str_list(&p.routines)),
-                ]);
-                (PyObj::str(name), value)
-            })
+            .map(|(slot, types)| (*slot, IndexMap::from([("types", types)])))
             .collect();
-        let tasks = self
-            .tasks
+        let mut m = s.serialize_map(Some(1 + self.lists.len()))?;
+        m.serialize_entry("slots", &slots)?;
+        for (k, v) in &self.lists {
+            m.serialize_entry(k, v)?;
+        }
+        m.end()
+    }
+}
+
+/// Task instance ids by name as `{name: {"instance_id": id}}`.
+pub(crate) fn tasks_json<S: Serializer>(
+    tasks: &IndexMap<String, u32>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.collect_map(
+        tasks
             .iter()
-            .map(|(name, id)| {
-                let value = PyObj::dict([("instance_id", PyObj::int(*id))]);
-                (PyObj::str(name), value)
-            })
-            .collect();
-        let modules = self
-            .modules
-            .iter()
-            .map(|(name, m)| {
-                let slots = m
-                    .slots
-                    .iter()
-                    .map(|(slot, types)| {
-                        let value = PyObj::dict([("types", PyObj::str_list(types))]);
-                        (PyObj::int(*slot), value)
-                    })
-                    .collect();
-                let mut items = vec![(PyObj::str("slots"), PyObj::Dict(slots))];
-                items.extend(
-                    m.lists
-                        .iter()
-                        .map(|(k, v)| (PyObj::str(k), PyObj::str_list(v))),
-                );
-                (PyObj::str(name), PyObj::Dict(items))
-            })
-            .collect();
-        PyObj::dict([
-            ("programs", PyObj::Dict(programs)),
-            ("tasks", PyObj::Dict(tasks)),
-            ("modules", PyObj::Dict(modules)),
-        ])
+            .map(|(name, id)| (name, IndexMap::from([("instance_id", *id)]))),
+    )
+}
+
+impl Serialize for ScopeInfo {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        struct Tasks<'a>(&'a IndexMap<String, u32>);
+        impl Serialize for Tasks<'_> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                tasks_json(self.0, s)
+            }
+        }
+        let mut m = s.serialize_map(Some(3))?;
+        m.serialize_entry("programs", &self.programs)?;
+        m.serialize_entry("tasks", &Tasks(&self.tasks))?;
+        m.serialize_entry("modules", &self.modules)?;
+        m.end()
     }
 }
 
@@ -762,36 +635,6 @@ pub struct TagDef {
     pub type_class: Option<TypeClass>,
 }
 
-impl TagDef {
-    /// The tag as the Python driver's dict (`LogixDriver.tags_json` shape: without type classes).
-    pub fn to_py(&self) -> PyObj {
-        let mut items = vec![
-            ("tag_name", PyObj::str(&self.tag_name)),
-            ("dim", PyObj::int(self.dim)),
-            ("alias", PyObj::Bool(self.alias)),
-            ("instance_id", PyObj::int(self.instance_id)),
-            ("symbol_address", PyObj::int(self.symbol_address)),
-            (
-                "symbol_object_address",
-                PyObj::int(self.symbol_object_address),
-            ),
-            ("software_control", PyObj::int(self.software_control)),
-            ("external_access", PyObj::str(&self.external_access)),
-            ("dimensions", dims_py(&self.dimensions)),
-        ];
-        if let Some(id) = self.template_instance_id {
-            items.push(("template_instance_id", PyObj::int(id)));
-        }
-        items.push(("data_type", self.data_type.to_py()));
-        items.push(("data_type_name", PyObj::opt_str(self.data_type.name())));
-        if let Some(bit) = self.bit_position {
-            items.push(("bit_position", PyObj::int(bit)));
-        }
-        items.push(("tag_type", PyObj::str(self.data_type.tag_type())));
-        PyObj::dict(items)
-    }
-}
-
 /// The definition of a user tag from its symbol; a structure's data type comes from `resolver` (called with
 /// the template instance id and the symbol type).
 pub fn create_tag(name: &str, symbol: &Symbol, resolver: &mut Resolver<'_>) -> Result<TagDef> {
@@ -861,14 +704,170 @@ pub fn isolate_scopes(
         })
 }
 
-/// The tags as the driver's `tags` dict, `{tag_name: tag}`.
-pub fn tags_to_py(tags: &[TagDef]) -> PyObj {
-    PyObj::Dict(
-        tags.iter()
-            .map(|t| (PyObj::str(&t.tag_name), t.to_py()))
-            .collect(),
-    )
+// ------------------------------------------------------------------------------------------------ JSON
+
+/// A [`TagDef`], [`MemberInfo`], [`DataType`], [`TagDefinition`], a list of tags or the `tags` or `data_types` map,
+/// serialized as the Python driver's dicts (without type classes) with the AOI probes of its data types: the
+/// dict of a probed data type gets an `aoi` entry (`{"whole_read", "readable", "refused"}`). A probe belongs to
+/// the very data type object it is paired with ([`Definitions::probes`](crate::logix::driver::Definitions::probes),
+/// [`LogixDriver::aoi_probes`](crate::logix::driver::LogixDriver::aoi_probes)). The types serialize the same way
+/// without probes.
+///
+/// JSON: a tag is `{"tag_name", "dim", "alias", "instance_id", "symbol_address", "symbol_object_address",
+/// "software_control", "external_access", "dimensions", "template_instance_id" (structures only), "data_type",
+/// "data_type_name", "bit_position" (BOOL only), "tag_type"}`; a member `{"offset", "tag_type", "data_type",
+/// "data_type_name", "bit" or "array"}`; a data type `{"name", "internal_tags", "attributes", "template", "string"
+/// (string types only), "aoi" (probed AOIs only)}`. `data_type` is the type name (null when unknown) for an atomic
+/// type, else the structure's data type. The `data_types` map's key of a structure without a name is `"null"`.
+#[derive(Clone, Copy, Debug)]
+pub struct WithProbes<'a, T: ?Sized> {
+    value: &'a T,
+    probes: &'a [(Arc<DataType>, AoiProbe)],
 }
+
+impl<'a, T: ?Sized> WithProbes<'a, T> {
+    /// `value` with `probes`.
+    pub fn new(value: &'a T, probes: &'a [(Arc<DataType>, AoiProbe)]) -> Self {
+        WithProbes { value, probes }
+    }
+
+    fn with<U: ?Sized>(&self, value: &'a U) -> WithProbes<'a, U> {
+        WithProbes {
+            value,
+            probes: self.probes,
+        }
+    }
+
+    fn probe(&self, data_type: &DataType) -> Option<&'a AoiProbe> {
+        self.probes
+            .iter()
+            .find(|(dt, _)| std::ptr::eq(Arc::as_ptr(dt), data_type))
+            .map(|(_, probe)| probe)
+    }
+}
+
+impl Serialize for WithProbes<'_, TypeRef> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.value {
+            TypeRef::Atomic(e) => e.map(Elementary::name).serialize(s),
+            TypeRef::Struct(dt) => self.with(&**dt).serialize(s),
+        }
+    }
+}
+
+impl Serialize for WithProbes<'_, DataType> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let dt = self.value;
+        let members: IndexMap<&String, WithProbes<'_, MemberInfo>> = dt
+            .internal_tags
+            .iter()
+            .map(|(k, v)| (k, self.with(v)))
+            .collect();
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("name", &dt.name)?;
+        m.serialize_entry("internal_tags", &members)?;
+        m.serialize_entry("attributes", &dt.attributes)?;
+        m.serialize_entry("template", &dt.template)?;
+        if let Some(n) = dt.string {
+            m.serialize_entry("string", &n)?;
+        }
+        if let Some(probe) = self.probe(dt) {
+            m.serialize_entry("aoi", probe)?;
+        }
+        m.end()
+    }
+}
+
+impl Serialize for WithProbes<'_, MemberInfo> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mi = self.value;
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("offset", &mi.offset)?;
+        m.serialize_entry("tag_type", mi.data_type.tag_type())?;
+        m.serialize_entry("data_type", &self.with(&mi.data_type))?;
+        m.serialize_entry("data_type_name", &mi.data_type.name())?;
+        if let Some(bit) = mi.bit {
+            m.serialize_entry("bit", &bit)?;
+        }
+        if let Some(array) = mi.array {
+            m.serialize_entry("array", &array)?;
+        }
+        m.end()
+    }
+}
+
+impl Serialize for WithProbes<'_, TagDef> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let t = self.value;
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("tag_name", &t.tag_name)?;
+        m.serialize_entry("dim", &t.dim)?;
+        m.serialize_entry("alias", &t.alias)?;
+        m.serialize_entry("instance_id", &t.instance_id)?;
+        m.serialize_entry("symbol_address", &t.symbol_address)?;
+        m.serialize_entry("symbol_object_address", &t.symbol_object_address)?;
+        m.serialize_entry("software_control", &t.software_control)?;
+        m.serialize_entry("external_access", &t.external_access)?;
+        m.serialize_entry("dimensions", &t.dimensions)?;
+        if let Some(id) = t.template_instance_id {
+            m.serialize_entry("template_instance_id", &id)?;
+        }
+        m.serialize_entry("data_type", &self.with(&t.data_type))?;
+        m.serialize_entry("data_type_name", &t.data_type.name())?;
+        if let Some(bit) = t.bit_position {
+            m.serialize_entry("bit_position", &bit)?;
+        }
+        m.serialize_entry("tag_type", t.data_type.tag_type())?;
+        m.end()
+    }
+}
+
+impl Serialize for WithProbes<'_, TagDefinition> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.value {
+            TagDefinition::Tag(t) => self.with(t).serialize(s),
+            TagDefinition::Member(m) => self.with(m).serialize(s),
+        }
+    }
+}
+
+impl Serialize for WithProbes<'_, [TagDef]> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(self.value.len()))?;
+        for t in self.value {
+            seq.serialize_element(&self.with(t))?;
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for WithProbes<'_, IndexMap<String, TagDef>> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(self.value.iter().map(|(k, t)| (k, self.with(t))))
+    }
+}
+
+impl Serialize for WithProbes<'_, IndexMap<Option<String>, Arc<DataType>>> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(
+            self.value
+                .iter()
+                .map(|(k, dt)| (k.as_deref().unwrap_or("null"), self.with(&**dt))),
+        )
+    }
+}
+
+macro_rules! serialize_without_probes {
+    ($($t:ty),*) => {$(
+        impl Serialize for $t {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                WithProbes::new(self, &[]).serialize(s)
+            }
+        }
+    )*};
+}
+
+serialize_without_probes!(TagDef, MemberInfo, DataType, TagDefinition);
 
 // ------------------------------------------------------------------------------------------------ tag lookups
 

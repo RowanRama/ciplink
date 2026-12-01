@@ -53,7 +53,7 @@ use ciplink_core::logix::auth::LogixMetadataCredentials;
 use ciplink_core::logix::driver::{LogixDriver, LogixOptions};
 use ciplink_core::logix::metadata::TextEncoding;
 use ciplink_core::logix::trend::{Trend, TrendOptions};
-use ciplink_core::logix::types::PyObj;
+use ciplink_core::logix::types::WithProbes;
 use ciplink_core::modbus::ModbusDriver;
 use ciplink_core::s7plus::S7PlusDriver;
 use ciplink_core::slc::driver::SlcDriver;
@@ -334,35 +334,6 @@ fn result_json(r: &TagResult, out: &mut String) {
 
 fn results_json(results: &[TagResult]) -> String {
     to_json(&results)
-}
-
-fn py_json(obj: &PyObj) -> Json {
-    match obj {
-        PyObj::None => Json::Null,
-        PyObj::Bool(b) => Json::Bool(*b),
-        PyObj::Int(i) => i64::try_from(*i)
-            .map(Json::from)
-            .or_else(|_| u64::try_from(*i).map(Json::from))
-            .unwrap_or_else(|_| Json::String(i.to_string())),
-        PyObj::Str(s) => Json::String(s.clone()),
-        PyObj::List(items) => Json::Array(items.iter().map(py_json).collect()),
-        PyObj::Dict(items) => Json::Object(
-            items
-                .iter()
-                .map(|(k, v)| {
-                    let key = match k {
-                        PyObj::Str(s) => s.clone(),
-                        PyObj::None => "null".into(),
-                        other => match py_json(other) {
-                            Json::String(s) => s,
-                            j => j.to_string(),
-                        },
-                    };
-                    (key, py_json(v))
-                })
-                .collect(),
-        ),
-    }
 }
 
 // ------------------------------------------------------------------------------------------------ options
@@ -840,7 +811,11 @@ pub unsafe extern "C" fn ciplink_tags(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::tags(d));
         }
-        put_string(out_json, py_json(&logix(h, "tags")?.tags_py()).to_string())
+        let d = logix(h, "tags")?;
+        put_string(
+            out_json,
+            to_json(&WithProbes::new(&d.tags(), &d.aoi_probes())),
+        )
     })
 }
 
@@ -868,7 +843,10 @@ pub unsafe extern "C" fn ciplink_tag_list(
         let program = opt_str(program, "program")?;
         let filter = opt_str(tag_namespace_filter, "tag_namespace_filter")?.unwrap_or("");
         let list = d.get_tag_list(program, cache, filter)?;
-        put_string(out_json, py_json(&d.tag_list_py(&list)).to_string())
+        put_string(
+            out_json,
+            to_json(&WithProbes::new(&list[..], &d.aoi_probes())),
+        )
     })
 }
 
@@ -888,10 +866,9 @@ pub unsafe extern "C" fn ciplink_tag_info(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::tag_info(d, name)?);
         }
-        put_string(
-            out_json,
-            py_json(&logix(h, "tag_info")?.get_tag_info_py(name)?).to_string(),
-        )
+        let d = logix(h, "tag_info")?;
+        let info = d.get_tag_info(name)?;
+        put_string(out_json, to_json(&WithProbes::new(&info, &d.aoi_probes())))
     })
 }
 
@@ -909,9 +886,10 @@ pub unsafe extern "C" fn ciplink_data_types(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::data_types(d));
         }
+        let d = logix(h, "data_types")?;
         put_string(
             out_json,
-            py_json(&logix(h, "data_types")?.data_types_py()).to_string(),
+            to_json(&WithProbes::new(&d.data_types(), &d.aoi_probes())),
         )
     })
 }

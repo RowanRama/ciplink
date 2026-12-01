@@ -20,6 +20,10 @@ rather than invent its own. serde is always on (no feature flag).
 | `S7Tag`, `S7Symbol` (serialize only) | their fields, `type_name` as `type`; `S7Kind` snake case |
 | `S7Type`, `CpuInfo` (serialize only) | their fields |
 | `DeviceInfo` | its fields |
+| `ControllerInfo` (serialize only) | the identity's keys (`status` as `$bytes`), `keyswitch`, `name`, `programs` (`{name: {"instance_id", "routines"}}`), `tasks` (`{name: {"instance_id"}}`), `modules` (`{name: {"slots": {slot: {"types"}}, ...}}`), each only when known |
+| `PlcInfo` (serialize only) | the identity's keys and `keyswitch` |
+| `TagDef`, `MemberInfo`, `DataType`, `TagDefinition`, `Symbol`, `TemplateMakeup` (serialize only) | the Python driver's dicts without type classes (keys and order in `logix::types::WithProbes`'s docs); an atomic `data_type` is its type name, a structure's is the data type object. `WithProbes::new(value, &driver.aoi_probes())` adds each probed AOI's `aoi` entry, as `tags`, `data_types`, `get_tag_info` and `get_tag_list` show it; a `data_types` key of an unnamed structure is `"null"` |
+| `AoiProbe` (serialize only) | `{"whole_read", "readable", "refused"}` |
 | `MapTag` (serialize only) | `{"name", "area", "address", "bit", "type", "cip_type", "count", "order", "unit", "scale", "offset", "units", "description", "writable"}` |
 
 ## What the C ABI changed
@@ -29,6 +33,16 @@ The C ABI's JSON is the same keys and values as its old hand-written encoders, w
 - Floats are formatted by `serde_json` (shortest round-trip digits) instead of Rust's `{:?}`: `1e100` is now
   `1e+100`. Same number, still always with `.` or `e`; the C++ and C# parsers read both.
 - Tag result `error` objects and connection events gained a `comm` key (the `CommKind`, or null).
+- `ciplink_info`'s `status` is `{"$bytes": ...}` like `ciplink_get_plc_info`'s (it was a list of two ints): a fix,
+  one shape for the identity everywhere.
+- `ciplink_tags`, `ciplink_data_types`, `ciplink_tag_info` and `ciplink_tag_list` are byte-identical: the tag
+  model serializes to the dicts the core used to build as Python objects.
+
+## Python
+
+The core has no Python object model. `crates/ciplink-py` builds `tags`, `data_types` and `tags_json` itself
+(`defs.rs`, with type classes and shared dicts), `info` from `ControllerInfo`, and `get_tag_info` from the serde
+shape with `pythonize`.
 
 The option objects the C constructors take are still parsed by the C ABI's own code, which keeps its range checks and
 error messages (`option connection_size must be 1 to 65535`); the same keys deserialize into the option types.

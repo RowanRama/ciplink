@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- :recycle: Rust: the core no longer builds Python objects. `PyObj` and `LogixDriver::tags_py`, `data_types_py`,
+  `tag_list_py` and `get_tag_info_py` are gone: the tag model (`TagDef`, `DataType`, `MemberInfo`,
+  `TagDefinition`) implements serde, and `WithProbes::new(&tags, &driver.aoi_probes())` adds the AOI probes. Python
+  and C return the same dicts and JSON as before.
 - :recycle: Rust: `LogixDriver::info()` returns a typed `ControllerInfo` (identity, keyswitch, program name,
   programs, tasks, modules) in place of `info_py()`; Python's `plc.info` is the same dict as before. C:
   `ciplink_info`'s `status` is now `{"$bytes": "<hex>"}` like `ciplink_get_plc_info`'s (it was a list of the two

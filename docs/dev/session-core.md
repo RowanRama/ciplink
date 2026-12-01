@@ -419,9 +419,9 @@ into a `String` first (`GenericMessage` is `Clone`).
 | `session.open()` then `wait` | `open` |
 | `session.close()` | `close` |
 | `session.read` / `write` then `wait` | `read`, `write` |
-| `session.call(...)` then `wait` | `generic_message`, `send_connected_raw`, `send_unconnected_raw`, `get_module_info`, `identity_at`, `app_at`, `ports_at`, `get_plc_info`, `get_plc_name`, `get_plc_time`, `set_plc_time`, `get_tag_list`, `check_tag_table`, `get_tag_info`, `get_tag_info_py` (a lazy tag may need I/O), `get_tag_description`, `get_tag_descriptions`, `authenticate_metadata` |
+| `session.call(...)` then `wait` | `generic_message`, `send_connected_raw`, `send_unconnected_raw`, `get_module_info`, `identity_at`, `app_at`, `ports_at`, `get_plc_info`, `get_plc_name`, `get_plc_time`, `set_plc_time`, `get_tag_list`, `check_tag_table`, `get_tag_info` (a lazy tag may need I/O), `get_tag_description`, `get_tag_descriptions`, `authenticate_metadata` |
 | `call` to build, then run on the caller | `browse_port`, `scan_port` (`conn.scan(...)` in the closure returns a `Scan`, which is `Send`; `Scan::run` and the user's `found` stay on the caller), `trend` (pen targets and the trend's `CipConnection` in the closure; the trend's own connection and worker as today) |
-| `session.lock()` (no I/O) | `connected`, `connection_size`, `set_connection_size`, `socket_timeout`, `set_socket_timeout`, `name`, `revision_major`, `micro800`, `use_instance_ids`, `set_use_instance_ids`, `tag_table_version`, `tags`, `set_tags`, `share_tags_from`, `definitions`, `definitions_since`, `data_types`, `aoi_probe`, `tags_py`, `data_types_py`, `tag_list_py`, `info_py`, `advance_clock`, `Display` |
+| `session.lock()` (no I/O) | `connected`, `connection_size`, `set_connection_size`, `socket_timeout`, `set_socket_timeout`, `name`, `revision_major`, `micro800`, `use_instance_ids`, `set_use_instance_ids`, `tag_table_version`, `tags`, `set_tags`, `share_tags_from`, `definitions`, `definitions_since`, `data_types`, `aoi_probe`, `aoi_probes`, `info`, `advance_clock`, `Display` |
 | unchanged (no driver state) | `list_identity`, `discover`, `definitions_version` |
 
 `pub(crate) fn lock(&self)` on `LogixDriver` becomes `self.session.lock()`. Its callers in `rw.rs`,
