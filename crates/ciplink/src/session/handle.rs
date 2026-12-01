@@ -36,6 +36,11 @@ fn taken_error() -> Error {
     Error::request("result already taken")
 }
 
+/// The error of a request cancelled while it was queued.
+fn cancelled_error() -> Error {
+    Error::comm(CommKind::Cancelled, "request cancelled")
+}
+
 type Callback<T> = Box<dyn FnOnce(Result<T>) + Send>;
 
 /// The payload of a panic in the request.
@@ -47,6 +52,8 @@ struct SlotState<T> {
     /// sessions); everything else gets the result's internal CommError.
     panic: Option<Panic>,
     done: bool,
+    /// The session thread took the request: it can no longer be cancelled.
+    started: bool,
     waker: Option<Waker>,
     callback: Option<Callback<T>>,
 }
@@ -66,7 +73,8 @@ impl<T> Slot<T> {
 /// The result of a request that is queued or in flight: wait for it, poll it, await it (it is a
 /// [`Future`] that needs no particular runtime) or have a callback called with it.
 ///
-/// Dropping it does not cancel the request (a queued write still runs); the result is discarded.
+/// Dropping it does not cancel the request (a queued write still runs); the result is discarded. To take back a
+/// request still in the queue, [`cancel`](Self::cancel) it.
 pub struct Handle<T> {
     slot: Arc<Slot<T>>,
 }
@@ -85,6 +93,7 @@ impl<T: Send + 'static> Handle<T> {
                 result: None,
                 panic: None,
                 done: false,
+                started: false,
                 waker: None,
                 callback: None,
             }),
@@ -158,6 +167,19 @@ impl<T: Send + 'static> Handle<T> {
         self.slot.lock().done
     }
 
+    /// Cancels the request if it is still waiting in the queue: it completes at once with a CommError of kind
+    /// [`Cancelled`](CommKind::Cancelled) and is never sent. True if it was cancelled; false if the session
+    /// thread already took it (it finishes normally) or it is done.
+    pub fn cancel(&self) -> bool {
+        self.slot.cancel()
+    }
+
+    /// A [`Canceller`] of this request, for when the handle itself is consumed (e.g. by
+    /// [`on_complete`](Self::on_complete)).
+    pub fn canceller(&self) -> Canceller {
+        Canceller(Arc::clone(&self.slot) as Arc<dyn Cancel>)
+    }
+
     /// Calls `f` with the result on the driver's callback thread: later, or soon if it is already in. Never
     /// on the calling thread's stack. If the result was already taken, `f` gets that RequestError.
     pub fn on_complete(self, f: impl FnOnce(Result<T>) + Send + 'static) {
@@ -169,6 +191,74 @@ impl<T: Send + 'static> Handle<T> {
         } else {
             state.callback = Some(Box::new(f));
         }
+    }
+}
+
+/// A request's slot, whatever its result type: cancel it, or start it on the session thread.
+trait Cancel: Send + Sync {
+    /// Completes a request not yet started with the cancelled error; false if started or done.
+    fn cancel(&self) -> bool;
+    /// Marks the request taken by the session thread; false if it was cancelled (it must not run).
+    fn start(&self) -> bool;
+    /// True if the request was cancelled before it started.
+    fn cancelled(&self) -> bool;
+}
+
+impl<T: Send + 'static> Cancel for Slot<T> {
+    fn cancel(&self) -> bool {
+        let state = self.lock();
+        if state.done || state.started {
+            return false;
+        }
+        settle(self, state, Err(cancelled_error()));
+        true
+    }
+
+    fn start(&self) -> bool {
+        let mut state = self.lock();
+        state.started = !state.done;
+        state.started
+    }
+
+    fn cancelled(&self) -> bool {
+        let state = self.lock();
+        state.done && !state.started
+    }
+}
+
+/// The session's view of a request it runs through a closure ([`Completer::token`]).
+pub(crate) struct Token(Arc<dyn Cancel>);
+
+impl Token {
+    /// See [`Completer::start`].
+    pub(crate) fn start(&self) -> bool {
+        self.0.start()
+    }
+
+    /// See [`Completer::is_cancelled`].
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.cancelled()
+    }
+}
+
+/// Cancels a queued request, as [`Handle::cancel`] does; cloneable and usable from any thread.
+#[derive(Clone)]
+pub struct Canceller(Arc<dyn Cancel>);
+
+impl Canceller {
+    /// See [`Handle::cancel`].
+    pub fn cancel(&self) -> bool {
+        self.0.cancel()
+    }
+}
+
+// its locks shrug off poisoning, so a panic elsewhere leaves nothing half-done behind
+impl std::panic::UnwindSafe for Canceller {}
+impl std::panic::RefUnwindSafe for Canceller {}
+
+impl std::fmt::Debug for Canceller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Canceller")
     }
 }
 
@@ -194,6 +284,23 @@ impl<T> std::fmt::Debug for Handle<T> {
 }
 
 impl<T: Send + 'static> Completer<T> {
+    /// Marks the request taken by the session thread; false if it was cancelled (then it must not run).
+    pub(crate) fn start(&self) -> bool {
+        self.slot.as_ref().is_some_and(|slot| slot.start())
+    }
+
+    /// True if the request was cancelled while queued.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.slot.as_ref().is_some_and(|slot| slot.cancelled())
+    }
+
+    /// A [`Token`] of the request, for a job that keeps its completer inside a closure.
+    pub(crate) fn token(&self) -> Option<Token> {
+        self.slot
+            .as_ref()
+            .map(|slot| Token(Arc::clone(slot) as Arc<dyn Cancel>))
+    }
+
     /// Completes the handle: posts its callback, or stores the result and wakes its waiters. Never blocks.
     pub(crate) fn complete(mut self, result: Result<T>) {
         if let Some(slot) = self.slot.take() {
@@ -219,7 +326,18 @@ impl<T: Send + 'static> Completer<T> {
 }
 
 fn finish<T: Send + 'static>(slot: &Slot<T>, result: Result<T>) {
-    let mut state = slot.lock();
+    settle(slot, slot.lock(), result);
+}
+
+/// Completes the handle with `state` locked; a handle already complete (cancelled) is left as it is.
+fn settle<T: Send + 'static>(
+    slot: &Slot<T>,
+    mut state: MutexGuard<'_, SlotState<T>>,
+    result: Result<T>,
+) {
+    if state.done {
+        return;
+    }
     state.done = true;
     if let Some(callback) = state.callback.take() {
         drop(state);

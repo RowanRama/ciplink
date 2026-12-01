@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use super::handle::Completer;
+use super::handle::{Completer, Token};
 use super::subscribe::SubShared;
 use crate::cip::TagResult;
 use crate::{Error, Result, Value};
@@ -30,8 +30,8 @@ pub(crate) enum Job<P> {
     },
     /// The user's `open()`.
     Open { done: Completer<bool> },
-    /// Anything else.
-    Call(CallFn<P>),
+    /// Anything else, with its request's token (None only for a completer already used, which cannot happen).
+    Call(CallFn<P>, Option<Token>),
 }
 
 impl<P> Job<P> {
@@ -48,6 +48,27 @@ impl<P> Job<P> {
         )
     }
 
+    /// Marks the job taken by the session thread; false for a request cancelled while queued, which must not run
+    /// (it is complete already).
+    pub(crate) fn start(&self) -> bool {
+        match self {
+            Job::Read { done, .. } | Job::Write { done, .. } => done.start(),
+            Job::Open { done } => done.start(),
+            Job::Poll { .. } => true,
+            Job::Call(_, token) => token.as_ref().is_none_or(Token::start),
+        }
+    }
+
+    /// True for a request cancelled while queued.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        match self {
+            Job::Read { done, .. } | Job::Write { done, .. } => done.is_cancelled(),
+            Job::Open { done } => done.is_cancelled(),
+            Job::Poll { .. } => false,
+            Job::Call(_, token) => token.as_ref().is_some_and(Token::is_cancelled),
+        }
+    }
+
     /// Completes the job with `error` without running it (a poll just ends; its subscription is told
     /// separately).
     pub(crate) fn fail(self, error: Error) {
@@ -55,7 +76,7 @@ impl<P> Job<P> {
             Job::Read { done, .. } | Job::Write { done, .. } => done.complete(Err(error)),
             Job::Open { done } => done.complete(Err(error)),
             Job::Poll { sub } => sub.poll_done(),
-            Job::Call(f) => f(Err(error)).1(),
+            Job::Call(f, _) => f(Err(error)).1(),
         }
     }
 }
@@ -166,7 +187,7 @@ mod tests {
                 Job::Poll { .. } => 'p',
                 Job::Write { .. } => 'w',
                 Job::Open { .. } => 'o',
-                Job::Call(_) => 'c',
+                Job::Call(..) => 'c',
             })
             .collect()
     }
