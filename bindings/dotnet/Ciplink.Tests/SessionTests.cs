@@ -182,6 +182,37 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public void The_log_callback_gets_the_hex_dump_until_removed()
+    {
+        var lines = new ConcurrentQueue<string>();
+        Library.SetLogCallback((level, target, message) =>
+        {
+            if (level == CiplinkLogLevel.Debug && target == "ciplink::traffic")
+            {
+                lines.Enqueue(message);
+            }
+        }, CiplinkLogLevel.Debug);
+        try
+        {
+            using var plc = OpenPlc(new LogixOptions { HexDump = true });
+            Assert.True(plc.Read("dint1").IsOk);
+            WaitFor(() => lines.Any(l => l.Contains(_sim.LogixPath) && l.Contains(">>>")), "a hex dump line");
+        }
+        finally
+        {
+            Library.SetLogCallback(null);
+        }
+        int count = lines.Count;
+        using (var plc = OpenPlc(new LogixOptions { HexDump = true }))
+        {
+            Assert.True(plc.Read("dint1").IsOk);
+        }
+        Assert.Equal(count, lines.Count);
+        var e = Assert.Throws<CiplinkException>(() => Library.SetLogCallback((_, _, _) => { }, (CiplinkLogLevel)9));
+        Assert.Equal(CiplinkStatus.InvalidArgument, e.Status);
+    }
+
+    [Fact]
     public void Sync_callers_on_many_threads_share_one_driver()
     {
         using var plc = OpenPlc();

@@ -38,6 +38,22 @@ typedef enum CiplinkStatus {
   CIPLINK_STATUS_CANCELLED = 9,
 } CiplinkStatus;
 
+// A log level of [`ciplink_set_log_callback`], from least to most verbose.
+typedef enum CiplinkLogLevel {
+  // Nothing (as a setting); never passed to the callback.
+  CIPLINK_LOG_LEVEL_OFF = 0,
+  // Failures.
+  CIPLINK_LOG_LEVEL_ERROR = 1,
+  // Something went wrong and was handled: a lost link, a failed reconnect attempt, a full queue.
+  CIPLINK_LOG_LEVEL_WARN = 2,
+  // Connections opened and closed, connection state changes.
+  CIPLINK_LOG_LEVEL_INFO = 3,
+  // Details of each request; with the session option `hex_dump`, every frame as hex (target `ciplink::traffic`).
+  CIPLINK_LOG_LEVEL_DEBUG = 4,
+  // The most verbose: every packet.
+  CIPLINK_LOG_LEVEL_TRACE = 5,
+} CiplinkLogLevel;
+
 // Where a driver's link is ([`ciplink_connection_state`]).
 typedef enum CiplinkConnectionState {
   // Never opened, closed, or lost with reconnect off.
@@ -100,6 +116,18 @@ typedef struct CiplinkMessage {
 // Called by [`ciplink_scan_port`] with each node as it answers, as a JSON object (valid only during the call);
 // return false to stop the scan.
 typedef bool (*CiplinkNodeCallback)(void *user, const char *node_json);
+
+// Called with each log record at or above the level set by [`ciplink_set_log_callback`]: its level, its target
+// (the Rust module, e.g. `ciplink::session`, or `ciplink::traffic` for the hex dump) and its message, both valid
+// only during the call.
+//
+// It runs on the library thread that logs (a session thread, the callback thread, the caller's thread), possibly
+// on several threads at once. It must not unwind and must not call [`ciplink_set_log_callback`]; a record logged
+// by the library while it runs on the same thread is dropped.
+typedef void (*CiplinkLogCallback)(void *user,
+                                   enum CiplinkLogLevel level,
+                                   const char *target,
+                                   const char *message);
 
 // Called once with the outcome of a [`ciplink_read_async`] or [`ciplink_write_async`], on the driver's callback
 // thread. With [`CiplinkStatus::Ok`] `json` is the result array (as [`ciplink_read`] returns), otherwise it is the
@@ -818,6 +846,24 @@ enum CiplinkStatus ciplink_s7plus_refresh_tags(const struct CiplinkDriver *handl
 // `handle` is NULL or a live handle; `out_version` is writable.
 enum CiplinkStatus ciplink_s7plus_tags_version(const struct CiplinkDriver *handle,
                                                uint64_t *out_version);
+
+// Routes the library's log to `callback` (see [`CiplinkLogCallback`]): every record at `level` or more severe
+// (a [`CiplinkLogLevel`] value; [`CiplinkLogLevel::Off`] passes nothing). A NULL `callback` turns logging off.
+// Once this returns the old callback is not running and will not be called again, so its `user` can be freed.
+// The setting is for the whole process, every driver included.
+//
+// This is how C, C++ and C# see the log, the hex dump of the session option `hex_dump` included (level
+// [`CiplinkLogLevel::Debug`], target `ciplink::traffic`). The library installs itself as the process's Rust `log`
+// logger the first time a callback is set: [`CiplinkStatus::Unsupported`] if another one is installed already
+// (a Rust host program with its own logger). [`CiplinkStatus::InvalidArgument`] for a level outside 0 to 5, or
+// when called from the log callback.
+//
+// # Safety
+// `callback` is NULL or does not unwind; `user` is whatever it expects, usable from any thread until the callback
+// is replaced.
+enum CiplinkStatus ciplink_set_log_callback(CiplinkLogCallback callback,
+                                            void *user,
+                                            int32_t level);
 
 // Queues a read of `count` tags (as [`ciplink_read`]) and returns at once. Reads queued together, by any thread
 // or subscription, go out as one read.

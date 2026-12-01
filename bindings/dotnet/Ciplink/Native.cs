@@ -333,6 +333,9 @@ internal static partial class Native
     [LibraryImport(Lib)]
     internal static partial uint ciplink_abi_version();
 
+    [LibraryImport(Lib)]
+    internal static unsafe partial int ciplink_set_log_callback(delegate* unmanaged<IntPtr, int, IntPtr, IntPtr, void> callback, IntPtr user, int level);
+
     /// <summary>Copies and frees a string the library returned.</summary>
     internal static string? TakeString(IntPtr p)
     {

@@ -6,6 +6,10 @@
   by one with every breaking change of the C ABI; additions keep it. The C++ and C# wrappers check it on their first
   constructor and fail with `ciplink.dll ABI N, wrapper expects M` on a mismatch. C++ `ciplink::abi_version()`, C#
   `Library.AbiVersion` and `Library.WrapperAbiVersion`. See [Other languages](api.md#using-the-c-library).
+- :loud_sound: C, C++ and C# can see the library's log, the `hex_dump` frames included: C
+  `ciplink_set_log_callback(callback, user, level)` (a NULL callback turns it off), C++ `ciplink::set_log_callback`,
+  C# `Library.SetLogCallback`. See [Logging](logging.md) and
+  [Connection diagnostics](diagnostics.md#traffic-hex-dump).
 - :sparkles: pull subscriptions for languages without safe native callbacks (Go, Java through JNA): C
   `ciplink_subscribe` with a NULL callback, then `ciplink_subscription_next(sub, timeout_ms, &json)` returns the next
   batch `{"results": [...], "dropped": n}` or `CIPLINK_STATUS_TIMEOUT`. The buffer keeps one pending result per tag,

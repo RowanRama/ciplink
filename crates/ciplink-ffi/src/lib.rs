@@ -13,6 +13,8 @@
 //!   [`ciplink_set_connection_callback`] reports connection changes. Every callback runs on the driver's callback
 //!   thread, one at a time, never on the caller's stack; a callback may call the library (the same driver
 //!   included) but must not block for long or unwind.
+//! - [`ciplink_set_log_callback`] passes the library's log (the hex dump of option `hex_dump` included) to a C
+//!   callback; [`ciplink_abi_version`] is the ABI version, `CIPLINK_ABI_VERSION` in the header.
 //! - A controller-side trend is a second handle type, [`CiplinkTrend`], made by [`ciplink_trend_start`] and freed
 //!   with [`ciplink_trend_free`].
 //! - A tag server is a third handle type, [`CiplinkServer`], made by [`ciplink_server_start`] and stopped and
@@ -1954,6 +1956,9 @@ pub use adapter::CiplinkAdapter;
 mod modbus;
 mod s7plus;
 pub use s7plus::{ciplink_s7plus_fingerprint, ciplink_s7plus_new, ciplink_s7plus_refresh_tags};
+
+mod logging;
+pub use logging::{CiplinkLogCallback, CiplinkLogLevel, ciplink_set_log_callback};
 
 mod session;
 pub use session::{

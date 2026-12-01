@@ -152,11 +152,42 @@ reply frame as hex at debug level, with the endpoint, through the same log as ev
     RUST_LOG=ciplink::traffic=debug my_program
     ```
 
-=== "C#, C++, C"
+=== "C#"
 
-    The native library logs through the Rust `log` facade and installs no logger, so in a C, C++ or .NET program
-    the option has no visible effect. Take the dump from Python or a Rust program against the same device: every
-    binding sends the same frames.
+    Set a log callback at level `Debug` and keep the lines whose target is `ciplink::traffic`:
+
+    ```csharp
+    Library.SetLogCallback((level, target, message) =>
+    {
+        if (target == "ciplink::traffic") Console.WriteLine(message);
+    }, CiplinkLogLevel.Debug);
+    using var plc = new LogixDriver("192.0.2.10", new LogixOptions { HexDump = true });
+    plc.Open();
+    plc.Read("Counter");
+    Library.SetLogCallback(null);   // off again
+    ```
+
+=== "C++"
+
+    ```cpp
+    ciplink::set_log_callback([](CiplinkLogLevel, const std::string& target, const std::string& message) {
+        if (target == "ciplink::traffic") std::cerr << message << "\n";
+    }, CIPLINK_LOG_LEVEL_DEBUG);
+    ciplink::Logix plc("192.0.2.10", R"({"hex_dump": true})");
+    ```
+
+=== "C"
+
+    ```c
+    static void on_log(void *user, CiplinkLogLevel level, const char *target, const char *message) {
+        if (strcmp(target, "ciplink::traffic") == 0) fprintf(stderr, "%s\n", message);
+    }
+
+    ciplink_set_log_callback(on_log, NULL, CIPLINK_LOG_LEVEL_DEBUG);
+    ```
+
+    The callback runs on the library thread that logs, possibly on several at once. See
+    [Logging](logging.md).
 
 S7comm-plus is encrypted with TLS, so its dump shows the PDUs inside TLS, not the bytes on the wire. A dump shows
 everything the driver sends and receives, so keep it to troubleshooting sessions and check it before you share it.

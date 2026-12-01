@@ -893,3 +893,80 @@ fn a_callback_can_call_back_into_the_driver() {
     assert_eq!(st, CiplinkStatus::Ok, "{text}");
     assert_eq!(value_of(&text, 0), serde_json::json!(200));
 }
+
+// ------------------------------------------------------------------------------------------------ log
+
+unsafe extern "C" fn on_log(
+    user: *mut c_void,
+    level: CiplinkLogLevel,
+    target: *const c_char,
+    message: *const c_char,
+) {
+    // SAFETY: the test passes a `Seen` that outlives the callback, and strings valid during the call.
+    let (seen, target, message) = unsafe {
+        (
+            &*user.cast::<Seen>(),
+            CStr::from_ptr(target),
+            CStr::from_ptr(message),
+        )
+    };
+    let line = format!(
+        "{level:?} {} {}",
+        target.to_str().unwrap(),
+        message.to_str().unwrap()
+    );
+    seen.push(CiplinkStatus::Ok, &line);
+}
+
+#[test]
+fn the_log_and_the_hex_dump_reach_the_callback_until_it_is_removed() {
+    let (_sim, server) = serve("example_controller.json");
+    // leaked: other tests running now may log through it until it is removed
+    let seen: &'static Seen = Box::leak(Box::default());
+    // SAFETY: a callback that does not unwind; `seen` lives forever.
+    unsafe {
+        assert_eq!(
+            ciplink_set_log_callback(Some(on_log), seen.as_user(), 9),
+            CiplinkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ciplink_set_log_callback(Some(on_log), seen.as_user(), CiplinkLogLevel::Debug as i32),
+            CiplinkStatus::Ok,
+            "{}",
+            thread_error()
+        );
+    }
+    let d = open(ciplink_logix_new, &server, r#"{"hex_dump": true}"#);
+    let names = [cstr("dint1")];
+    let ptrs = [names[0].as_ptr()];
+    let mut out = ptr::null_mut();
+    // SAFETY: valid pointers for the call.
+    assert_eq!(
+        unsafe { ciplink_read(d.0, ptrs.as_ptr(), 1, &mut out) },
+        CiplinkStatus::Ok
+    );
+    take(out);
+    let port = format!("127.0.0.1:{}", server.port());
+    assert!(seen.wait_for(|s| {
+        s.iter().any(|(_, l)| {
+            l.starts_with("Debug ciplink::traffic ") && l.contains(&port) && l.contains(">>>")
+        })
+    }));
+    // SAFETY: NULL turns it off.
+    assert_eq!(
+        unsafe { ciplink_set_log_callback(None, ptr::null_mut(), 0) },
+        CiplinkStatus::Ok
+    );
+    let count = seen.texts().len();
+    // SAFETY: as above.
+    assert_eq!(
+        unsafe { ciplink_read(d.0, ptrs.as_ptr(), 1, &mut out) },
+        CiplinkStatus::Ok
+    );
+    take(out);
+    assert_eq!(
+        seen.texts().len(),
+        count,
+        "nothing after the callback was removed"
+    );
+}

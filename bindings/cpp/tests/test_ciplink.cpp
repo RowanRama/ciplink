@@ -648,6 +648,42 @@ int main(int argc, char** argv) {
         expect_error(CIPLINK_STATUS_INVALID_ARGUMENT, [&] { callback_sub.next(0); });
     });
 
+    run("log_callback_gets_the_hex_dump_until_removed", [] {
+        std::mutex m;
+        std::condition_variable cv;
+        std::vector<std::string> lines;
+        ciplink::set_log_callback(
+            [&](CiplinkLogLevel level, const std::string& target, const std::string& message) {
+                std::lock_guard<std::mutex> lock(m);
+                if (level == CIPLINK_LOG_LEVEL_DEBUG && target == "ciplink::traffic") lines.push_back(message);
+                cv.notify_all();
+            },
+            CIPLINK_LOG_LEVEL_DEBUG);
+        {
+            ciplink::Logix plc(logix_path, "{\"hex_dump\": true}");
+            plc.open();
+            plc.read_tag("dint1");
+            std::unique_lock<std::mutex> lock(m);
+            CHECK(cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                for (auto& l : lines)
+                    if (l.find(">>>") != std::string::npos && l.find(logix_path) != std::string::npos) return true;
+                return false;
+            }));
+        }
+        ciplink::set_log_callback(nullptr);
+        size_t count = 0;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            count = lines.size();
+        }
+        ciplink::Logix plc(logix_path, "{\"hex_dump\": true}");
+        plc.open();
+        plc.read_tag("dint1");
+        std::lock_guard<std::mutex> lock(m);
+        CHECK(lines.size() == count);
+        expect_error(CIPLINK_STATUS_INVALID_ARGUMENT, [] { ciplink::set_log_callback([](auto, auto&, auto&) {}, CiplinkLogLevel(9)); });
+    });
+
     run("comm_kinds_parse_from_the_c_json", [] {
         auto t = ciplink::Tag::from(ciplink::parse_json(
             R"({"tag":"a","value":null,"type":null,"error":{"message":"m","kind":"comm","status":null,"ext":null,"comm":"timeout"}})"));

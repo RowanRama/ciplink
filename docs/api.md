@@ -95,6 +95,7 @@ this up:
 | `ciplink_set_connection_callback` | `on_connection(f)` | be told `connected`, `disconnected` (with the error) and `reconnecting` (attempt, delay, and the error keeping the link down) |
 | `ciplink_connection_state` | `connection_state()` | closed, connected or reconnecting; never blocks |
 | `ciplink_stats`, `ciplink_reset_stats` | `stats()` returning a `ciplink::SessionStats`, `reset_stats()` | the [connection diagnostics](diagnostics.md) (JSON in C); never blocks |
+| `ciplink_set_log_callback` | `ciplink::set_log_callback(f, level)` | pass the library's [log](logging.md) (C#: `Library.SetLogCallback`), the [hex dump](diagnostics.md#traffic-hex-dump) included |
 
 **Where callbacks run.** Every callback of a driver (`done`, `on_changes`, the connection callback, and the C++
 functions behind them) runs on that driver's own callback thread. They run one at a time, in order, never on the

@@ -31,6 +31,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1567,6 +1568,38 @@ inline std::string version() { return ciplink_version(); }
 /// The ABI version of the loaded library (CIPLINK_ABI_VERSION of the header it was built with). Every constructor
 /// checks it against this header's once and throws ciplink::Error (Unsupported) on a mismatch.
 inline uint32_t abi_version() { return ciplink_abi_version(); }
+
+/// A log record: its level, its target (the Rust module, e.g. "ciplink::session", or "ciplink::traffic" for the
+/// hex dump of the "hex_dump" option) and its message.
+using LogFn = std::function<void(CiplinkLogLevel level, const std::string& target, const std::string& message)>;
+
+/// Passes the library's log records at `level` or more severe to `f`, for the whole process (every driver); an
+/// empty `f` turns logging off. `f` runs on the library thread that logs, possibly on several threads at once, so
+/// it must be thread-safe; an exception it throws is dropped, and it must not call set_log_callback. Once this
+/// returns the old function is not running and is destroyed. Throws ciplink::Error (Unsupported) if another Rust
+/// logger runs in this process.
+inline void set_log_callback(LogFn f, CiplinkLogLevel level = CIPLINK_LOG_LEVEL_INFO) {
+    detail::ensure_abi();
+    static std::mutex lock;
+    static LogFn* current = nullptr;  // never destroyed at exit: a library thread may still log then
+    std::lock_guard<std::mutex> guard(lock);
+    if (!f) {
+        detail::check(ciplink_set_log_callback(nullptr, nullptr, 0));
+        delete current;
+        current = nullptr;
+        return;
+    }
+    auto fn = std::make_unique<LogFn>(std::move(f));
+    auto trampoline = [](void* user, CiplinkLogLevel lvl, const char* target, const char* message) {
+        try {
+            (*static_cast<LogFn*>(user))(lvl, target, message);
+        } catch (...) {
+        }
+    };
+    detail::check(ciplink_set_log_callback(trampoline, fn.get(), int32_t(level)));
+    delete current;  // no longer called
+    current = fn.release();
+}
 
 }  // namespace ciplink
 
