@@ -7,6 +7,7 @@ API is documented and how its calls map to the others.
 |---|---|---|
 | Rust | [`ciplink`](https://crates.io/crates/ciplink), [`ciplink-server`](https://crates.io/crates/ciplink-server) | [docs.rs/ciplink](https://docs.rs/ciplink), [docs.rs/ciplink-server](https://docs.rs/ciplink-server) |
 | C# | [`Ciplink`](https://www.nuget.org/packages/Ciplink) on NuGet | XML documentation in the package (shown by IntelliSense) |
+| Go | `github.com/RowanRama/ciplink/bindings/go` (cgo over the C library) | [Go](go.md) and the package's doc comments (`go doc`) |
 | C++ | `ciplink.hpp`, header-only C++17 | the comments in [`ciplink.hpp`](https://github.com/RowanRama/ciplink/blob/main/bindings/cpp/include/ciplink.hpp) |
 | C | `ciplink.h` and the libraries in the `ciplink-ffi` archives of each [release](https://github.com/RowanRama/ciplink/releases) | the comments in [`ciplink.h`](https://github.com/RowanRama/ciplink/blob/main/crates/ciplink-ffi/include/ciplink.h) |
 | Python | [`ciplink`](https://pypi.org/project/ciplink/) on PyPI | [Python API](api-python.md) |
@@ -45,7 +46,7 @@ and the CIP drivers' connection settings, generic messages and browsing (`connec
 | `ciplink.Adapter(inputs=..., ...)` | `adapter::Adapter::start(AdapterConfig)` | `new Adapter(AdapterConfig)` | `ciplink::Adapter(AdapterConfig)` | `ciplink_adapter_start(config_json)` |
 | `next_event(timeout)` | `next_event(Some(timeout))` | `NextEvent(timeout)` | `next_event(timeout)` | `ciplink_adapter_next_event` |
 
-In C# every driver is thread-safe and `IDisposable`; `ReadAsync` and `WriteAsync` queue a read or write and return a
+Go names are in [Go](go.md#names-across-languages). In C# every driver is thread-safe and `IDisposable`; `ReadAsync` and `WriteAsync` queue a read or write and return a
 task that the driver completes, without a thread waiting (see [below](#async-subscriptions-and-connection-events-c)). In C++ the classes are movable RAII wrappers that throw `ciplink::Error`; `handle()` gives the raw C handle for
 calls the wrapper doesn't cover.
 
@@ -64,7 +65,8 @@ Rules of the C ABI:
   removed or its signature changed, a struct layout, an enum value or an ownership rule changed. New functions and
   new enum values keep it. Compare the two once before your first call. The C++ and C# wrappers do this on their
   first constructor and throw `ciplink.dll ABI N, wrapper expects M` on a mismatch (C++ `ciplink::Error`, C#
-  `CiplinkException`, both with status `Unsupported`).
+  `CiplinkException`, both with status `Unsupported`); the Go package checks when it loads, and its constructors
+  then return a `StatusUnsupported` error.
 - Handles (`CiplinkDriver`, `CiplinkRequest`, `CiplinkSubscription`, `CiplinkTrend`, `CiplinkServer`,
   `CiplinkAdapter`) are opaque. Free each with its own function: `ciplink_driver_free`, `ciplink_request_free`,
   `ciplink_subscription_free`, `ciplink_trend_free`, `ciplink_server_stop`, `ciplink_adapter_free`.

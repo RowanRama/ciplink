@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- :sparkles: Go binding: the package `github.com/RowanRama/ciplink/bindings/go` (cgo over the C library, Go 1.21+)
+  with every driver (Logix, SLC, plain CIP, Modbus TCP and RTU, S7comm-plus, classic S7, OPC UA), the adapter,
+  trends and the tag server. `Read` and `Write` take a `context.Context` (a cancelled context takes back a request
+  still queued), subscriptions and connection events arrive on channels, failed calls are `*ciplink.Error` values
+  and failed tags `*ciplink.TagError` values that match their status and kinds with `errors.Is`. `SetLogHandler`
+  shows the log and the hex dump; the ABI version is checked when the package loads. Its versions are the tags
+  `bindings/go/vX.Y.Z`. See [Go](go.md).
 - :bug: Logix, SLC and `CIPDriver`: `socket_timeout` bounds each reply in all, as Modbus already did; a reply that
   trickled in, each piece within the timeout, could wait far longer. Defaults are unchanged, and None still waits
   forever. S7comm-plus keeps its per-read timeout, since a large browse reply streams in for seconds. See

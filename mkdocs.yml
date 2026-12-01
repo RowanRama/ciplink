@@ -59,6 +59,7 @@ nav:
       - Errors: errors.md
       - Python API: api-python.md
       - Other languages: api.md
+      - Go: go.md
       - CIP reference: cip-reference.md
       - Hardware compatibility: hardware.md
   - Releases: releases.md

@@ -1,6 +1,6 @@
 # ciplink
 
-**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C# or Rust.**
+**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C#, Go or Rust.**
 
 ciplink is a fork of [pycomm3](https://github.com/ottowayi/pycomm3) rebuilt on a shared Rust core. Every language
 calls the same driver, so tag reads, packet packing and error handling behave the same everywhere. In Python it
@@ -11,6 +11,7 @@ flowchart LR
     PY[Python] -->|PyO3| CORE
     CPP[C / C++] -->|C ABI| CORE
     CS[C# / .NET] -->|P/Invoke| CORE
+    GO[Go] -->|cgo| CORE
     RS[Rust] --> CORE
     CORE[[ciplink core<br/>Rust]] -->|EtherNet/IP| PLC[(Logix · Micro800<br/>SLC · MicroLogix)]
 ```
@@ -38,6 +39,14 @@ flowchart LR
     ```
 
     .NET 8 or later. The package contains the native library for Windows x64, Linux x64 and macOS.
+
+=== "Go"
+
+    ```sh
+    go get github.com/RowanRama/ciplink/bindings/go
+    ```
+
+    Go 1.21 or later with cgo, linking the C library of the same release: see [Go](go.md).
 
 === "C++"
 
@@ -97,6 +106,27 @@ that tag's result rather than thrown, so one bad tag never fails a whole batch.
     plc.Write(("Counter", 0), ("Tank.Setpoint", 75.5));
     ```
 
+=== "Go"
+
+    ```go
+    plc, err := ciplink.NewLogix("192.0.2.10", ciplink.LogixOptions{})
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer plc.Close()
+    if err := plc.Open(); err != nil {
+        log.Fatal(err)
+    }
+    tags, err := plc.Read(ctx, "Counter", "Tank.Level")
+    if err != nil {
+        log.Fatal(err)
+    }
+    for _, t := range tags {
+        fmt.Println(t.Name, t.Value, t.Err())
+    }
+    _, err = plc.Write(ctx, ciplink.WriteItem{Tag: "Counter", Value: 0}, ciplink.WriteItem{Tag: "Tank.Setpoint", Value: 75.5})
+    ```
+
 === "C++"
 
     ```cpp
@@ -147,8 +177,8 @@ that tag's result rather than thrown, so one bad tag never fails a whole batch.
 | **Hardware evidence** | which models and firmware have been run on real devices, and what has only run against the simulator: [Hardware compatibility](hardware.md) |
 | **Extras** | [tag descriptions](descriptions.md), PLC clock, [device discovery and RSWho-style browsing](browsing.md), [controller-side trends](trends.md), a [tag server](server.md) for web apps, an opt-in [adapter](adapter.md) role, and a [simulated controller](simulator.md) for tests |
 
-The C, C++ and C# examples in this wiki are fragments: put them inside `main` (C, C++) or a top-level program
-(C#). Rust examples run inside a function that returns `ciplink::Result<()>` or
+The C, C++, C# and Go examples in this wiki are fragments: put them inside `main` (C, C++, Go, with a
+`ctx context.Context` for Go) or a top-level program (C#). Rust examples run inside a function that returns `ciplink::Result<()>` or
 `Result<(), Box<dyn std::error::Error>>`.
 
 ## Where to get help
@@ -160,7 +190,7 @@ The C, C++ and C# examples in this wiki are fragments: put them inside `main` (C
 
 ## Third-party licences
 
-ciplink is MIT licensed. The OPC UA client in the Python package and the C library (and so the C++ and C#
+ciplink is MIT licensed. The OPC UA client in the Python package and the C library (and so the C++, C# and Go
 bindings) includes [async-opcua](https://github.com/freeopcua/async-opcua), licensed under the
 [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); its source is available from that repository and from
 [crates.io](https://crates.io/crates/async-opcua).
