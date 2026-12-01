@@ -230,6 +230,23 @@ impl<T: Send + 'static> Cancel for Slot<T> {
 pub(crate) struct Token(Arc<dyn Cancel>);
 
 impl Token {
+    /// The token of a job the session queues itself (no caller, so nothing can cancel it).
+    pub(crate) fn internal() -> Token {
+        struct Internal;
+        impl Cancel for Internal {
+            fn cancel(&self) -> bool {
+                false
+            }
+            fn start(&self) -> bool {
+                true
+            }
+            fn cancelled(&self) -> bool {
+                false
+            }
+        }
+        Token(Arc::new(Internal))
+    }
+
     /// See [`Completer::start`].
     pub(crate) fn start(&self) -> bool {
         self.0.start()
