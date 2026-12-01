@@ -226,6 +226,24 @@ async fn rebirth_on_node_control() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn seq_wraps_from_255_to_0() {
+    let broker = Broker::start("spBv1.0/#");
+    let server = server(&broker, "", "");
+    assert_eq!(broker.next("NBIRTH/N").seq, Some(0));
+    assert_eq!(broker.next("DBIRTH/N/PLC1").seq, Some(1));
+    // one change at a time, each its own DDATA: seq 2 ..= 255, then 0, 1
+    for i in 0..256i32 {
+        server.fake().set("Count", PlcValue::DInt(100 + i));
+        let ddata = broker.next("DDATA/N/PLC1");
+        assert_eq!(
+            ddata.metrics[0].value,
+            Some(Value::IntValue(100 + i as u32))
+        );
+        assert_eq!(ddata.seq, Some((2 + i as u64) % 256));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dcmd_writes_go_through_the_token() {
     let mut broker = Broker::start("spBv1.0/#");
     let rule = "[[plc.PLC1.rule]]\nmatch = [\"Speed\", \"Count\"]\nwritable = true\n";
