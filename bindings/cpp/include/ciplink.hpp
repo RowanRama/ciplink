@@ -1236,6 +1236,41 @@ public:
     }
 };
 
+/// An OPC UA client (any OPC UA server: PLCs, gateways, SCADA). Tags are NodeId strings ("ns=2;s=Line1.Speed",
+/// "i=2258", "nsu=urn:example;s=Line1.Speed"); a result's type is the OPC UA built-in type name ("Double",
+/// "Int32[3]"). Subscriptions are OPC UA monitored items: the server reports changes. The CIP calls inherited from
+/// Driver and the socket timeout throw ciplink::Error (Unsupported).
+class OpcUa : public Driver {
+public:
+    /// `url` like "opc.tcp://192.168.0.10:4840"; `options_json` see ciplink_opcua_new, e.g.
+    /// {"security_policy": "Basic256Sha256", "security_mode": "SignAndEncrypt", "username": "operator",
+    /// "password": "..."}.
+    explicit OpcUa(const std::string& url, const std::string& options_json = "")
+        : Driver(ciplink_opcua_new, url, options_json) {}
+
+    std::vector<Tag> read(const std::vector<std::string>& tags) { return read_(tags); }
+    Tag read_tag(const std::string& tag) { return read_({tag}).at(0); }
+    std::vector<Tag> write(const std::vector<std::pair<std::string, Value>>& items) { return write_(items); }
+    Tag write_tag(const std::string& tag, const Value& value) { return write_({{tag, value}}).at(0); }
+
+    /// As Logix::read_async, write_async and subscribe; reads queued together go out as one Read request.
+    std::future<std::vector<Tag>> read_async(const std::vector<std::string>& tags) { return read_async_(tags); }
+    std::future<std::vector<Tag>> write_async(const std::vector<std::pair<std::string, Value>>& items) {
+        return write_async_(items);
+    }
+    /// An OPC UA subscription with publishing interval `interval_s` and a monitored item per node.
+    Subscription subscribe(const std::vector<std::string>& tags, Subscription::Fn on_changes, double interval_s = 1.0,
+                           std::optional<double> deadband = std::nullopt) {
+        return subscribe_(tags, std::move(on_changes), interval_s, deadband);
+    }
+
+    /// The children of `node` ("i=85", the Objects folder, to start): an array of {node_id, browse_name,
+    /// display_name, node_class, data_type (a variable's type name, else null)}.
+    Value browse(const std::string& node = "i=85") {
+        return parse_json(json_call([&](char** o) { return ciplink_opcua_browse(h(), node.c_str(), o); }));
+    }
+};
+
 /// The ListIdentity reply of the device at `path`, or null if it refused.
 inline Value list_identity(const std::string& path) {
     char* o = nullptr;
