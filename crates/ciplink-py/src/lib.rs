@@ -7,8 +7,8 @@
 mod adapter;
 mod defs;
 mod modbus;
-mod s7;
 mod opcua;
+mod s7;
 mod s7plus;
 mod server;
 mod session;

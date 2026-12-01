@@ -77,8 +77,8 @@
 //!
 //! With `--exit-on-eof` it exits when standard input closes, else it keeps serving.
 
-use ciplink_sim::s7::S7Simulator;
 use ciplink_sim::opcua::{OpcUaSim, OpcUaSimConfig};
+use ciplink_sim::s7::S7Simulator;
 use ciplink_sim::s7plus::S7PlusSimulator;
 use ciplink_sim::{
     Fault, Framing, LogixConfig, ModbusFault, ModbusSim, Simulator, TagConfig, TypeConfig,

@@ -488,7 +488,8 @@ impl<P: Protocol> Session<P> {
                 let lost = state.is_ok_and(|p| !p.connected());
                 (lost.then_some(cause), Box::new(|| {}) as Box<dyn FnOnce()>)
             });
-            q.jobs.push_back(Queued::new(Job::Call(check, handle::Token::internal())));
+            q.jobs
+                .push_back(Queued::new(Job::Call(check, handle::Token::internal())));
             shared.wake.notify_one();
         }));
         session.shared.lock_state().attach_link_watch(watch);
