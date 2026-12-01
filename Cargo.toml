@@ -20,6 +20,13 @@ dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
 
+# RSA key generation (OPC UA test certificates) takes seconds unoptimized
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

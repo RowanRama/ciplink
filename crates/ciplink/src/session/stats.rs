@@ -150,6 +150,22 @@ impl Traffic {
         self.dump("<<<", parts);
     }
 
+    /// A request went out through a library that does not show its frames (OPC UA): counted, no bytes.
+    #[cfg_attr(not(feature = "opcua"), allow(dead_code))]
+    pub(crate) fn request(&self) {
+        self.requests.fetch_add(1, Relaxed);
+    }
+
+    /// The reply to a [`request`](Self::request) came back `rtt` after it went out.
+    #[cfg_attr(not(feature = "opcua"), allow(dead_code))]
+    pub(crate) fn reply(&self, rtt: Duration) {
+        let rtt = nanos(rtt);
+        self.replies.fetch_add(1, Relaxed);
+        self.rtt_last.store(rtt, Relaxed);
+        self.rtt_total.fetch_add(rtt, Relaxed);
+        self.rtt_max.fetch_max(rtt, Relaxed);
+    }
+
     /// A request frame got no reply in time.
     pub(crate) fn timeout(&self) {
         self.timeouts.fetch_add(1, Relaxed);

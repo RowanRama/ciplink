@@ -26,6 +26,7 @@ mod subscribe;
 pub use handle::Handle;
 pub use stats::SessionStats;
 pub(crate) use stats::Traffic;
+pub(crate) use subscribe::SubShared;
 pub use subscribe::{Changes, SubscribeOptions, Subscription};
 
 use crate::CommKind;
@@ -39,7 +40,7 @@ use batch::{Job, merge_reads, split_reads, take_batch};
 use dispatch::{Dispatcher, panic_message};
 use handle::{Completer, Panic, mark_session_thread, own_thread_error};
 use stats::Calls;
-use subscribe::{SubShared, next_due, random_phase};
+use subscribe::{next_due, random_phase};
 
 use crate::cip::TagResult;
 use crate::{Error, Result, Value};
@@ -297,7 +298,8 @@ struct Events {
 
 struct SubEntry {
     sub: Arc<SubShared>,
-    next: Instant,
+    /// When the next poll is due; None for a subscription the protocol pushes changes to (never polled).
+    next: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -683,7 +685,7 @@ impl<P: Protocol> Session<P> {
         }
         q.subs.push(SubEntry {
             sub: Arc::clone(&sub),
-            next,
+            next: Some(next),
         });
         if q.state != ConnectionState::Reconnecting && sub.start_poll() {
             q.jobs.push_back(Queued::new(Job::Poll {
@@ -693,6 +695,38 @@ impl<P: Protocol> Session<P> {
         self.ensure_thread(&mut q)?;
         self.shared.wake.notify_one();
         Ok(Subscription::new(sub))
+    }
+
+    /// Registers a subscription to `tags` that is never polled: the protocol delivers its changes through the
+    /// returned [`SubShared`]. Like a polled one it ends when the driver is closed, stopped or dropped.
+    #[cfg_attr(not(feature = "opcua"), allow(dead_code))]
+    pub(crate) fn subscribe_pushed(
+        &self,
+        tags: &[&str],
+        options: SubscribeOptions,
+    ) -> Result<(Subscription, Arc<SubShared>)> {
+        if tags.is_empty() {
+            return Err(Error::request("A subscription needs at least one tag"));
+        }
+        if options.interval.is_zero() {
+            return Err(Error::request(
+                "A subscription interval must be more than zero",
+            ));
+        }
+        let sub = Arc::new(SubShared::new(
+            tags.iter().map(|t| (*t).to_owned()).collect(),
+            options,
+            self.shared.dispatcher.clone(),
+        ));
+        let mut q = self.shared.lock_queue();
+        if q.stopping.is_some() {
+            return Err(closed_error());
+        }
+        q.subs.push(SubEntry {
+            sub: Arc::clone(&sub),
+            next: None,
+        });
+        Ok((Subscription::new(Arc::clone(&sub)), sub))
     }
 
     /// Replaces the connection callback (None removes it). Once this returns, the old callback is not running
@@ -864,15 +898,19 @@ fn next_work<P: Protocol>(shared: &Shared<P>) -> Work<P> {
         let mut wake_at: Option<Instant> = None;
         if q.state != ConnectionState::Reconnecting {
             for entry in &mut q.subs {
-                if now >= entry.next {
+                let Some(next) = entry.next.as_mut() else {
+                    continue;
+                };
+                if now >= *next {
                     if entry.sub.start_poll() {
                         q.jobs.push_back(Queued::new(Job::Poll {
                             sub: Arc::clone(&entry.sub),
                         }));
                     }
-                    entry.next = next_due(entry.next, entry.sub.interval(), now);
+                    *next = next_due(*next, entry.sub.interval(), now);
                 }
-                wake_at = Some(wake_at.map_or(entry.next, |w| w.min(entry.next)));
+                let next = *next;
+                wake_at = Some(wake_at.map_or(next, |w| w.min(next)));
             }
         }
         let batch = take_batch(&mut q.jobs, |queued| queued.job.is_read());
@@ -1131,7 +1169,13 @@ fn after_work<P: Protocol>(shared: &Shared<P>, outcome: Outcome) {
         .partition(|queued| queued.job.needs_link());
     q.jobs = kept;
     q.calls.rejected += failed.len() as u64;
-    let subs: Vec<_> = q.subs.iter().map(|e| Arc::clone(&e.sub)).collect();
+    // a pushed subscription's quality is its protocol's to report
+    let subs: Vec<_> = q
+        .subs
+        .iter()
+        .filter(|e| e.next.is_some())
+        .map(|e| Arc::clone(&e.sub))
+        .collect();
     let mut events = vec![ConnectionEvent::Disconnected {
         error: cause.clone(),
     }];
@@ -1166,7 +1210,7 @@ fn after_work<P: Protocol>(shared: &Shared<P>, outcome: Outcome) {
 
 /// Queues a poll of every subscription on (re)connect. Their due times stay: each keeps its phase.
 fn poll_now<P>(q: &mut Queue<P>) {
-    for entry in &q.subs {
+    for entry in q.subs.iter().filter(|e| e.next.is_some()) {
         if entry.sub.start_poll() {
             q.jobs.push_back(Queued::new(Job::Poll {
                 sub: Arc::clone(&entry.sub),

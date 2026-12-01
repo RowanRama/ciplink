@@ -186,12 +186,24 @@ impl SubShared {
             Ok(results) => results,
             Err(err) => self.tags.iter().map(|t| failed(t, &err)).collect(),
         };
+        self.deliver_items(results.into_iter().enumerate());
+    }
+
+    /// Takes new results of some tags, by their index in [`tags`](Self::tags) (a pushed subscription's
+    /// notification): those that changed go on to the consumer like a poll's.
+    pub(crate) fn deliver_items(
+        self: &Arc<Self>,
+        items: impl IntoIterator<Item = (usize, TagResult)>,
+    ) {
         let mut state = self.lock();
         if self.is_closed() {
             return;
         }
         let mut any = false;
-        for (i, new) in results.into_iter().enumerate().take(self.tags.len()) {
+        for (i, new) in items {
+            if i >= self.tags.len() {
+                continue;
+            }
             if changed(state.last[i].as_ref(), &new, self.options.deadband) {
                 state.last[i] = Some(new.clone());
                 state.pending.insert(i, new);

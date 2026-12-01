@@ -921,7 +921,12 @@ fn a_subscription_callback_holding_the_last_session_handle_drops_it() {
 }
 
 fn due_times(s: &Session<Fake>) -> Vec<Instant> {
-    s.shared.lock_queue().subs.iter().map(|e| e.next).collect()
+    s.shared
+        .lock_queue()
+        .subs
+        .iter()
+        .filter_map(|e| e.next)
+        .collect()
 }
 
 #[test]
