@@ -1,3 +1,11 @@
+#ifdef _WIN32
+// SRW locks and condition variables need Windows Vista or later
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#endif
+
 #include <stdlib.h>
 #include <string.h>
 #include "shim.h"
