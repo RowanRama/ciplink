@@ -29,7 +29,7 @@ mod link;
 mod pdu;
 mod tls;
 mod types;
-mod values;
+pub(crate) mod values;
 
 pub use driver::{DEFAULT_PORT, S7PlusDriver, S7PlusOptions};
 pub use types::{CpuInfo, S7Kind, S7Symbol, S7Tag, S7Type};
