@@ -588,6 +588,8 @@ secret = "view"
 [token.hmi1]
 secret = "s3cret"
 write = ["{first}/Speed*", "{first}/Program:Main.Door*"]
+
+{tail}
 "#;
 
 /// conftest.py's `make` fixture options.
@@ -600,6 +602,8 @@ pub struct Make<'a> {
     pub extra: &'a str,
     /// Lines of `[server]`.
     pub server: &'a str,
+    /// Tables after the tokens (`[mqtt]`).
+    pub tail: &'a str,
 }
 
 impl Default for Make<'_> {
@@ -609,6 +613,7 @@ impl Default for Make<'_> {
             mock: false,
             extra: "",
             server: "grace_s = 0",
+            tail: "",
         }
     }
 }
@@ -646,7 +651,8 @@ impl Make<'_> {
         let text = CONFIG
             .replace("{server}", self.server)
             .replace("{plcs}", &plcs.join("\n"))
-            .replace("{first}", self.names[0]);
+            .replace("{first}", self.names[0])
+            .replace("{tail}", self.tail);
         let path = dir.path().join("tagserver.toml");
         std::fs::write(&path, text).unwrap();
         let config = load_config(&path).unwrap();

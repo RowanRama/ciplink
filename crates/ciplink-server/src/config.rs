@@ -123,6 +123,52 @@ pub struct Config {
     pub decorators: Map<String, Json>,
     /// `[opcua]`: the OPC UA server, None when off.
     pub opcua: Option<OpcuaConfig>,
+    /// `[mqtt]`: publish tag values to an MQTT broker; None (no section) for none.
+    pub mqtt: Option<MqttConfig>,
+}
+
+/// What the `[mqtt]` publisher sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MqttMode {
+    /// Eclipse Sparkplug B: an edge node with a device per PLC.
+    Sparkplug,
+    /// Plain JSON: a retained topic per tag.
+    Json,
+}
+
+/// The `[mqtt]` table.
+#[derive(Clone, Debug)]
+pub struct MqttConfig {
+    /// The broker's host, from `broker = "mqtt://host:port"` (`mqtts://` for TLS).
+    pub host: String,
+    /// The broker's port (default 1883, 8883 for `mqtts://`).
+    pub port: u16,
+    /// `mqtts://`: TLS to the broker.
+    pub tls: bool,
+    /// PEM CA certificates the broker's certificate must chain to; None for the system's roots.
+    pub ca_file: Option<PathBuf>,
+    /// The MQTT client id (default: the edge node id, or `ciplink-server` in JSON mode).
+    pub client_id: String,
+    /// User name for the broker.
+    pub username: Option<String>,
+    /// Password for the broker.
+    pub password: Option<String>,
+    /// MQTT keep-alive in seconds.
+    pub keep_alive_s: u64,
+    /// QoS of data messages (DDATA, or the JSON values): 0 or 1.
+    pub qos: u8,
+    /// Sparkplug B (the default) or plain JSON.
+    pub mode: MqttMode,
+    /// Sparkplug group id.
+    pub group_id: String,
+    /// Sparkplug edge node id.
+    pub edge_node_id: String,
+    /// JSON mode: topics are `<topic_prefix>/<plc>/<tag>`.
+    pub topic_prefix: String,
+    /// The tags published, as (PLC, tag) in config order.
+    pub tags: Vec<(String, String)>,
+    /// Sparkplug DCMD writes go through with this token's write patterns; None turns DCMD off.
+    pub write_token: Option<String>,
 }
 
 impl Default for Config {
@@ -152,6 +198,7 @@ impl Default for Config {
             tokens: IndexMap::new(),
             decorators: Map::new(),
             opcua: None,
+            mqtt: None,
         }
     }
 }
@@ -196,7 +243,7 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
     parse_config(&data, base).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-const TOP_KEYS: &[&str] = &["server", "plc", "token", "decorator", "opcua"];
+const TOP_KEYS: &[&str] = &["server", "plc", "token", "decorator", "opcua", "mqtt"];
 const SERVER_KEYS: &[&str] = &[
     "host",
     "port",
@@ -243,6 +290,21 @@ const OPCUA_KEYS: &[&str] = &[
     "cert",
     "key",
     "trust_client_certs",
+];
+const MQTT_KEYS: &[&str] = &[
+    "broker",
+    "ca_file",
+    "client_id",
+    "username",
+    "password",
+    "keep_alive_s",
+    "qos",
+    "mode",
+    "group_id",
+    "edge_node_id",
+    "topic_prefix",
+    "tags",
+    "write_token",
 ];
 
 /// An error naming the first key of `table` not in `known`; `where_` is the table's name with its dot.
@@ -460,6 +522,9 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
             },
         );
     }
+    if let Some(mqtt) = data.get("mqtt") {
+        config.mqtt = Some(parse_mqtt(mqtt, &config, &resolve)?);
+    }
     Ok(config)
 }
 
@@ -528,6 +593,123 @@ fn parse_opcua(table: &Json, base_dir: &Path, host: &str) -> Result<OpcuaConfig,
         cert,
         key,
         trust_client_certs: flag("trust_client_certs")?,
+    })
+}
+
+/// The `[mqtt]` table; tag names are checked against the PLCs and `write_token` against the tokens.
+fn parse_mqtt(
+    data: &Json,
+    config: &Config,
+    resolve: &dyn Fn(Option<&Json>) -> Option<PathBuf>,
+) -> Result<MqttConfig, String> {
+    let table = data.as_object().ok_or("mqtt must be a table")?;
+    known_keys(table, MQTT_KEYS, "mqtt.")?;
+    let text = |key: &str| -> Result<Option<String>, String> {
+        match table.get(key) {
+            None => Ok(None),
+            Some(Json::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+            Some(_) => Err(format!("mqtt.{key} must be a non-empty string")),
+        }
+    };
+    let broker = text("broker")?.ok_or("mqtt needs a broker, e.g. \"mqtt://192.0.2.10:1883\"")?;
+    let (tls, rest) = if let Some(rest) = broker.strip_prefix("mqtts://") {
+        (true, rest)
+    } else if let Some(rest) = broker.strip_prefix("mqtt://") {
+        (false, rest)
+    } else {
+        return Err("mqtt.broker must start with mqtt:// or mqtts://".into());
+    };
+    let rest = rest.trim_end_matches('/');
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((host, port)) => (
+            host,
+            port.parse::<u16>()
+                .map_err(|_| format!("mqtt.broker has a bad port: {broker}"))?,
+        ),
+        None => (rest, if tls { 8883 } else { 1883 }),
+    };
+    let mode = match text("mode")?.as_deref() {
+        None | Some("sparkplug") => MqttMode::Sparkplug,
+        Some("json") => MqttMode::Json,
+        Some(other) => {
+            return Err(format!(
+                "mqtt.mode must be \"sparkplug\" or \"json\", not {other:?}"
+            ));
+        }
+    };
+    let (group_id, edge_node_id) = match mode {
+        MqttMode::Sparkplug => (
+            text("group_id")?.ok_or("mqtt needs a group_id (Sparkplug)")?,
+            text("edge_node_id")?.ok_or("mqtt needs an edge_node_id (Sparkplug)")?,
+        ),
+        MqttMode::Json => (String::new(), String::new()),
+    };
+    // Sparkplug forbids '/', '+' and '#' in the ids; '+' and '#' are wildcards, never in a published topic
+    for (key, value, forbidden) in [
+        ("group_id", &group_id, "/+#"),
+        ("edge_node_id", &edge_node_id, "/+#"),
+    ] {
+        if value.contains(|c| forbidden.contains(c)) {
+            return Err(format!("mqtt.{key} must not contain any of {forbidden}"));
+        }
+    }
+    let topic_prefix = text("topic_prefix")?.unwrap_or_else(|| "ciplink".into());
+    if topic_prefix.contains(['+', '#']) {
+        return Err("mqtt.topic_prefix must not contain + or #".into());
+    }
+    let qos = match table.get("qos").map(Json::as_u64) {
+        None => 0,
+        Some(Some(q @ (0 | 1))) => q as u8,
+        Some(_) => return Err("mqtt.qos must be 0 or 1".into()),
+    };
+    let keep_alive_s = match table.get("keep_alive_s").map(Json::as_u64) {
+        None => 30,
+        Some(Some(s)) if s > 0 => s,
+        Some(_) => return Err("mqtt.keep_alive_s must be an integer > 0".into()),
+    };
+    let names: Vec<&str> = match table.get("tags") {
+        Some(Json::Array(items)) => items
+            .iter()
+            .map(|t| t.as_str().ok_or("mqtt.tags must be a list of tag names"))
+            .collect::<Result<_, _>>()?,
+        _ => return Err("mqtt needs tags, a list of tag names".into()),
+    };
+    let mut tags: Vec<(String, String)> = Vec::new();
+    for name in names {
+        let (plc, tag) = config
+            .qualify(name)
+            .map_err(|e| format!("mqtt.tags: {e}"))?;
+        let pair = (plc.to_owned(), tag.to_owned());
+        if !tags.contains(&pair) {
+            tags.push(pair);
+        }
+    }
+    let write_token = text("write_token")?;
+    if let Some(token) = &write_token
+        && !config.tokens.contains_key(token)
+    {
+        return Err(format!("mqtt.write_token: no [token.{token}]"));
+    }
+    let client_id = text("client_id")?.unwrap_or_else(|| match mode {
+        MqttMode::Sparkplug => edge_node_id.clone(),
+        MqttMode::Json => "ciplink-server".into(),
+    });
+    Ok(MqttConfig {
+        host: host.to_owned(),
+        port,
+        tls,
+        ca_file: resolve(table.get("ca_file")),
+        client_id,
+        username: text("username")?,
+        password: text("password")?,
+        keep_alive_s,
+        qos,
+        mode,
+        group_id,
+        edge_node_id,
+        topic_prefix,
+        tags,
+        write_token,
     })
 }
 
@@ -743,6 +925,160 @@ mod tests {
         assert_eq!(config.tls_key, Some(Path::new("base").join("k.pem")));
         assert_eq!(config.stats_token.as_deref(), Some("st"));
         assert_eq!(config.max_sessions, 2);
+    }
+
+    #[test]
+    fn mqtt_section() {
+        let plc = "[plc.P]
+path = \"x\"
+[token.t]
+secret = \"s\"
+";
+        assert!(parse(plc).unwrap().mqtt.is_none());
+        let config = parse(&format!(
+            "{plc}[mqtt]
+broker = \"mqtt://192.0.2.10\"
+group_id = \"G\"
+edge_node_id = \"N\"
+             tags = [\"Speed\", \"P/Count\", \"Speed\"]
+"
+        ))
+        .unwrap();
+        let mqtt = config.mqtt.unwrap();
+        assert_eq!(
+            (mqtt.host.as_str(), mqtt.port, mqtt.tls),
+            ("192.0.2.10", 1883, false)
+        );
+        assert_eq!(
+            (mqtt.client_id.as_str(), mqtt.qos, mqtt.keep_alive_s),
+            ("N", 0, 30)
+        );
+        assert_eq!(mqtt.mode, MqttMode::Sparkplug);
+        assert_eq!(
+            mqtt.tags,
+            [
+                ("P".to_owned(), "Speed".to_owned()),
+                ("P".to_owned(), "Count".to_owned())
+            ]
+        );
+        assert_eq!(mqtt.write_token, None);
+        let config = parse(&format!(
+            "{plc}[mqtt]
+broker = \"mqtts://broker.example:9883\"
+mode = \"json\"
+tags = [\"A\"]
+             ca_file = \"ca.pem\"
+qos = 1
+write_token = \"t\"
+username = \"u\"
+password = \"p\"
+"
+        ))
+        .unwrap();
+        let mqtt = config.mqtt.unwrap();
+        assert_eq!(
+            (mqtt.host.as_str(), mqtt.port, mqtt.tls),
+            ("broker.example", 9883, true)
+        );
+        assert_eq!(mqtt.ca_file, Some(Path::new("base").join("ca.pem")));
+        assert_eq!((mqtt.mode, mqtt.qos), (MqttMode::Json, 1));
+        assert_eq!(
+            (mqtt.client_id.as_str(), mqtt.topic_prefix.as_str()),
+            ("ciplink-server", "ciplink")
+        );
+        assert_eq!(mqtt.username.as_deref(), Some("u"));
+        let err = |mqtt: &str| {
+            parse(&format!(
+                "{plc}[mqtt]
+{mqtt}"
+            ))
+            .unwrap_err()
+        };
+        let ok = "broker = \"mqtt://h\"
+group_id = \"G\"
+edge_node_id = \"N\"
+";
+        assert_eq!(
+            err(&format!(
+                "{ok}tags = []
+port = 1
+"
+            )),
+            "unknown key mqtt.port"
+        );
+        assert!(
+            err("tags = []
+")
+            .contains("needs a broker")
+        );
+        assert!(
+            err("broker = \"tcp://h\"
+tags = []
+")
+            .contains("mqtt:// or mqtts://")
+        );
+        assert!(
+            err("broker = \"mqtt://h\"
+tags = []
+")
+            .contains("group_id")
+        );
+        assert!(err(ok).contains("needs tags"));
+        assert!(
+            err(&format!(
+                "{ok}tags = [\"Q/A\"]
+"
+            ))
+            .contains("unknown PLC 'Q'")
+        );
+        assert!(
+            err(&format!(
+                "{ok}tags = []
+qos = 2
+"
+            ))
+            .contains("0 or 1")
+        );
+        assert!(
+            err(&format!(
+                "{ok}tags = []
+write_token = \"x\"
+"
+            ))
+            .contains("no [token.x]")
+        );
+        assert!(
+            err(&format!(
+                "{ok}tags = []
+mode = \"xml\"
+"
+            ))
+            .contains("mqtt.mode")
+        );
+        assert!(
+            err("broker = \"mqtt://h\"
+group_id = \"Site/A\"
+edge_node_id = \"N\"
+tags = []
+")
+            .contains("mqtt.group_id must not contain")
+        );
+        assert!(
+            err("broker = \"mqtt://h\"
+group_id = \"G\"
+edge_node_id = \"N#\"
+tags = []
+")
+            .contains("mqtt.edge_node_id")
+        );
+        assert!(
+            err("broker = \"mqtt://h\"
+mode = \"json\"
+topic_prefix = \"a/+\"
+tags = []
+")
+            .contains("mqtt.topic_prefix")
+        );
     }
 
     // ---- ports of ciplink-tagserver's tests/test_config_values.py
