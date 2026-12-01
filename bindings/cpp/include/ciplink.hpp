@@ -1236,6 +1236,44 @@ public:
     }
 };
 
+/// A classic S7comm driver (ISO-on-TCP) for Siemens S7-300 / S7-400 CPUs, and S7-1200 / S7-1500 CPUs with PUT/GET
+/// enabled. Tag names are absolute addresses: "DB1.DBX0.0", "DB1.DBW2:INT", "DB1.DBD4:REAL{10}", "MW10", "I0.1",
+/// "Q1.0", "DB2.DBB0:STRING[20]", "T5", "C3". The CIP and symbol calls inherited from Driver (generic_message,
+/// get_identity, connection_size, ...) throw ciplink::Error (Unsupported).
+class S7 : public Driver {
+public:
+    /// `path` like "192.168.0.10" or "192.168.0.10:102"; `options_json` see ciplink_s7_new, e.g.
+    /// {"rack": 0, "slot": 2}.
+    explicit S7(const std::string& path, const std::string& options_json = "")
+        : Driver(ciplink_s7_new, path, options_json) {}
+
+    std::vector<Tag> read(const std::vector<std::string>& tags) { return read_(tags); }
+    Tag read_tag(const std::string& tag) { return read_({tag}).at(0); }
+    std::vector<Tag> write(const std::vector<std::pair<std::string, Value>>& items) { return write_(items); }
+    Tag write_tag(const std::string& tag, const Value& value) { return write_({{tag, value}}).at(0); }
+
+    /// As Logix::read_async, write_async and subscribe; reads queued together go out as the fewest requests the
+    /// negotiated PDU size allows.
+    std::future<std::vector<Tag>> read_async(const std::vector<std::string>& tags) { return read_async_(tags); }
+    std::future<std::vector<Tag>> write_async(const std::vector<std::pair<std::string, Value>>& items) {
+        return write_async_(items);
+    }
+    Subscription subscribe(const std::vector<std::string>& tags, Subscription::Fn on_changes, double interval_s = 1.0,
+                           std::optional<double> deadband = std::nullopt) {
+        return subscribe_(tags, std::move(on_changes), interval_s, deadband);
+    }
+
+    /// The CPU identity (Read SZL): {order_number, firmware, module_type, module_name, station_name,
+    /// serial_number (each a string or null), pdu_size}.
+    Value plc_info() { return parse_json(json_call([&](char** o) { return ciplink_get_plc_info(h(), o); })); }
+    /// The PDU size setup communication negotiated, 0 before the first open. No I/O.
+    uint16_t pdu_size() {
+        uint16_t size = 0;
+        detail::check(ciplink_s7_pdu_size(h(), &size));
+        return size;
+    }
+};
+
 /// The ListIdentity reply of the device at `path`, or null if it refused.
 inline Value list_identity(const std::string& path) {
     char* o = nullptr;
