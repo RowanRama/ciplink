@@ -30,8 +30,8 @@ pub(crate) enum Job<P> {
     },
     /// The user's `open()`.
     Open { done: Completer<bool> },
-    /// Anything else, with its request's token (None only for a completer already used, which cannot happen).
-    Call(CallFn<P>, Option<Token>),
+    /// Anything else, with its request's token.
+    Call(CallFn<P>, Token),
 }
 
 impl<P> Job<P> {
@@ -55,7 +55,7 @@ impl<P> Job<P> {
             Job::Read { done, .. } | Job::Write { done, .. } => done.start(),
             Job::Open { done } => done.start(),
             Job::Poll { .. } => true,
-            Job::Call(_, token) => token.as_ref().is_none_or(Token::start),
+            Job::Call(_, token) => token.start(),
         }
     }
 
@@ -65,7 +65,7 @@ impl<P> Job<P> {
             Job::Read { done, .. } | Job::Write { done, .. } => done.is_cancelled(),
             Job::Open { done } => done.is_cancelled(),
             Job::Poll { .. } => false,
-            Job::Call(_, token) => token.as_ref().is_some_and(Token::is_cancelled),
+            Job::Call(_, token) => token.is_cancelled(),
         }
     }
 

@@ -40,8 +40,9 @@ public static class Library
     /// <paramref name="callback"/> (level, target, message), for the whole process and every driver; null turns
     /// logging off. The target is the Rust module, such as "ciplink::session", or "ciplink::traffic" for the hex dump of
     /// <see cref="DriverOptions.HexDump"/>. The callback runs on the library thread that logs, possibly on several
-    /// threads at once, so it must be thread-safe and short; an exception it throws is dropped. It must not call
-    /// <see cref="SetLogCallback"/>. Once this returns the old callback is not running and will not be called again.
+    /// threads at once and sometimes while the library holds a driver's lock, so it must be thread-safe and short; an
+    /// exception it throws is dropped. It must not call into the library, neither <see cref="SetLogCallback"/> nor a
+    /// driver (that can deadlock): copy the record and hand it to another thread for anything more. Once this returns the old callback is not running and will not be called again.
     /// </summary>
     /// <exception cref="CiplinkException">Another Rust logger runs in this process (<see cref="CiplinkStatus.Unsupported"/>).</exception>
     public static unsafe void SetLogCallback(Action<CiplinkLogLevel, string, string>? callback, CiplinkLogLevel level = CiplinkLogLevel.Info)
@@ -55,17 +56,10 @@ public static class Library
                 s_log = null;
                 return;
             }
-            Action<CiplinkLogLevel, string, string>? old = s_log;
+            // published only once the library accepted it, so a failed call never reaches the new callback; until
+            // then records go to the old one
+            Native.Check(Native.ciplink_set_log_callback(&OnLog, IntPtr.Zero, (int)level));
             Volatile.Write(ref s_log, callback);
-            try
-            {
-                Native.Check(Native.ciplink_set_log_callback(&OnLog, IntPtr.Zero, (int)level));
-            }
-            catch
-            {
-                Volatile.Write(ref s_log, old);
-                throw;
-            }
         }
     }
 
@@ -94,7 +88,16 @@ public static class Library
         {
             return;
         }
-        CheckAbi(Native.ciplink_abi_version(), WrapperAbiVersion);
+        uint library;
+        try
+        {
+            library = Native.ciplink_abi_version();
+        }
+        catch (EntryPointNotFoundException)
+        {
+            library = 0; // built before the ABI version existed
+        }
+        CheckAbi(library, WrapperAbiVersion);
         Volatile.Write(ref s_abiChecked, true);
     }
 

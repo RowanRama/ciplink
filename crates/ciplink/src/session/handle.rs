@@ -294,11 +294,11 @@ impl<T: Send + 'static> Completer<T> {
         self.slot.as_ref().is_some_and(|slot| slot.cancelled())
     }
 
-    /// A [`Token`] of the request, for a job that keeps its completer inside a closure.
-    pub(crate) fn token(&self) -> Option<Token> {
-        self.slot
-            .as_ref()
-            .map(|slot| Token(Arc::clone(slot) as Arc<dyn Cancel>))
+    /// A [`Token`] of the request, for a job that keeps its completer inside a closure. Called before the
+    /// completer is used, while it still has its slot.
+    pub(crate) fn token(&self) -> Token {
+        let slot = self.slot.as_ref().expect("token of an unused completer");
+        Token(Arc::clone(slot) as Arc<dyn Cancel>)
     }
 
     /// Completes the handle: posts its callback, or stores the result and wakes its waiters. Never blocks.

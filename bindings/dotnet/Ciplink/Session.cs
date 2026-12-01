@@ -351,7 +351,11 @@ public sealed record SubscriptionBatch(IReadOnlyList<Tag> Tags, long Dropped);
 /// </summary>
 public sealed class PullSubscription : IDisposable
 {
+    // the longest single native wait, so a waiting Next sees Dispose soon
+    private const long SliceMs = 250;
+
     private readonly SubscriptionHandle _handle;
+    private volatile bool _disposed;
 
     internal PullSubscription(SubscriptionHandle handle, IReadOnlyList<string> tags)
     {
@@ -364,29 +368,47 @@ public sealed class PullSubscription : IDisposable
 
     /// <summary>
     /// The next batch of changes, waiting up to <paramref name="timeout"/> for one (<see cref="TimeSpan.Zero"/> does
-    /// not wait, <see cref="Timeout.InfiniteTimeSpan"/> waits until a change or the end); null if nothing changed in
-    /// time.
+    /// not wait, <see cref="Timeout.InfiniteTimeSpan"/> waits until a change, the end or <see cref="Dispose"/>); null if
+    /// nothing changed in time.
     /// </summary>
     /// <exception cref="CiplinkException">The subscription has ended: its driver was closed or disposed
     /// (<see cref="CiplinkStatus.Comm"/>).</exception>
     /// <exception cref="ObjectDisposedException">The subscription was disposed.</exception>
     public SubscriptionBatch? Next(TimeSpan timeout)
     {
-        long ms = timeout == Timeout.InfiniteTimeSpan ? -1 : (long)Math.Max(0, timeout.TotalMilliseconds);
-        // the SafeHandle keeps the native subscription alive while this waits, even if Dispose runs meanwhile
-        int status = Native.ciplink_subscription_next(_handle, ms, out IntPtr json);
-        string? text = Native.TakeString(json);
-        if (status == (int)CiplinkStatus.Timeout)
+        bool forever = timeout == Timeout.InfiniteTimeSpan;
+        long total = forever ? 0 : (long)Math.Max(0, timeout.TotalMilliseconds);
+        var clock = Stopwatch.StartNew();
+        while (true)
         {
-            return null;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            long left = forever ? SliceMs : Math.Max(0, total - clock.ElapsedMilliseconds);
+            // waits in slices so Dispose ends it; the SafeHandle keeps the native subscription alive during a slice
+            int status = Native.ciplink_subscription_next(_handle, Math.Min(left, SliceMs), out IntPtr json);
+            string? text = Native.TakeString(json);
+            if (status == (int)CiplinkStatus.Timeout)
+            {
+                if (forever || clock.ElapsedMilliseconds < total)
+                {
+                    continue;
+                }
+                return null;
+            }
+            Native.Check(status);
+            JsonNode node = JsonNode.Parse(text!)!;
+            return new SubscriptionBatch(Values.ParseTags(node["results"]!.ToJsonString()), (long)node["dropped"]!);
         }
-        Native.Check(status);
-        JsonNode node = JsonNode.Parse(text!)!;
-        return new SubscriptionBatch(Values.ParseTags(node["results"]!.ToJsonString()), (long)node["dropped"]!);
     }
 
-    /// <summary>Unsubscribes. Idempotent. A <see cref="Next"/> in progress finishes first.</summary>
-    public void Dispose() => _handle.Dispose();
+    /// <summary>
+    /// Unsubscribes. Idempotent. A <see cref="Next"/> waiting on another thread throws
+    /// <see cref="ObjectDisposedException"/> within a quarter of a second.
+    /// </summary>
+    public void Dispose()
+    {
+        _disposed = true;
+        _handle.Dispose();
+    }
 }
 
 /// <summary>

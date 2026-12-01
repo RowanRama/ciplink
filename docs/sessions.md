@@ -84,7 +84,9 @@ reconnected) before your next request. Set the time with `keep_alive` (seconds; 
 - `deadband` (optional): a numeric tag that moved less than this since its last delivered value is not delivered.
 - Quality is each tag's error: none is good. A failed read or a lost link is delivered as each tag's error (kind
   `comm`), once, and the tag again when it reads fine.
-- A slow consumer never falls behind: it gets the latest result of each tag that changed.
+- A slow consumer never falls behind: it gets the latest result of each tag that changed, and the older changes
+  it replaced are counted (Rust `Changes::dropped`, Python `Subscription.dropped`, `dropped` of a C, C++ or C#
+  pull subscription's batch).
 - Subscriptions start at a random point of their interval, so they don't all poll at once, and their reads join
   the same queue as everything else, so they pack with other callers' reads.
 - Drop, close or dispose the subscription to stop it. Closing the driver ends every subscription.
@@ -140,7 +142,7 @@ the driver's other callbacks wait for them. An error raised by a callback is rep
     plc.set_connection_callback(Some(Box::new(|e: &ConnectionEvent| eprintln!("{e:?}"))));
     plc.open()?;
 
-    // Handle<T>: wait(), wait_timeout(), try_take(), on_complete(), or .await in any async runtime
+    // Handle<T>: wait(), wait_timeout(), try_take(), on_complete(), cancel() while queued, or .await in any async runtime
     let a = plc.read_async(&["Counter"]);
     let b = plc.read_async(&["Level", "Setpoint"]);
     let (a, b) = (a.wait()?, b.wait()?);
@@ -179,7 +181,8 @@ the driver's other callbacks wait for them. An error raised by a callback is rep
 
     `ReadAsync` and `WriteAsync` hold no thread while they wait: the native callback completes the task, and
     `await` continues on the thread pool, never on the driver's callback thread. A `CancellationToken` cancels
-    the task only; the request still runs. `Reconnect`, `ReconnectMin`, `ReconnectMax` and `KeepAlive` are on
+    the task, and the request too while it still waits in the driver's queue (never sent); a request already
+    sent still runs. `Reconnect`, `ReconnectMin`, `ReconnectMax` and `KeepAlive` are on
     `DriverOptions`.
 
 === "C++"

@@ -128,7 +128,8 @@ public sealed class SessionTests
     {
         using var plc = OpenPlc();
         long before = (long)plc.Read("dint_ary[6]").Value!;
-        await WithDelay(300, async () =>
+        // a long hold, so queueing and cancelling the write fits in it even on a slow machine (JIT on first use)
+        await WithDelay(2000, async () =>
         {
             long sent = _sim.Requests();
             Task<IReadOnlyList<Tag>> read = plc.ReadAsync(new[] { "dint1" });
@@ -179,6 +180,17 @@ public sealed class SessionTests
         Assert.Equal(CiplinkStatus.Comm, e.Status);
         sub.Dispose();
         Assert.Throws<ObjectDisposedException>(() => sub.Next(TimeSpan.Zero));
+    }
+
+    [Fact]
+    public async Task Disposing_a_pull_subscription_ends_a_Next_waiting_forever()
+    {
+        using var plc = OpenPlc();
+        var sub = plc.SubscribePull(new[] { "dint_ary[4]" }, TimeSpan.FromMilliseconds(20));
+        Assert.NotNull(sub.Next(Long));
+        Task<SubscriptionBatch?> waiting = Task.Run(() => sub.Next(Timeout.InfiniteTimeSpan));
+        sub.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => waiting.WaitAsync(Long));
     }
 
     [Fact]

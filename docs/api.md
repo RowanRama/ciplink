@@ -143,7 +143,8 @@ It waits up to `timeout_ms` for a batch (0 doesn't wait, negative waits forever)
 `CIPLINK_STATUS_TIMEOUT` when nothing changed in time. A batch is `{"results": [tag result, ...], "dropped": n}`.
 The first batch has every tag, and later ones have the tags that changed since the previous batch. Once the driver is
 closed or freed and nothing is pending, it fails with `CIPLINK_STATUS_COMM` "the subscription has ended". Don't free
-the subscription while another thread waits in it.
+the subscription while another thread waits in it. Only closing the driver wakes a wait, so a loop that must stop on
+its own uses a finite timeout and checks its stop flag between calls.
 
 The buffer is bounded: each subscription keeps one pending result per tag, its latest. When a tag changes again
 before its change was taken, the older change is dropped, and the next batch's `dropped` counts the changes dropped
@@ -200,7 +201,7 @@ The C# driver works the same way as the C one. Reconnecting and the keep-alive a
 | `ReadAsync(params tags)`, `ReadAsync(tags, CancellationToken)` | queue a read; reads queued together, from any thread or subscription, go out as one read |
 | `WriteAsync(params (tag, value))`, `WriteAsync(items, CancellationToken)` | queue a write; writes run in the order queued and are never sent twice |
 | `Subscribe(tags, interval, deadband, changed)` | returns a `Subscription`: the `Changed` event and `await foreach` give the tags that changed |
-| `SubscribePull(tags, interval, deadband)` | returns a `PullSubscription`: `Next(timeout)` gives a `SubscriptionBatch` (`Tags`, `Dropped`) or null on timeout, as [`ciplink_subscription_next`](#async-calls-subscriptions-and-connection-events-c-and-c) |
+| `SubscribePull(tags, interval, deadband)` | returns a `PullSubscription`: `Next(timeout)` gives a `SubscriptionBatch` (`Tags`, `Dropped`) or null on timeout, as [`ciplink_subscription_next`](#async-calls-subscriptions-and-connection-events-c-and-c); `Dispose` ends a `Next` waiting on another thread (`ObjectDisposedException`) |
 | `ConnectionChanged` event | `ConnectionEventArgs` with `Event` ("connected", "disconnected", "reconnecting"), `Error`, `CommKind`, `Attempt`, `Delay` |
 | `ConnectionState` | `Closed`, `Connected` or `Reconnecting`; never blocks |
 | `Stats()`, `ResetStats()` | the [connection diagnostics](diagnostics.md) as a `SessionStats` record; never blocks |

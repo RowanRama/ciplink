@@ -69,8 +69,9 @@ a bug report.
     ```
 
 In C, C++ and C# the callback runs on the library thread that logs (a driver's session thread, its callback thread,
-or yours), possibly on several threads at once, so make it thread-safe and quick. It must not set the log callback
-itself. Once the call that replaces or removes it returns, the old callback is not running and won't run again. The
+or yours), possibly on several threads at once and sometimes while the library holds a driver's lock, so make it
+thread-safe and quick, and never call into the library from it: neither set the log callback nor call a driver,
+which can deadlock. Copy the record and hand it to another thread for anything more. Once the call that replaces or removes it returns, the old callback is not running and won't run again. The
 levels are `Off`, `Error`, `Warn`, `Info`, `Debug` and `Trace` (0 to 5). If the program also contains a Rust logger of
 its own (a Rust host linking the static library), setting a callback fails with `Unsupported`.
 

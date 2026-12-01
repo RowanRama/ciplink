@@ -14,8 +14,8 @@
   `ciplink_subscribe` with a NULL callback, then `ciplink_subscription_next(sub, timeout_ms, &json)` returns the next
   batch `{"results": [...], "dropped": n}` or `CIPLINK_STATUS_TIMEOUT`. The buffer keeps one pending result per tag,
   the latest; an older change replaced before it was taken is dropped and counted in the next batch's `dropped`
-  (Rust `Changes::dropped`). Callback subscriptions are unchanged. C++ `subscribe_pull` and `Subscription::next`, C#
-  `SubscribePull` and `PullSubscription.Next`. See [Other languages](api.md#async-calls-subscriptions-and-connection-events-c-and-c).
+  (Rust `Changes::dropped`, Python `Subscription.dropped`). Callback subscriptions are unchanged. C++
+  `subscribe_pull` and `Subscription::next`, C# `SubscribePull` and `PullSubscription.Next`. See [Other languages](api.md#async-calls-subscriptions-and-connection-events-c-and-c).
 - :sparkles: cancel a request still waiting in the driver's queue: it is never sent and completes with a comm error
   of kind `cancelled`; a request already sent finishes normally. C `ciplink_request_cancel` (and the new status
   `CIPLINK_STATUS_CANCELLED`), C++ `read_request` / `write_request` returning a `ciplink::Request` with `cancel()`,

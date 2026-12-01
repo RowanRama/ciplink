@@ -62,7 +62,8 @@ class Subscription:
 
     Use one way of receiving: iterate it (``for tags in sub``, blocking, the GIL released), iterate it from asyncio
     (``async for tags in sub``), or give ``callback=`` to ``subscribe``, called on the driver's callback thread.
-    Changes waiting to be received are merged per tag, so a slow consumer gets the latest value of each.
+    Changes waiting to be received are merged per tag, so a slow consumer gets the latest value of each;
+    :attr:`dropped` counts the older changes the last delivery replaced.
 
     Close it (or use it as a context manager) to unsubscribe; closing the driver closes it too.
     """
@@ -77,6 +78,12 @@ class Subscription:
     def tags(self) -> List[str]:
         """the subscribed tags, in order"""
         return self._core.tags
+
+    @property
+    def dropped(self) -> int:
+        """how many changes the last delivery replaced: a tag changed again before its change was received, so the
+        delivery has only its latest value (0 when the consumer keeps up)"""
+        return self._core.dropped
 
     @property
     def closed(self) -> bool:

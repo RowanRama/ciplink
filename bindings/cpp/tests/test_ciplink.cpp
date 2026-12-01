@@ -809,13 +809,14 @@ int main(int argc, char** argv) {
         ciplink::Logix plc(logix_path);
         plc.open();
         int64_t before_value = plc.read_tag("dint_ary[9]").value.as_int();
-        std::ofstream(commands, std::ios::app) << "{\"cmd\": \"fault\", \"fault\": {\"delay_ms\": 300}}\n";
+        // a long hold, so queueing and cancelling the write fits in it even on a slow machine
+        std::ofstream(commands, std::ios::app) << "{\"cmd\": \"fault\", \"fault\": {\"delay_ms\": 2000}}\n";
         // the simulator takes the command when it gets to it: wait until replies come back delayed
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (std::chrono::steady_clock::now() < deadline) {
             plc.read_tag("dint1");
             auto rtt = plc.stats().rtt_last;
-            if (rtt && *rtt >= 0.25) break;
+            if (rtt && *rtt >= 1.5) break;
         }
         uint64_t sent = plc.stats().requests;
         ciplink::Request r = plc.read_request({"dint1"});

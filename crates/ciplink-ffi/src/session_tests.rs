@@ -808,7 +808,8 @@ fn a_queued_request_is_cancelled_and_one_in_flight_finishes() {
     let d = open(ciplink_logix_new, &server, "{}");
     let seen = Seen::default();
     sim.set_value("dint_ary[5]", &serde_json::json!(5)).unwrap();
-    sim.inject(Fault::Delay(Duration::from_millis(300)));
+    // a long hold, so queueing and cancelling the write fits in it even on a slow machine
+    sim.inject(Fault::Delay(Duration::from_millis(2000)));
     let before = sim.requests();
     let (st, r) = read_async(&d, &["dint1"], None);
     assert_eq!(st, CiplinkStatus::Ok);

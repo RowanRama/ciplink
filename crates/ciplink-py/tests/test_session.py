@@ -179,6 +179,23 @@ def test_subscribe_iterates_and_reports_quality(sim, plc):
     assert sub.closed and list(sub) == []
 
 
+def test_a_slow_subscriber_learns_how_many_changes_it_missed(sim, plc):
+    with plc.subscribe("dint_ary[4]", interval=0.02) as sub:
+        first = sub.recv(timeout=5)
+        assert first[0].value == 400 and sub.dropped == 0
+        try:
+            # two changes, each seen by a poll, while nobody receives them: the first is dropped for the second
+            for value in (401, 402):
+                sim.cmd("set", path="dint_ary[4]", value=value)
+                # a poll received after the change has delivered it once the next poll arrives
+                after = sim.cmd("requests")
+                assert wait_for(lambda: sim.cmd("requests") >= after + 2), "polls stopped"
+            batch = sub.recv(timeout=0)
+            assert [t.value for t in batch] == [402] and sub.dropped == 1
+        finally:
+            sim.cmd("set", path="dint_ary[4]", value=400)
+
+
 def test_a_subscription_read_that_times_out_carries_the_comm_kind(sim):
     plc = LogixDriver(sim.address, socket_timeout=0.3, keep_alive=None)
     try:

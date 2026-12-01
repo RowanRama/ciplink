@@ -122,8 +122,10 @@ typedef bool (*CiplinkNodeCallback)(void *user, const char *node_json);
 // only during the call.
 //
 // It runs on the library thread that logs (a session thread, the callback thread, the caller's thread), possibly
-// on several threads at once. It must not unwind and must not call [`ciplink_set_log_callback`]; a record logged
-// by the library while it runs on the same thread is dropped.
+// on several threads at once, sometimes while the library holds a driver's lock. It must not unwind and must not
+// call into the library: not [`ciplink_set_log_callback`] and no driver function (that can deadlock). Copy the
+// record and hand it to another thread for anything more. A record logged by the library while it runs on the
+// same thread is dropped.
 typedef void (*CiplinkLogCallback)(void *user,
                                    enum CiplinkLogLevel level,
                                    const char *target,

@@ -1574,8 +1574,10 @@ inline uint32_t abi_version() { return ciplink_abi_version(); }
 using LogFn = std::function<void(CiplinkLogLevel level, const std::string& target, const std::string& message)>;
 
 /// Passes the library's log records at `level` or more severe to `f`, for the whole process (every driver); an
-/// empty `f` turns logging off. `f` runs on the library thread that logs, possibly on several threads at once, so
-/// it must be thread-safe; an exception it throws is dropped, and it must not call set_log_callback. Once this
+/// empty `f` turns logging off. `f` runs on the library thread that logs, possibly on several threads at once and
+/// sometimes while the library holds a driver's lock, so it must be thread-safe; an exception it throws is dropped.
+/// It must not call into the library (neither set_log_callback nor a driver: that can deadlock); copy the record
+/// and hand it to another thread for anything more. Once this
 /// returns the old function is not running and is destroyed. Throws ciplink::Error (Unsupported) if another Rust
 /// logger runs in this process.
 inline void set_log_callback(LogFn f, CiplinkLogLevel level = CIPLINK_LOG_LEVEL_INFO) {
