@@ -495,7 +495,9 @@ tags = ["PLC1/Line1.Speed", "PLC1/Line1.Count", "Line2/Tank.Level"]
 
 `tags` are named as clients name them (qualified, or unqualified with one PLC) and are read at tier 1 all the time,
 like a screen that never closes, at their poll group's rate. A broker that cannot be reached does not stop the
-server: it tries again every 2 seconds and logs why it failed.
+server: it tries again every 2 seconds and logs why it failed. `group_id` and `edge_node_id` must not contain `/`,
+`+` or `#`, nor `topic_prefix` `+` or `#`. The broker is a host name or an IPv4 address (an IPv6 literal such as
+`[::1]` is not supported; give the broker a host name).
 
 **Topics.** The server is the edge node `<group_id>/<edge_node_id>`; each PLC with tags in the list is a device
 named as the PLC.
@@ -511,13 +513,17 @@ named as the PLC.
 | DCMD | `spBv1.0/<group>/DCMD/<node>/+` (subscribed only with `write_token`) | writes, see below |
 
 Births and DDEATH use QoS 0, the NDEATH QoS 1 and DDATA the configured `qos`; nothing is retained. While the
-broker is away nothing is queued: the reconnect publishes a new NBIRTH and DBIRTHs with the current values.
+broker is away nothing is queued: the reconnect publishes a new NBIRTH and DBIRTHs with the current values. A
+message that does not fit in the client's send queue (a slow broker) is dropped with a warning; the gap in `seq`
+tells the host to ask for a rebirth.
 
 **Metrics.** A metric is named as the tag in `tags` without its PLC (`Line1.Speed`, `Program:Main.Count`), with an
 alias numbered from 1 in `tags` order (unique in the node). DBIRTH carries every metric of the PLC with its name,
 alias, data type, value and the time it was read; DDATA carries only the changed metrics, by alias, with their
 read time. A tag that is missing or whose read fails is published with `is_null` set; a value that only went
-stale (the PLC is disconnecting) is left to the DDEATH.
+stale (the PLC is disconnecting) is left to the DDEATH. When a PLC connects again its DBIRTH has only what was read
+since: a tag of a slower poll group is `is_null` (stamped with the birth's time) until its first read, sent as
+DDATA.
 
 | PLC type | Sparkplug data type |
 |---|---|
@@ -540,7 +546,8 @@ each DBIRTH, DDATA and DDEATH, wrapping from 255 to 0; NDEATH has none.
 **DCMD writes** are off unless `write_token` names a `[token.X]`. Then a DCMD metric (by alias or by name) of a
 published tag is written as a WebSocket client with that token would write it: the token's write patterns, the
 `writable` rule, `min`/`max`, the limit of queued writes and the audit log (with the token's name) all apply.
-Values are taken by the metric's data type (JSON text for a String metric of a structure or array). Sparkplug has
+Values are taken by the metric's data type; a String metric is taken as it is published (plain text for a string
+tag, JSON text for a structure or array). Sparkplug has
 no reply to a command: the new value comes back as DDATA, and a refused or failed write is logged and audited.
 
 Not supported: the primary host `STATE` topic, templates, datasets, metric properties and historical values.

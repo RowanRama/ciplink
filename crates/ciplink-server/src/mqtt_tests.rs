@@ -3,119 +3,26 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ciplink::Value as PlcValue;
-use prost::Message as _;
-use rumqttd::local::LinkTx;
-use rumqttd::{ConnectionSettings, Notification, RouterConfig, ServerSettings};
 use serde_json::json;
 
 use crate::sparkplug::{DataType, Metric, Payload, REBIRTH, Value};
 use crate::testing::{Make, TestServer, audit_lines, plant};
 
-/// A broker on a free port with a local link subscribed to `filter`.
-struct Broker {
-    port: u16,
-    rx: Receiver<(String, Vec<u8>)>,
-    link: LinkTx,
-}
+#[path = "../tests/support/broker.rs"]
+mod broker;
+use broker::Broker;
 
-impl Broker {
-    fn start(filter: &str) -> Broker {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let settings = ServerSettings {
-            name: "v4".into(),
-            listen: ([127, 0, 0, 1], port).into(),
-            tls: None,
-            next_connection_delay_ms: 1,
-            connections: ConnectionSettings {
-                connection_timeout_ms: 5000,
-                max_payload_size: 1 << 20,
-                max_inflight_count: 100,
-                auth: None,
-                external_auth: None,
-                dynamic_filters: true,
-            },
-        };
-        let config = rumqttd::Config {
-            router: RouterConfig {
-                max_connections: 100,
-                max_outgoing_packet_count: 1000,
-                max_segment_size: 1 << 24,
-                max_segment_count: 10,
-                ..RouterConfig::default()
-            },
-            v4: Some(HashMap::from([("v4".to_owned(), settings)])),
-            ..rumqttd::Config::default()
-        };
-        let mut broker = rumqttd::Broker::new(config);
-        let (mut link, mut link_rx) = broker.link("test").unwrap();
-        std::thread::spawn(move || {
-            let _ = broker.start();
-        });
-        link.subscribe(filter).unwrap();
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            loop {
-                match link_rx.recv() {
-                    Ok(Some(Notification::Forward(f))) => {
-                        let topic = String::from_utf8_lossy(&f.publish.topic).into_owned();
-                        if tx.send((topic, f.publish.payload.to_vec())).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => return,
-                }
-            }
-        });
-        // listening before a client connects (else its first attempt waits out the reconnect delay)
-        let end = Instant::now() + Duration::from_secs(5);
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < end, "the broker does not listen");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        Broker { port, rx, link }
-    }
-
-    /// The next message (topic, payload); panics after 10 s.
-    fn next_raw(&self) -> (String, Vec<u8>) {
-        self.rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("no message")
-    }
-
-    /// The next message whose topic ends with `kind_device` (e.g. `DBIRTH/N/PLC1`), skipping others.
-    fn next(&self, kind_device: &str) -> Payload {
-        loop {
-            let (topic, payload) = self.next_raw();
-            if topic.ends_with(kind_device) {
-                return Payload::decode(payload.as_slice()).unwrap();
-            }
-        }
-    }
-
-    fn publish(&mut self, topic: &str, payload: &Payload) {
-        self.link
-            .publish(topic.to_owned(), payload.encode_to_vec())
-            .unwrap();
-    }
-}
-
-fn server(broker: &Broker, extra: &str, plc_extra: &'static str) -> TestServer {
+fn server(broker: &Broker, extra: &str, plc_extra: &str) -> TestServer {
     let tail = format!(
         "[mqtt]\nbroker = \"mqtt://127.0.0.1:{}\"\ngroup_id = \"G\"\nedge_node_id = \"N\"\n\
          tags = [\"Speed\", \"Count\", \"Line1\", \"Name1\"]\n{extra}",
         broker.port
     );
     Make {
-        tail: Box::leak(tail.into_boxed_str()),
+        tail: &tail,
         extra: plc_extra,
         ..Make::default()
     }
@@ -287,7 +194,7 @@ async fn json_mode_retains_a_topic_per_tag() {
         broker.port
     );
     let server = Make {
-        tail: Box::leak(tail.into_boxed_str()),
+        tail: &tail,
         ..Make::default()
     }
     .start(|f| plant(&mut f["PLC1"].lock()));

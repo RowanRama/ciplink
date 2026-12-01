@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 use crate::config::{MqttConfig, MqttMode, TokenConfig};
 use crate::kinds::PlcState;
 use crate::server::AppState;
-use crate::sparkplug::{Command, Edge, Out};
+use crate::sparkplug::{self, Command, Edge, Out};
 use crate::tagservice::{Msg, Sink, TagInfo, TagService, Update};
 use crate::values::now_ms;
 use crate::worker::WriteResult;
@@ -130,16 +130,17 @@ struct JsonMode {
     last: IndexMap<String, Out>,
 }
 
-impl JsonMode {
-    fn status(&self, status: &str) -> Out {
-        Out {
-            topic: format!("{}/status", self.prefix),
-            payload: status.as_bytes().to_vec(),
-            qos: 1,
-            retain: true,
-        }
+/// `<prefix>/status`: `online` or `offline`.
+fn json_status(prefix: &str, status: &str) -> Out {
+    Out {
+        topic: format!("{prefix}/status"),
+        payload: status.as_bytes().to_vec(),
+        qos: 1,
+        retain: true,
     }
+}
 
+impl JsonMode {
     fn values(&mut self, updates: &[(String, Arc<Update>)]) -> Vec<Out> {
         let mut outs = Vec::new();
         for (name, update) in updates {
@@ -192,16 +193,16 @@ impl Mode {
     /// The goodbye of a connection: the will, and what a clean stop publishes.
     fn death(&self, bd_seq: u64) -> Out {
         match self {
-            Mode::Sparkplug(edge) => edge.death(bd_seq, now()),
-            Mode::Json(json) => json.status("offline"),
+            Mode::Sparkplug(edge) => edge.death(bd_seq, now_ms()),
+            Mode::Json(json) => json_status(&json.prefix, "offline"),
         }
     }
 
     fn connected(&mut self, bd_seq: u64) -> Vec<Out> {
         match self {
-            Mode::Sparkplug(edge) => edge.connected(bd_seq, now()),
+            Mode::Sparkplug(edge) => edge.connected(bd_seq, now_ms()),
             Mode::Json(json) => {
-                let mut outs = vec![json.status("online")];
+                let mut outs = vec![json_status(&json.prefix, "online")];
                 outs.extend(json.last.values().cloned());
                 outs
             }
@@ -216,9 +217,9 @@ impl Mode {
 
     fn event(&mut self, ev: Ev) -> Vec<Out> {
         match (self, ev) {
-            (Mode::Sparkplug(edge), Ev::Values(updates)) => edge.values(&updates, now()),
-            (Mode::Sparkplug(edge), Ev::Info(info)) => edge.info(&info, now()),
-            (Mode::Sparkplug(edge), Ev::Status(states)) => edge.status(&states, now()),
+            (Mode::Sparkplug(edge), Ev::Values(updates)) => edge.values(&updates, now_ms()),
+            (Mode::Sparkplug(edge), Ev::Info(info)) => edge.info(&info, now_ms()),
+            (Mode::Sparkplug(edge), Ev::Status(states)) => edge.status(&states, now_ms()),
             (Mode::Json(json), Ev::Values(updates)) => json.values(&updates),
             (_, Ev::Written(name, result)) => {
                 if !result.ok {
@@ -230,10 +231,6 @@ impl Mode {
             _ => Vec::new(),
         }
     }
-}
-
-fn now() -> i64 {
-    now_ms()
 }
 
 // ------------------------------------------------------------------------------------------------ the tasks
@@ -307,13 +304,12 @@ async fn poll(
     }
 }
 
-async fn send(client: &AsyncClient, outs: Vec<Out>) {
+/// Queues the messages without waiting, so a lost connection is always seen before the queue is cleaned; one
+/// dropped on a full queue is a gap in seq, which a Sparkplug host answers with a rebirth request.
+fn send(client: &AsyncClient, outs: Vec<Out>) {
     for out in outs {
-        if let Err(err) = client
-            .publish(out.topic, qos(out.qos), out.retain, out.payload)
-            .await
-        {
-            log::debug!("mqtt: {err}");
+        if let Err(err) = client.try_publish(out.topic, qos(out.qos), out.retain, out.payload) {
+            log::warn!("mqtt: not sent: {err}");
         }
     }
 }
@@ -350,11 +346,20 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
 
     let (client, eventloop) = AsyncClient::new(options, 256);
     let (net_tx, mut net_rx) = mpsc::unbounded_channel();
-    let goodbye = Mode::new(&MqttConfig {
-        tags: Vec::new(),
-        ..cfg.clone()
-    });
-    let poller = tokio::spawn(poll(eventloop, move |bd| goodbye.death(bd), net_tx));
+    let (group, node, prefix) = (
+        cfg.group_id.clone(),
+        cfg.edge_node_id.clone(),
+        cfg.topic_prefix.clone(),
+    );
+    let sparkplug = cfg.mode == MqttMode::Sparkplug;
+    let goodbye = move |bd| {
+        if sparkplug {
+            sparkplug::ndeath(&group, &node, bd, now_ms())
+        } else {
+            json_status(&prefix, "offline")
+        }
+    };
+    let poller = tokio::spawn(poll(eventloop, goodbye, net_tx));
 
     let mut closing = state.closing.clone();
     let mut bd_seq = None;
@@ -364,7 +369,7 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
             Some(ev) = ev_rx.recv() => {
                 let outs = mode.event(ev);
                 if bd_seq.is_some() {
-                    send(&client, outs).await;
+                    send(&client, outs);
                 }
             }
             Some(net) = net_rx.recv() => match net {
@@ -372,14 +377,14 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
                     bd_seq = Some(bd);
                     if let Mode::Sparkplug(edge) = &mode {
                         // commands first, so none sent in reply to the births is missed
-                        let _ = client.subscribe(edge.topic("NCMD", None), QoS::AtLeastOnce).await;
+                        let _ = client.try_subscribe(edge.topic("NCMD", None), QoS::AtLeastOnce);
                         if cfg.write_token.is_some() {
                             let dcmd = edge.topic("DCMD", None) + "/+";
-                            let _ = client.subscribe(dcmd, QoS::AtLeastOnce).await;
+                            let _ = client.try_subscribe(dcmd, QoS::AtLeastOnce);
                         }
                     }
                     let outs = mode.connected(bd);
-                    send(&client, outs).await;
+                    send(&client, outs);
                 }
                 Net::Down => {
                     bd_seq = None;
@@ -387,10 +392,10 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
                 }
                 Net::Publish(topic, payload) => {
                     let Mode::Sparkplug(edge) = &mut mode else { continue };
-                    match edge.command(&topic, &payload, now()) {
+                    match edge.command(&topic, &payload, now_ms()) {
                         Command::Rebirth(outs) => {
                             log::info!("mqtt: rebirth requested");
-                            send(&client, outs).await;
+                            send(&client, outs);
                         }
                         Command::Writes(writes) if cfg.write_token.is_some() => {
                             for (name, value) in writes {
@@ -410,8 +415,8 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
     let abort = poller.abort_handle();
     match bd_seq {
         Some(bd) => {
-            send(&client, vec![mode.death(bd)]).await;
-            let _ = client.disconnect().await;
+            send(&client, vec![mode.death(bd)]);
+            let _ = client.try_disconnect();
             if tokio::time::timeout(STOP_TIMEOUT, poller).await.is_err() {
                 abort.abort();
             }

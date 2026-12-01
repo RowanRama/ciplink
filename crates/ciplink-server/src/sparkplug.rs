@@ -175,19 +175,26 @@ impl DataType {
         })
     }
 
-    /// The JSON value of a command's metric value (`json`: a String metric holds JSON text).
+    /// The JSON value of a command's metric value (`json`: a String metric holds JSON text; text that is not
+    /// JSON is taken as a string).
     pub fn json(self, v: &Value, json: bool) -> Option<Json> {
         Some(match (self, v) {
             (DataType::Int8 | DataType::Int16 | DataType::Int32, Value::IntValue(i)) => {
                 Json::from(*i as i32)
             }
-            (DataType::Int64, Value::LongValue(i)) => Json::from(*i as i64),
+            // some hosts send any integer as a long
+            (
+                DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
+                Value::LongValue(i),
+            ) => Json::from(*i as i64),
             (_, Value::IntValue(i)) => Json::from(*i),
             (_, Value::LongValue(i)) => Json::from(*i),
             (_, Value::FloatValue(f)) => Json::from(f64::from(*f)),
             (_, Value::DoubleValue(f)) => Json::from(*f),
             (_, Value::BooleanValue(b)) => Json::Bool(*b),
-            (_, Value::StringValue(s)) if json => serde_json::from_str(s).ok()?,
+            (_, Value::StringValue(s)) if json => {
+                serde_json::from_str(s).unwrap_or_else(|_| Json::String(s.clone()))
+            }
             (_, Value::StringValue(s)) => Json::String(s.clone()),
             (_, Value::BytesValue(_)) => return None,
         })
@@ -209,6 +216,30 @@ pub struct Out {
     pub retain: bool,
 }
 
+fn bd_seq_metric(bd_seq: u64) -> Metric {
+    Metric {
+        name: Some(BD_SEQ.into()),
+        datatype: Some(DataType::Int64 as u32),
+        value: Some(Value::LongValue(bd_seq)),
+        ..Metric::default()
+    }
+}
+
+/// The NDEATH of edge node `group`/`node` for a connection with this bdSeq.
+pub fn ndeath(group: &str, node: &str, bd_seq: u64, now: i64) -> Out {
+    let payload = Payload {
+        timestamp: Some(now.max(0) as u64),
+        metrics: vec![bd_seq_metric(bd_seq)],
+        ..Payload::default()
+    };
+    Out {
+        topic: format!("{NAMESPACE}/{group}/NDEATH/{node}"),
+        payload: payload.encode_to_vec(),
+        qos: 1,
+        retain: false,
+    }
+}
+
 struct MetricState {
     name: String,
     alias: u64,
@@ -224,7 +255,8 @@ impl MetricState {
         DataType::of(self.type_name.as_deref(), self.array)
     }
 
-    fn metric(&self, birth: bool) -> Metric {
+    /// The metric of the value; one never read has the time of the message.
+    fn metric(&self, birth: bool, now: i64) -> Metric {
         let datatype = self.datatype();
         let value = if self.value.is_null() {
             None
@@ -234,7 +266,7 @@ impl MetricState {
         Metric {
             name: birth.then(|| self.name.clone()),
             alias: Some(self.alias),
-            timestamp: Some(self.t.max(0) as u64),
+            timestamp: Some(if self.t > 0 { self.t } else { now }.max(0) as u64),
             datatype: birth.then_some(datatype as u32),
             is_null: value.is_none().then_some(true),
             value,
@@ -360,36 +392,9 @@ impl Edge {
         }
     }
 
-    fn bd_seq_metric(&self) -> Metric {
-        Metric {
-            name: Some(BD_SEQ.into()),
-            datatype: Some(DataType::Int64 as u32),
-            value: Some(Value::LongValue(self.bd_seq)),
-            ..Metric::default()
-        }
-    }
-
     /// The NDEATH of a connection with this bdSeq: the MQTT will, and what a clean stop publishes.
     pub fn death(&self, bd_seq: u64, now: i64) -> Out {
-        let payload = Payload {
-            timestamp: Some(now.max(0) as u64),
-            metrics: vec![Metric {
-                value: Some(Value::LongValue(bd_seq)),
-                ..self.bd_seq_metric()
-            }],
-            ..Payload::default()
-        };
-        Out {
-            topic: self.topic("NDEATH", None),
-            payload: payload.encode_to_vec(),
-            qos: 1,
-            retain: false,
-        }
-    }
-
-    /// The bdSeq of the current connection.
-    pub fn bd_seq(&self) -> u64 {
-        self.bd_seq
+        ndeath(&self.group, &self.node, bd_seq, now)
     }
 
     /// Connected to the broker with this bdSeq in the will: NBIRTH, then the DBIRTH of each device ready.
@@ -398,7 +403,10 @@ impl Edge {
         self.online = true;
         self.seq = 0;
         let birth = vec![
-            self.bd_seq_metric(),
+            Metric {
+                timestamp: Some(now.max(0) as u64),
+                ..bd_seq_metric(bd_seq)
+            },
             Metric {
                 name: Some(REBIRTH.into()),
                 timestamp: Some(now.max(0) as u64),
@@ -430,7 +438,7 @@ impl Edge {
         let metrics = self.devices[d]
             .metrics
             .iter()
-            .map(|m| m.metric(true))
+            .map(|m| m.metric(true, now))
             .collect();
         let id = self.devices[d].id.clone();
         self.out("DBIRTH", Some(&id), metrics, now)
@@ -458,6 +466,11 @@ impl Edge {
             } else if !connected && device.connected {
                 device.connected = false;
                 device.ready = false;
+                // not read since: null in the next DBIRTH until read again
+                for m in &mut device.metrics {
+                    m.value = Json::Null;
+                    m.t = 0;
+                }
                 if device.born {
                     outs.push(self.ddeath(d, now));
                 }
@@ -527,7 +540,7 @@ impl Edge {
             } else if device.born {
                 let data = metrics
                     .iter()
-                    .map(|&m| self.devices[d].metrics[m].metric(false))
+                    .map(|&m| self.devices[d].metrics[m].metric(false, now))
                     .collect();
                 let id = self.devices[d].id.clone();
                 outs.push(self.out("DDATA", Some(&id), data, now));
@@ -568,16 +581,12 @@ impl Edge {
                 log::warn!("mqtt: DCMD for unknown metric {:?} of {device}", m.name);
                 continue;
             };
-            let datatype = metric.datatype();
-            let json = datatype == DataType::String
-                && !metric
-                    .type_name
-                    .as_deref()
-                    .is_some_and(|t| t.eq_ignore_ascii_case("STRING"));
+            // as published: a string value is plain text, anything else JSON text
+            let json = metric.array || !metric.value.is_string();
             match m
                 .value
                 .as_ref()
-                .and_then(|v| datatype.json(v, json || metric.array))
+                .and_then(|v| metric.datatype().json(v, json))
             {
                 Some(value) => writes.push((format!("{device}/{}", metric.name), value)),
                 None => log::warn!("mqtt: DCMD for {device}/{}: no usable value", metric.name),
@@ -759,6 +768,7 @@ mod tests {
         );
         assert_eq!(nbirth.metrics[0].name.as_deref(), Some(BD_SEQ));
         assert_eq!(nbirth.metrics[1].name.as_deref(), Some(REBIRTH));
+        assert!(nbirth.metrics.iter().all(|m| m.timestamp == Some(5)));
         // P1 connects: types, then its first values are its birth
         let states = [
             ("P1".to_owned(), PlcState::Connected),
@@ -780,6 +790,9 @@ mod tests {
         assert_eq!(dbirth.metrics[0].value, Some(Value::FloatValue(1.5)));
         assert_eq!(dbirth.metrics[1].is_null, Some(true));
         assert_eq!(dbirth.metrics[1].alias, Some(2));
+        // the value's time, or the birth's for one never read
+        let times: Vec<_> = dbirth.metrics.iter().map(|m| m.timestamp).collect();
+        assert_eq!(times, [Some(7), Some(8)]);
         // then data by exception, alias only
         let outs = e.values(&[("P1/Count".into(), update(json!(-4), 9))], 10);
         let ddata = decode(&outs[0]);
@@ -852,6 +865,83 @@ mod tests {
         assert!(
             e.values(&[("P2/Level".into(), update(json!(3), 4))], 4)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_reconnected_plc_is_born_with_only_what_was_read_since() {
+        let mut e = edge();
+        e.info(&[("P1/Speed".to_owned(), info("REAL"))], 1);
+        e.connected(0, 1);
+        let up = [("P1".to_owned(), PlcState::Connected)];
+        e.status(&up, 1);
+        let both = [
+            ("P1/Speed".into(), update(json!(1.5), 2)),
+            ("P1/Count".into(), update(json!(4), 2)),
+        ];
+        assert_eq!(decode(&e.values(&both, 2)[0]).metrics[1].is_null, None);
+        e.status(&[("P1".to_owned(), PlcState::Disconnected)], 3);
+        e.status(&up, 4);
+        // a faster poll group first: Count is not read yet
+        let outs = e.values(&[("P1/Speed".into(), update(json!(2.5), 5))], 5);
+        let dbirth = decode(&outs[0]);
+        assert_eq!(dbirth.metrics[0].value, Some(Value::FloatValue(2.5)));
+        assert_eq!(
+            (dbirth.metrics[1].is_null, &dbirth.metrics[1].value),
+            (Some(true), &None)
+        );
+        assert_eq!(dbirth.metrics[1].timestamp, Some(5));
+    }
+
+    #[test]
+    fn dcmd_strings_and_longs_as_published() {
+        let tags = [("P1", "Msg"), ("P1", "Delta")].map(|(p, t)| (p.to_owned(), t.to_owned()));
+        let mut e = Edge::new("G", "N", 1, &tags);
+        e.info(
+            &[
+                ("P1/Msg".to_owned(), info("WSTRING")),
+                ("P1/Delta".to_owned(), info("DINT")),
+            ],
+            1,
+        );
+        e.status(&[("P1".to_owned(), PlcState::Connected)], 1);
+        e.values(&[("P1/Msg".into(), update(json!("12"), 1))], 1);
+        let dcmd = Payload {
+            metrics: vec![
+                Metric {
+                    alias: Some(1),
+                    value: Some(Value::StringValue("34".into())),
+                    ..Metric::default()
+                },
+                Metric {
+                    alias: Some(2),
+                    value: Some(Value::LongValue(-5i64 as u64)),
+                    ..Metric::default()
+                },
+            ],
+            ..Payload::default()
+        };
+        assert_eq!(
+            e.command("spBv1.0/G/DCMD/N/P1", &dcmd.encode_to_vec(), 1),
+            Command::Writes(vec![
+                ("P1/Msg".into(), json!("34")),
+                ("P1/Delta".into(), json!(-5))
+            ])
+        );
+        // not read yet: JSON text, else plain text
+        let mut e = Edge::new("G", "N", 1, &tags);
+        e.info(&[("P1/Msg".to_owned(), info("WSTRING"))], 1);
+        let dcmd = Payload {
+            metrics: vec![Metric {
+                alias: Some(1),
+                value: Some(Value::StringValue("OK".into())),
+                ..Metric::default()
+            }],
+            ..Payload::default()
+        };
+        assert_eq!(
+            e.command("spBv1.0/G/DCMD/N/P1", &dcmd.encode_to_vec(), 1),
+            Command::Writes(vec![("P1/Msg".into(), json!("OK"))])
         );
     }
 

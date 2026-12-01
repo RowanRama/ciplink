@@ -534,6 +534,19 @@ fn parse_mqtt(
         ),
         MqttMode::Json => (String::new(), String::new()),
     };
+    // Sparkplug forbids '/', '+' and '#' in the ids; '+' and '#' are wildcards, never in a published topic
+    for (key, value, forbidden) in [
+        ("group_id", &group_id, "/+#"),
+        ("edge_node_id", &edge_node_id, "/+#"),
+    ] {
+        if value.contains(|c| forbidden.contains(c)) {
+            return Err(format!("mqtt.{key} must not contain any of {forbidden}"));
+        }
+    }
+    let topic_prefix = text("topic_prefix")?.unwrap_or_else(|| "ciplink".into());
+    if topic_prefix.contains(['+', '#']) {
+        return Err("mqtt.topic_prefix must not contain + or #".into());
+    }
     let qos = match table.get("qos").map(Json::as_u64) {
         None => 0,
         Some(Some(q @ (0 | 1))) => q as u8,
@@ -584,7 +597,7 @@ fn parse_mqtt(
         mode,
         group_id,
         edge_node_id,
-        topic_prefix: text("topic_prefix")?.unwrap_or_else(|| "ciplink".into()),
+        topic_prefix,
         tags,
         write_token,
     })
@@ -901,6 +914,30 @@ mode = \"xml\"
 "
             ))
             .contains("mqtt.mode")
+        );
+        assert!(
+            err("broker = \"mqtt://h\"
+group_id = \"Site/A\"
+edge_node_id = \"N\"
+tags = []
+")
+            .contains("mqtt.group_id must not contain")
+        );
+        assert!(
+            err("broker = \"mqtt://h\"
+group_id = \"G\"
+edge_node_id = \"N#\"
+tags = []
+")
+            .contains("mqtt.edge_node_id")
+        );
+        assert!(
+            err("broker = \"mqtt://h\"
+mode = \"json\"
+topic_prefix = \"a/+\"
+tags = []
+")
+            .contains("mqtt.topic_prefix")
         );
     }
 

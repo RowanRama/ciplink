@@ -102,7 +102,7 @@ pub async fn serve(
     let mqtt = mqtt_options(&config)?;
     let (tx, rx) = mpsc::unbounded_channel();
     let shared = build(config, factory, &tx)?;
-    serve_built(shared, tx, rx, listener, (tls, mqtt), shutdown).await
+    serve_built(shared, tx, rx, listener, tls, mqtt, shutdown).await
 }
 
 /// The MQTT client options of the config's `[mqtt]` table, None without one.
@@ -202,7 +202,8 @@ async fn serve_built(
     tx: mpsc::UnboundedSender<Msg>,
     rx: mpsc::UnboundedReceiver<Msg>,
     listener: TcpListener,
-    (tls, mqtt): (Option<TlsAcceptor>, Option<rumqttc::MqttOptions>),
+    tls: Option<TlsAcceptor>,
+    mqtt: Option<rumqttc::MqttOptions>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
     let handshake = ms(shared.config.hello_timeout_ms);
@@ -320,7 +321,7 @@ impl ServerHandle {
                         }
                     };
                     let _ = ready_tx.send(listener.local_addr().map_err(|e| e.to_string()));
-                    serve_built(server, tx, rx, listener, (tls, mqtt), async {
+                    serve_built(server, tx, rx, listener, tls, mqtt, async {
                         let _ = stop_rx.await;
                     })
                     .await

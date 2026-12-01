@@ -65,7 +65,9 @@ message. Its JSON is unchanged; the server tests and the binding tests that star
 `mqtt.rs` is the second protocol: one client of the service (its id from `next_id`, the token named by
 `write_token` or one with no write patterns) that subscribes the `[mqtt]` tags at tier 1 under the key `mqtt`.
 Its `Sink` forwards to the publisher task, which owns the rumqttc client; a second task drives rumqttc's event
-loop and sets the will (an NDEATH with the next `bdSeq`) before each reconnect. `sparkplug.rs` holds the
+loop and sets the will (an NDEATH with the next `bdSeq`) before each reconnect. The publisher queues with
+`try_publish` and never waits on rumqttc's send queue, so it always sees a lost connection before the event loop
+cleans that queue (a dropped message is a `seq` gap the host answers with a rebirth). `sparkplug.rs` holds the
 hand-written prost messages of `sparkplug_b.proto` (protoc is not needed) and `Edge`, the edge node's state with
 no I/O (births, deaths, aliases, `seq`), which its unit tests drive directly. DCMD writes go through
 `TagService::write` like WebSocket writes. `serve_built` waits for the publisher's NDEATH before stopping the
