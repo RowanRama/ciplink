@@ -7,6 +7,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value as Json};
 
 use crate::config::{Config, py_repr};
+use crate::tagpath::{canonical, map_indexes, parts, program_split, split_bit};
 
 /// Settings of a tag path: `writable`, `min`, `max`, `units`, `description`, `deadband`, `always`, `bits`,
 /// `together`, `rate_ms` (with `group`, the name that set it).
@@ -41,43 +42,6 @@ pub fn truthy(value: Option<&Json>) -> bool {
         Some(Json::Array(a)) => !a.is_empty(),
         Some(Json::Object(o)) => !o.is_empty(),
     }
-}
-
-/// `X.<n>` as (`X`, `n`): Logix member names never start with a digit.
-pub fn split_bit(tag: &str) -> Option<(&str, &str)> {
-    let (word, bit) = tag.rsplit_once('.')?;
-    (!word.is_empty() && !bit.is_empty() && bit.bytes().all(|b| b.is_ascii_digit()))
-        .then_some((word, bit))
-}
-
-/// Replaces each `[...]` of `path` with `f(inside)`.
-fn map_indexes(path: &str, f: impl Fn(&str) -> Option<String>) -> String {
-    let mut out = String::with_capacity(path.len());
-    let mut rest = path;
-    while let Some(open) = rest.find('[') {
-        let Some(close) = rest[open..].find(']').map(|c| open + c) else {
-            break;
-        };
-        out.push_str(&rest[..open]);
-        match f(&rest[open + 1..close]) {
-            Some(text) => out.push_str(&text),
-            None => out.push_str(&rest[open..=close]),
-        }
-        rest = &rest[close + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// `[02]` and `[ 2]` address element 2 in ciplink and the mock, so settings must see `[2]`.
-pub fn canonical(path: &str) -> String {
-    map_indexes(path, |inside| {
-        let numbers: Option<Vec<String>> = inside
-            .split(',')
-            .map(|i| i.trim().parse::<i64>().ok().map(|n| n.to_string()))
-            .collect();
-        numbers.map(|n| format!("[{}]", n.join(",")))
-    })
 }
 
 /// A path without its indexes.
@@ -125,45 +89,6 @@ pub fn patterns(table: &Map<String, Json>) -> Vec<&str> {
 
 fn matches(table: &Map<String, Json>, name: &str) -> bool {
     patterns(table).iter().any(|p| glob_match(p, name))
-}
-
-/// The tag path tokens of `rest`: `[...]` groups and names (Python's `\[[^\]]*\]|[^.\[\]]+`).
-fn parts(rest: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    let bytes = rest.as_bytes();
-    while i < bytes.len() {
-        match bytes[i] {
-            b'[' => match rest[i..].find(']') {
-                Some(close) => {
-                    out.push(&rest[i..=i + close]);
-                    i += close + 1;
-                }
-                None => i += 1,
-            },
-            b'.' | b']' => i += 1,
-            _ => {
-                let end = rest[i..]
-                    .find(['.', '[', ']'])
-                    .map_or(rest.len(), |e| i + e);
-                out.push(&rest[i..end]);
-                i = end;
-            }
-        }
-    }
-    out
-}
-
-/// (`Program:X.`, rest) of a program-scoped path, ("", path) otherwise.
-fn program_split(tag: &str) -> (String, &str) {
-    if tag.len() >= 8 && tag.is_char_boundary(8) && tag[..8].eq_ignore_ascii_case("program:") {
-        match tag.find('.') {
-            None => (format!("{tag}."), ""),
-            Some(dot) => (tag[..=dot].to_owned(), &tag[dot + 1..]),
-        }
-    } else {
-        (String::new(), tag)
-    }
 }
 
 static WARNED: Mutex<Option<HashSet<(String, String)>>> = Mutex::new(None);
@@ -865,23 +790,8 @@ mod tests {
 
     #[test]
     fn canonical_indexes() {
-        assert_eq!(canonical("A[02].B[ 3, 4]"), "A[2].B[3,4]");
-        assert_eq!(canonical("A[x]"), "A[x]");
         assert_eq!(normalize("Tank[01].Level"), "tank[1].level");
         assert_eq!(strip_indexes("a[1].b[2,3]"), "a.b");
-    }
-
-    #[test]
-    fn parts_and_bits() {
-        assert_eq!(parts("A[1].B.3"), vec!["A", "[1]", "B", "3"]);
-        assert_eq!(split_bit("X.3"), Some(("X", "3")));
-        assert_eq!(split_bit("X.Y"), None);
-        assert_eq!(split_bit(".3"), None);
-        assert_eq!(
-            program_split("Program:Main.Tag.X"),
-            ("Program:Main.".into(), "Tag.X")
-        );
-        assert_eq!(program_split("Program:Main"), ("Program:Main.".into(), ""));
     }
 
     fn resolver() -> Resolver {

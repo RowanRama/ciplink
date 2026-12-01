@@ -21,6 +21,7 @@ use crate::config::{Config, PlcConfig, load_config};
 use crate::planner::{Key, dig};
 use crate::plc::{Aoi, Catalog, Factory, Kind, Node, Plc, TypeDef};
 use crate::server::ServerHandle;
+use crate::tagpath;
 
 // ------------------------------------------------------------------------------------------------ structure
 
@@ -329,13 +330,8 @@ impl FakeState {
         if let Some(v) = self.values.get(name) {
             return Some(v.clone());
         }
-        let (prefix, rest) = if name.to_lowercase().starts_with("program:") {
-            let (p, r) = name.split_once('.')?;
-            (format!("{p}."), r)
-        } else {
-            (String::new(), name)
-        };
-        let parts = path_parts(rest);
+        let (prefix, rest) = tagpath::program_split(name);
+        let parts = tagpath::parts(rest);
         let base = format!("{prefix}{}", parts.first()?);
         let mut value = self
             .values
@@ -388,49 +384,21 @@ impl FakeState {
         result
     }
 
-    fn catalog(&self) -> Catalog {
+    /// The controller structure the fake serves.
+    pub fn catalog(&self) -> Catalog {
         Catalog::new(json!(self.version), self.tags.clone(), self.types.clone())
     }
 }
 
-/// `[^.\[\]]+|\[\d+\]` tokens of a path.
-fn path_parts(rest: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < rest.len() {
-        let c = rest.as_bytes()[i];
-        if c == b'[' {
-            match rest[i..].find(']') {
-                Some(close) => {
-                    out.push(&rest[i..=i + close]);
-                    i += close + 1;
-                }
-                None => i += 1,
-            }
-        } else if c == b'.' || c == b']' {
-            i += 1;
-        } else {
-            let end = rest[i..]
-                .find(['.', '[', ']'])
-                .map_or(rest.len(), |e| i + e);
-            out.push(&rest[i..end]);
-            i = end;
-        }
-    }
-    out
-}
-
 /// `X[start]{count}` or `X{count}` as (X, start, count).
 fn range(tag: &str) -> Option<(&str, usize, usize)> {
-    let body = tag.strip_suffix('}')?;
-    let open = body.rfind('{')?;
-    let count = body[open + 1..].parse().ok()?;
-    let base = &body[..open];
-    if let Some(inner) = base.strip_suffix(']')
-        && let Some(b) = inner.rfind('[')
-        && let Ok(start) = inner[b + 1..].parse()
+    let (base, count) = tagpath::split_count(tag)?;
+    let (segments, _) = tagpath::segments(base);
+    if let Some(last) = segments.last()
+        && let Some(index) = last.index()
+        && let [start] = index[..]
     {
-        return Some((&base[..b], start, count));
+        return Some((&base[..base.len() - last.text.len()], start, count));
     }
     Some((base, 0, count))
 }

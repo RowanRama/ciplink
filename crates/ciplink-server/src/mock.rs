@@ -17,6 +17,7 @@ use serde_json::{Map, Value as Json, json};
 
 use crate::config::PlcConfig;
 use crate::plc::{Catalog, Factory, Kind, Node, Plc, TypeDef, atomic_size};
+use crate::tagpath;
 
 const STRING_LEN: usize = 82;
 const STRING_SIZE: u64 = 88;
@@ -455,15 +456,10 @@ impl MockPlc {
                 run: (k.clone(), 0),
             });
         }
-        let (prefix, rest) = if name.len() >= 8
-            && name.is_char_boundary(8)
-            && name[..8].eq_ignore_ascii_case("program:")
-        {
-            let dot = name.find('.').ok_or_else(missing)?;
-            (&name[..=dot], &name[dot + 1..])
-        } else {
-            ("", name)
-        };
+        let (prefix, rest) = tagpath::program_split(name);
+        if !prefix.is_empty() && !prefix.ends_with('.') {
+            return Err(missing());
+        }
         let mut parts = Vec::new();
         let mut pos = 0;
         while pos < rest.len() {

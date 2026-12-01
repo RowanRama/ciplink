@@ -2,7 +2,10 @@
 
 use ciplink::cip::TagResult;
 use ciplink::{ErrorKind, Value};
-use serde_json::{Map, Number, Value as Json, json};
+use serde::Serialize;
+use serde_json::{Number, Value as Json, json};
+
+use crate::kinds::Quality;
 
 /// Milliseconds since the epoch.
 pub fn now_ms() -> i64 {
@@ -16,12 +19,27 @@ pub fn now_ms() -> i64 {
 pub struct Entry {
     /// The value, null unless good (or bad/stale with a kept value).
     pub value: Json,
-    /// `good`, `missing`, `bad` or `stale`.
-    pub quality: &'static str,
+    /// Good, missing, bad or stale.
+    pub quality: Quality,
     /// Milliseconds since the epoch of the read.
     pub t: i64,
-    /// Null when good, else `{"kind", "message"}`.
-    pub error: Json,
+    /// None when good, else sent as `{"kind", "message"}`.
+    pub error: Option<ReadError>,
+}
+
+/// Why a read failed, as the driver said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadError {
+    /// The driver's error kind.
+    pub kind: ErrorKind,
+    /// Its message.
+    pub message: String,
+}
+
+impl Serialize for ReadError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        json!({"kind": self.kind.as_str(), "message": self.message}).serialize(serializer)
+    }
 }
 
 impl Entry {
@@ -33,15 +51,6 @@ impl Entry {
     /// What decides whether a client is told: value, quality and error, not the time.
     pub fn same(&self, other: &Entry) -> bool {
         self.value == other.value && self.quality == other.quality && self.error == other.error
-    }
-}
-
-/// good, missing (no such tag or not accessible) or bad, from an error kind.
-pub fn quality(kind: Option<ErrorKind>) -> &'static str {
-    match kind {
-        None => "good",
-        Some(ErrorKind::NotFound | ErrorKind::Access) => "missing",
-        Some(_) => "bad",
     }
 }
 
@@ -116,29 +125,23 @@ pub fn from_json(value: &Json) -> Option<Value> {
 }
 
 /// (value, quality, error) of a driver result; the value is null unless the read succeeded.
-pub fn to_value(result: &TagResult) -> (Json, &'static str, Json) {
-    let kind = result.error.as_ref().map(|e| e.kind);
-    let q = quality(kind);
+pub fn to_value(result: &TagResult) -> (Json, Quality, Option<ReadError>) {
+    let q = Quality::of(result.error.as_ref().map(|e| e.kind));
     let value = match (&result.value, q) {
-        (Some(v), "good") => jsonable(v),
+        (Some(v), Quality::Good) => jsonable(v),
         _ => Json::Null,
     };
-    let error = match &result.error {
-        None => Json::Null,
-        Some(e) => {
-            let mut m = Map::new();
-            m.insert("kind".into(), json!(e.kind.as_str()));
-            m.insert("message".into(), json!(e.message));
-            Json::Object(m)
-        }
-    };
+    let error = result.error.as_ref().map(|e| ReadError {
+        kind: e.kind,
+        message: e.message.clone(),
+    });
     (value, q, error)
 }
 
 /// The cache entry of a read result; `bad` keeps the value of `old`, so a screen shows the last value marked bad.
 pub fn merge(old: Option<&Entry>, result: &TagResult, t: i64) -> Entry {
     let (mut value, quality, error) = to_value(result);
-    if quality == "bad"
+    if quality == Quality::Bad
         && let Some(old) = old
     {
         value = old.value.clone();
@@ -200,7 +203,7 @@ mod tests {
         );
         let missing = merge(Some(&good), &result(None, Some(ErrorKind::NotFound)), 3);
         assert_eq!(missing.value, Json::Null);
-        assert_eq!(missing.quality, "missing");
+        assert_eq!(missing.quality, Quality::Missing);
     }
     // ---- ports of ciplink-tagserver's tests/test_config_values.py
 
@@ -226,7 +229,7 @@ mod tests {
             (Some(ErrorKind::Other), "bad"),
         ] {
             let r = with_error(kind.map(|k| TagError::new("boom", k)), Some(Value::DInt(5)));
-            assert_eq!(to_value(&r).1, expected);
+            assert_eq!(to_value(&r).1.as_str(), expected);
         }
     }
 
@@ -237,13 +240,13 @@ mod tests {
             Some(TagError::new("Tag doesn't exist - Foo", ErrorKind::Other)),
             Some(Value::DInt(5)),
         );
-        assert_eq!(to_value(&r).1, "bad");
+        assert_eq!(to_value(&r).1, Quality::Bad);
         let r = with_error(
             Some(TagError::new("General failure", ErrorKind::Other)),
             Some(Value::DInt(5)),
         );
         assert_eq!(
-            to_value(&r).2,
+            json!(to_value(&r).2),
             json!({"kind": "other", "message": "General failure"})
         );
     }
@@ -259,11 +262,12 @@ mod tests {
             Some(Value::DInt(5)),
         );
         let device = json!({"kind": "device", "message": "Service not supported"});
+        let json_of = |(v, q, e): (Json, Quality, Option<ReadError>)| json!([v, q, e]);
         assert_eq!(
-            to_value(&with_error(None, Some(Value::DInt(5)))),
-            (json!(5), "good", Json::Null)
+            json_of(to_value(&with_error(None, Some(Value::DInt(5))))),
+            json!([5, "good", null])
         );
-        assert_eq!(to_value(&bad), (Json::Null, "bad", device.clone()));
+        assert_eq!(json_of(to_value(&bad)), json!([null, "bad", device]));
         let seven = merge(None, &with_error(None, Some(Value::DInt(7))), 10);
         assert_eq!(seven.to_json(), json!([7, "good", 10, null]));
         assert_eq!(
@@ -271,7 +275,10 @@ mod tests {
             json!([7, "bad", 11, device])
         );
         let first_bad = merge(None, &bad, 11);
-        assert_eq!((first_bad.value, first_bad.quality), (Json::Null, "bad"));
+        assert_eq!(
+            (first_bad.value, first_bad.quality),
+            (Json::Null, Quality::Bad)
+        );
         assert_eq!(
             merge(Some(&seven), &missing, 12).to_json(),
             json!([null, "missing", 12, {"kind": "not_found", "message": "Tag doesn't exist - x"}])

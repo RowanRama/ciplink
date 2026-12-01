@@ -1,6 +1,7 @@
-//! Ports of ciplink-tagserver's tests/test_hub.py. The Python tests run the hub against a fake worker; here the
-//! worker is real but its thread is not started: the test runs its queued writes on conftest.py's fake driver
-//! between hub messages, on tokio's paused clock, so the timings are exact.
+//! Ports of ciplink-tagserver's tests/test_hub.py, through the WebSocket protocol's requests and outbox. The
+//! Python tests run the hub against a fake worker; here the worker is real but its thread is not started: the
+//! test runs its queued writes on conftest.py's fake driver between service messages, on tokio's paused clock,
+//! so the timings are exact.
 #![allow(clippy::unwrap_used)]
 
 use ciplink::{ErrorKind, TagError, Value};
@@ -8,8 +9,10 @@ use serde_json::json;
 
 use super::*;
 use crate::config::parse_config;
+use crate::kinds::PlcState;
 use crate::testing::{Fake, TempDir, atomic, audit_lines, wait_for};
 use crate::values::Entry;
+use crate::ws::{self, CONTROL_MAX, Next, Outbox};
 
 fn config() -> Json {
     json!({
@@ -28,13 +31,13 @@ fn config() -> Json {
     })
 }
 
-/// A hub on PLC "P" (a connected worker on a fake) and its message queue.
+/// A service on PLC "P" (a connected worker on a fake) and its message queue.
 struct H {
-    hub: Hub,
+    hub: TagService,
     rx: mpsc::UnboundedReceiver<Msg>,
     fake: Fake,
     dir: TempDir,
-    next_id: SessionId,
+    next_id: ClientId,
     next_write: u64,
 }
 
@@ -46,7 +49,7 @@ fn hub_with(config: Json, dir: TempDir) -> H {
     let shared = crate::server::build(config, Fake::factory(&fakes), &tx).unwrap();
     shared.workers["P"].load(&mut fake.plc()); // connected, as the fake worker
     H {
-        hub: Hub::new(shared, tx),
+        hub: TagService::new(shared, tx),
         rx,
         fake,
         dir,
@@ -75,19 +78,26 @@ impl H {
         self.worker().load(&mut self.fake.plc());
     }
 
-    fn session(&mut self, token: &str) -> (SessionId, Arc<Outbox>) {
+    fn session(&mut self, token: &str) -> (ClientId, Arc<Outbox>) {
         let id = self.next_id;
         self.next_id += 1;
         let outbox = Arc::new(Outbox::default());
         let token = self.hub.shared.config.tokens[token].clone();
-        self.hub.dispatch(Msg::Open(id, token, Arc::clone(&outbox)));
+        self.hub
+            .dispatch(Msg::Open(id, token, Arc::clone(&outbox) as Arc<dyn Sink>));
         (id, outbox)
     }
 
-    fn subscribe(&mut self, id: SessionId, sub_id: u64, names: Json, tier: u8) {
+    fn subscribe(&mut self, id: ClientId, sub_id: u64, names: Json, tier: u8) {
+        let names: Vec<String> = serde_json::from_value(names).unwrap();
         self.hub
-            .subscribe(id, &json!(sub_id), Some(&names), tier, None)
+            .subscribe(id, &sub_id.to_string(), Some(&names), tier, None)
             .unwrap();
+    }
+
+    /// A message from the client, as the WebSocket protocol hands it to the service.
+    fn handle(&mut self, s: (ClientId, &Outbox), msg: &Json) {
+        ws::handle(&mut self.hub, s.0, s.1, &msg.to_string());
     }
 
     /// Runs the worker's queued writes and the hub's messages until both are idle.
@@ -131,20 +141,23 @@ impl H {
     }
 
     /// `hub.write`: (ok, error, kind, value) of the ack.
-    async fn write(&mut self, s: (SessionId, &Outbox), name: Json, value: Json) -> Json {
+    async fn write(&mut self, s: (ClientId, &Outbox), name: Json, value: Json) -> Json {
         let id = self.next_write;
         self.next_write += 1;
-        self.hub.write(s.0, Some(json!(id)), &name, &value, None);
+        self.handle(
+            s,
+            &json!({"op": "write", "id": id, "tag": name, "value": value}),
+        );
         result(&self.ack(s.1, id).await)
     }
 
     /// `hub.momentary`: (ok, error, kind, value) of a press or release, null for a hold, the error message of a
     /// bad action.
-    async fn momentary(&mut self, s: (SessionId, &Outbox), name: &str, action: &str) -> Json {
+    async fn momentary(&mut self, s: (ClientId, &Outbox), name: &str, action: &str) -> Json {
         let id = self.next_write;
         self.next_write += 1;
         let msg = json!({"op": "momentary", "id": id, "tag": name, "action": action});
-        self.hub.handle(s.0, &msg.to_string());
+        self.handle(s, &msg);
         if action == "hold" {
             self.pump();
             return Json::Null;
@@ -158,15 +171,15 @@ impl H {
         result(&self.ack(s.1, id).await)
     }
 
-    fn drop_session(&mut self, id: SessionId) {
-        self.hub.drop_session(id);
+    fn drop_session(&mut self, id: ClientId) {
+        self.hub.close(id);
     }
 
-    fn pressed(&self, id: SessionId) -> Vec<String> {
+    fn pressed(&self, id: ClientId) -> Vec<String> {
         self.hub
-            .sessions
+            .clients
             .get(&id)
-            .map(|s| s.pressed.keys().cloned().collect())
+            .map(|c| c.pressed.keys().map(QName::to_string).collect())
             .unwrap_or_default()
     }
 
@@ -186,16 +199,16 @@ impl H {
     fn refs(&self, qname: &str) -> Vec<(u8, usize)> {
         self.hub
             .refs
-            .get(qname)
+            .get(&qn(qname))
             .map(|c| c.iter().map(|(t, n)| (*t, *n)).collect())
             .unwrap_or_default()
     }
 
-    fn subscribers(&self, qname: &str) -> Vec<(SessionId, Vec<String>)> {
-        let mut out: Vec<(SessionId, Vec<String>)> = self
+    fn subscribers(&self, qname: &str) -> Vec<(ClientId, Vec<String>)> {
+        let mut out: Vec<(ClientId, Vec<String>)> = self
             .hub
             .subscribers
-            .get(qname)
+            .get(&qn(qname))
             .map(|subs| {
                 subs.iter()
                     .map(|(id, names)| {
@@ -215,22 +228,21 @@ impl H {
     }
 }
 
+/// `plc/tag` as a QName.
+fn qn(qname: &str) -> QName {
+    QName::parse(qname).unwrap()
+}
+
 /// The control messages queued (taken).
 fn control(outbox: &Outbox) -> Vec<Json> {
-    outbox
-        .lock()
-        .control
-        .drain(..)
-        .map(|m| serde_json::from_str(&m).unwrap())
-        .collect()
+    outbox.take_control()
 }
 
 /// The pending values.
 fn pending(outbox: &Outbox) -> Json {
     Json::Object(
         outbox
-            .lock()
-            .values
+            .queued_values()
             .iter()
             .map(|(k, v)| (k.clone(), serde_json::from_str(v).unwrap()))
             .collect(),
@@ -259,9 +271,9 @@ fn result(ack: &Json) -> Json {
 fn entry(value: Json, t: i64) -> Entry {
     Entry {
         value,
-        quality: "good",
+        quality: crate::kinds::Quality::Good,
         t,
-        error: Json::Null,
+        error: None,
     }
 }
 
@@ -275,7 +287,7 @@ async fn always_tags_get_a_permanent_tier1_reference() {
     assert_eq!(h.tiers(), [("Word".to_owned(), 1)]);
     let (id, _) = h.session("op");
     h.subscribe(id, 1, json!(["Word"]), 3);
-    h.hub.unsubscribe(id, &json!(1));
+    h.hub.unsubscribe(id, "1");
     assert_eq!(h.tiers(), [("Word".to_owned(), 1)]);
     assert_eq!(h.refs("P/Word"), [(1, 1)]);
 }
@@ -532,7 +544,7 @@ async fn info_once_before_values_and_aliases_share_a_tag() {
     h.subscribe(s, 2, json!(["SpeedSP"]), 1); // already known to this session: no info again
     assert!(control(&so).is_empty());
 
-    so.lock().values.clear();
+    so.clear_values();
     let other = entry(json!(1), 2);
     h.hub.worker_event(Event::Values(
         "P".into(),
@@ -551,7 +563,7 @@ async fn info_once_before_values_and_aliases_share_a_tag() {
         json!({"Word.EStop": [true, "good", 3, null], "Word.0": [true, "good", 3, null]})
     );
 
-    h.hub.unsubscribe(s, &json!(1));
+    h.hub.unsubscribe(s, "1");
     assert!(h.subscribers("P/Word.0").is_empty() && h.refs("P/Word.0").is_empty());
     let mut both = vec![(s, self::s(&["SpeedSP"])), (v, self::s(&["SpeedSP"]))];
     both.sort();
@@ -577,7 +589,8 @@ async fn info_sent_again_on_meta_connect_and_descriptions() {
     h.subscribe(s, 1, json!(["Speed", "Word.EStop"]), 1);
     control(&so);
     h.types(&[("Speed", "REAL", &[])]);
-    h.hub.worker_event(Event::Status("P".into(), "connected"));
+    h.hub
+        .worker_event(Event::Status("P".into(), PlcState::Connected));
     let messages = control(&so);
     assert_eq!(
         messages[0],
@@ -585,7 +598,7 @@ async fn info_sent_again_on_meta_connect_and_descriptions() {
     );
     assert_eq!(messages[1]["d"]["Speed"]["type"], "REAL");
     h.hub
-        .worker_event(Event::Status("P".into(), "disconnected"));
+        .worker_event(Event::Status("P".into(), PlcState::Disconnected));
     let ops: Vec<Json> = control(&so).iter().map(|m| m["op"].clone()).collect();
     assert_eq!(ops, [json!("status")]);
     h.hub.worker_event(Event::Meta("P".into()));
@@ -627,9 +640,9 @@ async fn sender_sends_control_in_order_then_one_values_message() {
 #[tokio::test(start_paused = true)]
 async fn a_press_handled_before_its_session_dropped_is_released_at_once() {
     let mut h = hub();
-    let (id, _) = h.session("op");
+    let (id, outbox) = h.session("op");
     let msg = json!({"op": "momentary", "id": 1, "tag": "StartPB", "action": "press"});
-    h.hub.handle(id, &msg.to_string());
+    h.handle((id, &outbox), &msg);
     h.drop_session(id); // the close came in before the press was written
     h.pump();
     assert_eq!(
@@ -651,26 +664,31 @@ async fn a_release_lost_to_comm_is_sent_again_on_connect() {
     let (id, outbox) = h.session("op");
     let s = (id, &*outbox);
     h.momentary(s, "StartPB", "press").await;
-    h.worker().set_state("disconnected"); // writes are refused
+    h.worker().set_state(PlcState::Disconnected); // writes are refused
     h.sleep(200).await; // the watchdog's release is refused
-    let owed: Vec<(String, Json, &str)> = h
+    let owed: Vec<(String, String, Momentary)> = h
         .hub
         .owed
         .iter()
         .map(|(q, (_, sid, name, m))| {
             assert_eq!(*sid, id);
-            (q.clone(), name.clone(), *m)
+            (q.to_string(), name.clone(), *m)
         })
         .collect();
     assert_eq!(
         owed,
-        [("P/StartPB".to_owned(), json!("StartPB"), "timeout")]
+        [(
+            "P/StartPB".to_owned(),
+            "StartPB".to_owned(),
+            Momentary::Timeout
+        )]
     );
     h.sleep(200).await; // not retried while disconnected
     assert_eq!(h.fake.lock().attempts.len(), 1);
     assert_eq!(h.audit(2).len(), 2);
-    h.worker().set_state("connected");
-    h.hub.worker_event(Event::Status("P".into(), "connected"));
+    h.worker().set_state(PlcState::Connected);
+    h.hub
+        .worker_event(Event::Status("P".into(), PlcState::Connected));
     assert!(h.hub.owed.is_empty());
     h.drop_session(id);
     h.pump();
@@ -702,13 +720,13 @@ async fn shutdown_still_writes_and_audits_the_release_of_a_pressed_button() {
                         "plc": {"P": {"path": "x", "rule": [{"match": "StartPB", "writable": true}]}},
                         "token": {"op": {"secret": "s", "write": ["P/StartPB"]}}});
     let mut h = hub_with(config, TempDir::new());
-    h.worker().set_state("connecting");
+    h.worker().set_state(PlcState::Connecting);
     h.worker().start();
     let worker = Arc::clone(h.worker());
-    tokio::task::block_in_place(|| wait_for(|| worker.state() == "connected"));
+    tokio::task::block_in_place(|| wait_for(|| worker.state() == PlcState::Connected));
     let (id, outbox) = h.session("op");
     let msg = json!({"op": "momentary", "id": 1, "tag": "StartPB", "action": "press"});
-    h.hub.handle(id, &msg.to_string());
+    h.handle((id, &outbox), &msg);
     let end = tokio::time::Instant::now() + Duration::from_secs(5);
     let ack = loop {
         while let Ok(msg) = h.rx.try_recv() {
@@ -741,7 +759,7 @@ async fn audit_off_and_the_audit_thread_survives_any_error() {
     let mut off = hub_with(off_config, TempDir::new());
     let (id, outbox) = off.session("op");
     off.write((id, &outbox), json!("SpeedSP"), json!(1)).await;
-    assert!(off.hub.shared.config.audit_log.is_none() && off.hub.audit.is_none());
+    assert!(off.hub.shared.config.audit_log.is_none() && off.hub.audit.sender().is_none());
     assert_eq!(std::fs::read_dir(off.dir.path()).unwrap().count(), 0);
 
     // the log's directory is missing: the line is lost, the thread goes on
@@ -758,7 +776,8 @@ async fn audit_off_and_the_audit_thread_survives_any_error() {
     assert_eq!(audit_lines(&path, 1)[0]["value"], 2);
     assert!(
         h.hub
-            .audit_thread
+            .audit
+            .thread
             .as_ref()
             .is_some_and(|t| !t.is_finished())
     );
@@ -768,12 +787,13 @@ async fn audit_off_and_the_audit_thread_survives_any_error() {
 async fn info_is_sent_again_for_a_name_subscribed_again() {
     let mut h = hub();
     let (s, so) = h.session("op");
-    h.worker().set_state("disconnected");
+    h.worker().set_state(PlcState::Disconnected);
     h.subscribe(s, 1, json!(["Speed"]), 1);
     assert_eq!(control(&so)[0]["d"]["Speed"]["type"], Json::Null);
-    h.hub.unsubscribe(s, &json!(1));
+    h.hub.unsubscribe(s, "1");
     h.types(&[("Speed", "REAL", &[])]);
-    h.hub.worker_event(Event::Status("P".into(), "connected"));
+    h.hub
+        .worker_event(Event::Status("P".into(), PlcState::Connected));
     control(&so);
     h.subscribe(s, 2, json!(["Speed"]), 1);
     assert_eq!(control(&so)[0]["d"]["Speed"]["type"], "REAL");
@@ -872,11 +892,13 @@ async fn status_resend_skips_a_release_no_longer_owed() {
     let mut h = hub();
     let (id, _) = h.session("op");
     let token = h.hub.shared.config.tokens["op"].clone();
+    h.hub.owed.insert(
+        qn("P/StartPB"),
+        (token, id, "StartPB".into(), Momentary::Release),
+    );
+    h.hub.resend(&qn("P/StartX")); // popped meanwhile: nothing to send
     h.hub
-        .owed
-        .insert("P/StartPB".into(), (token, id, json!("StartPB"), "release"));
-    h.hub.resend("P/StartX"); // popped meanwhile: nothing to send
-    h.hub.worker_event(Event::Status("P".into(), "connected"));
+        .worker_event(Event::Status("P".into(), PlcState::Connected));
     h.pump();
     assert_eq!(h.fake.lock().attempts.len(), 1);
     assert!(h.hub.owed.is_empty());
@@ -894,19 +916,18 @@ async fn a_learned_page_of_a_renamed_plc_and_drop_always_releases() {
     let learned: Vec<(String, Vec<String>)> = h
         .hub
         .pages
+        .learned
         .iter()
         .map(|(p, q)| (p.clone(), q.iter().cloned().collect()))
         .collect();
     assert_eq!(learned, [("/main".to_owned(), s(&["P/SpeedSP"]))]);
     let (id, outbox) = h.session("op");
-    h.hub
-        .subscribe(id, &json!(1), None, 1, Some("/main"))
-        .unwrap();
+    h.hub.subscribe(id, "1", None, 1, Some("/main")).unwrap();
     h.momentary((id, &outbox), "StartPB", "press").await;
     h.hub.refs.clear(); // whatever breaks an unsubscribe, drop still releases and forgets the session
     h.drop_session(id);
     h.pump();
-    assert!(!h.hub.sessions.contains_key(&id));
+    assert!(!h.hub.clients.contains_key(&id));
     assert_eq!(
         h.fake.lock().written(),
         [
@@ -996,18 +1017,17 @@ async fn writes_past_max_writes_per_session_are_busy_but_releases_go_out() {
     let (id, outbox) = h.session("op");
     let (other, other_outbox) = h.session("op");
     let mut press = json!({"op": "momentary", "id": 9, "tag": "StartPB", "action": "press"});
-    h.hub.handle(id, &press.to_string());
+    h.handle((id, &outbox), &press);
     h.pump(); // pressed: one write done
     control(&outbox);
     // nothing runs the queued writes until pump
     for n in 1..=3 {
-        h.hub
-            .write(id, Some(json!(n)), &json!("SpeedSP"), &json!(n), None);
+        h.hub.write(id, Some(json!(n)), "SpeedSP", &json!(n), None);
     }
     press["action"] = json!("release");
-    h.hub.handle(id, &press.to_string());
+    h.handle((id, &outbox), &press);
     h.hub
-        .write(other, Some(json!(4)), &json!("SpeedSP"), &json!(4), None); // another session's own count
+        .write(other, Some(json!(4)), "SpeedSP", &json!(4), None); // another client's own count
     while let Ok(msg) = h.rx.try_recv() {
         h.hub.dispatch(msg);
     }
@@ -1024,7 +1044,7 @@ async fn writes_past_max_writes_per_session_are_busy_but_releases_go_out() {
         .collect();
     assert_eq!(ok, [json!([1, true]), json!([2, true]), json!([9, true])]);
     assert_eq!(control(&other_outbox)[0]["ok"], true);
-    assert_eq!(h.hub.sessions[&id].writes, 0);
+    assert_eq!(h.hub.clients[&id].writes, 0);
     let r = h.write((id, &outbox), json!("SpeedSP"), json!(5)).await;
     assert_eq!(r[0], true); // done writes no longer count
 }
@@ -1036,16 +1056,16 @@ async fn a_changed_value_is_serialized_once_for_every_session() {
     let (b, bo) = h.session("viewer");
     h.subscribe(a, 1, json!(["Speed"]), 1);
     h.subscribe(b, 1, json!(["Speed", "P/Speed"]), 1);
-    ao.lock().values.clear();
-    bo.lock().values.clear();
+    ao.clear_values();
+    bo.clear_values();
     h.hub.worker_event(Event::Values(
         "P".into(),
         vec![("Speed".into(), entry(json!(1.5), 7))],
     ));
-    let (qa, qb) = (ao.lock(), bo.lock());
-    assert!(Arc::ptr_eq(&qa.values["Speed"], &qb.values["Speed"]));
-    assert!(Arc::ptr_eq(&qb.values["Speed"], &qb.values["P/Speed"]));
-    assert_eq!(&*qa.values["Speed"], r#"[1.5,"good",7,null]"#);
+    let (qa, qb) = (ao.queued_values(), bo.queued_values());
+    assert!(Arc::ptr_eq(&qa["Speed"], &qb["Speed"]));
+    assert!(Arc::ptr_eq(&qb["Speed"], &qb["P/Speed"]));
+    assert_eq!(&*qa["Speed"], r#"[1.5,"good",7,null]"#);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1060,4 +1080,146 @@ async fn the_audit_log_stays_open() {
     h.write((id, &outbox), json!("SpeedSP"), json!(2)).await;
     assert_eq!(audit_lines(&moved, 2)[1]["value"], 2);
     assert!(!h.dir.path().join("audit.log").exists());
+}
+
+/// A sink of another protocol: it records what it is told.
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<Json>>);
+
+impl Recorder {
+    fn take(&self) -> Vec<Json> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl Sink for Recorder {
+    fn values(&self, updates: Vec<(String, Arc<Update>)>) {
+        for (name, update) in updates {
+            let e = &update.entry;
+            self.0
+                .lock()
+                .unwrap()
+                .push(json!(["value", name, e.value, e.quality]));
+        }
+    }
+
+    fn info(&self, info: Vec<(String, TagInfo)>) {
+        for (name, info) in info {
+            self.0
+                .lock()
+                .unwrap()
+                .push(json!(["info", name, info.type_name, info.writable]));
+        }
+    }
+
+    fn status(&self, states: &[(String, PlcState)]) {
+        self.0.lock().unwrap().push(json!(["status", states[0].1]));
+    }
+
+    fn meta(&self, plc: &str) {
+        self.0.lock().unwrap().push(json!(["meta", plc]));
+    }
+
+    fn write_done(&self, reply_to: Json, result: &WriteResult) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(json!(["done", reply_to, result.ok, result.kind]));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn any_protocol_subscribes_writes_and_browses_through_its_sink() {
+    let mut h = hub();
+    h.types(&[("SpeedSP", "REAL", &[]), ("Mode", "DINT", &[])]);
+    h.worker().set_cache("SpeedSP", entry(json!(10), 1));
+    let sink = Arc::new(Recorder::default());
+    let token = h.hub.shared.config.tokens["op"].clone();
+    h.hub.open(7, token, Arc::clone(&sink) as Arc<dyn Sink>);
+    let names = s(&["SpeedSP", "P/Mode"]);
+    h.hub.subscribe(7, "a", Some(&names), 1, None).unwrap();
+    assert_eq!(
+        sink.take(),
+        [
+            json!(["info", "SpeedSP", "REAL", true]),
+            json!(["info", "P/Mode", "DINT", true]),
+            json!(["value", "SpeedSP", 10, "good"]),
+        ]
+    );
+    h.hub
+        .write(7, Some(json!("w1")), "SpeedSP", &json!(2000), None);
+    h.hub
+        .write(7, Some(json!("w2")), "SpeedSP", &json!(20), None);
+    h.pump();
+    let got = sink.take();
+    assert!(got.contains(&json!(["done", "w1", false, "out_of_range"])));
+    assert!(got.contains(&json!(["done", "w2", true, null])));
+    assert!(got.contains(&json!(["value", "SpeedSP", 20, "good"])));
+    // browse and describe
+    let catalog = h.hub.catalog("P").unwrap();
+    assert!(catalog.catalog.info("Mode").is_some() && h.hub.catalog("Q").is_none());
+    let q = h.hub.qualify("SpeedSP").unwrap();
+    assert_eq!(q.qname, QName::new("P", "SpeedSP"));
+    let viewer = h.hub.shared.config.tokens["viewer"].clone();
+    let info = h.hub.describe(&viewer, &q.qname, &q.sent);
+    assert_eq!(
+        info.to_json(),
+        json!({"type": "REAL", "writable": false, "rate_ms": 100, "group": null, "min": 0, "max": 1800,
+               "units": "rpm", "description": "Setpoint"})
+    );
+    h.hub.close(7);
+    assert!(h.subscribers("P/SpeedSP").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn ask_runs_a_call_on_the_service_task() {
+    let mut h = hub();
+    let tx = h.hub.tx.clone();
+    let (states, ()) = tokio::join!(ask(&tx, |service| service.states()), async {
+        tokio::task::yield_now().await;
+        h.pump();
+    });
+    assert_eq!(states, Some(vec![("P".to_owned(), PlcState::Connected)]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_or_press_of_a_name_that_is_no_string_is_refused() {
+    let mut h = hub();
+    let (id, outbox) = h.session("op");
+    let refused = json!([false, "tag names must be strings", "bad_request", null]);
+    assert_eq!(h.write((id, &outbox), json!(5), json!(1)).await, refused);
+    h.handle(
+        (id, &outbox),
+        &json!({"op": "momentary", "id": 1, "tag": null, "action": "press"}),
+    );
+    assert_eq!(result(&h.ack(&outbox, 1).await), refused);
+    assert!(h.fake.lock().attempts.is_empty());
+    assert_eq!(h.counters().1, 2);
+    let got: Vec<Json> = h
+        .audit(2)
+        .iter()
+        .map(|l| json!([l["tag"], l["old"], l["kind"], l["momentary"]]))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            json!(["5", null, "bad_request", null]),
+            json!(["None", null, "bad_request", "press"])
+        ]
+    );
+}
+
+#[test]
+fn a_request_queued_before_its_client_closed_is_dropped() {
+    let mut h = hub();
+    let (id, outbox) = h.session("op");
+    control(&outbox); // the session's hello
+    h.hub.dispatch(Msg::Close(id));
+    h.handle(
+        (id, &outbox),
+        &json!({"op": "sub", "id": 1, "tags": ["Speed"]}),
+    );
+    ws::handle(&mut h.hub, id, &outbox, "not json");
+    assert!(control(&outbox).is_empty());
+    assert!(h.refs("P/Speed").is_empty());
 }

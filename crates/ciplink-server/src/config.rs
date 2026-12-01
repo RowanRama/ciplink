@@ -134,7 +134,7 @@ impl Default for Config {
 impl Config {
     /// Splits `<plc>/<tag>` into (plc, tag); an unqualified name means the only PLC, if there is one.
     pub fn qualify<'a>(&'a self, name: &'a str) -> Result<(&'a str, &'a str), String> {
-        let (plc, tag) = if let Some((plc, tag)) = name.split_once('/') {
+        let (plc, tag) = if let Some((plc, tag)) = crate::tagpath::QName::split(name) {
             if !self.plcs.contains_key(plc) {
                 return Err(format!("unknown PLC {}", py_repr(plc)));
             }

@@ -1,21 +1,18 @@
-//! The HTTP side (WebSocket `/ws`, `GET /health`, `/stats`, `/metrics`, `/status`, `/tags`) and the server that ties the hub and the PLC
-//! workers together.
+//! The HTTP side (`GET /health`, `/stats`, `/metrics`, `/status`, `/tags`, and the WebSocket `/ws` of `crate::ws`)
+//! and the server that ties the tag service and the PLC workers together.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use futures_util::stream::SplitSink;
-use futures_util::{SinkExt, StreamExt};
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -26,19 +23,24 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::config::{Config, py_repr};
 use crate::diag;
-use crate::hub::{FEATURES, Hub, Msg, Next, Outbox, PROTOCOL, Shared};
 use crate::plc::Factory;
 use crate::rules::Rules;
+use crate::tagservice::{Msg, Shared, TagService, constant_time_eq};
 use crate::worker::{PlcWorker, WorkerOptions};
+pub use crate::ws::{MAX_INFLIGHT, MAX_INFLIGHT_BYTES, MAX_MESSAGE_BYTES};
 
+/// What the HTTP handlers share.
 #[derive(Clone)]
-struct AppState {
-    shared: Arc<Shared>,
-    tx: mpsc::UnboundedSender<Msg>,
-    next_id: Arc<AtomicU64>,
-    closing: watch::Receiver<bool>,
+pub(crate) struct AppState {
+    pub(crate) shared: Arc<Shared>,
+    /// to the tag service's task
+    pub(crate) tx: mpsc::UnboundedSender<Msg>,
+    /// the next client id
+    pub(crate) next_id: Arc<AtomicU64>,
+    /// true once the server is stopping
+    pub(crate) closing: watch::Receiver<bool>,
     /// open WebSockets, hello or not
-    open: Arc<AtomicUsize>,
+    pub(crate) open: Arc<AtomicUsize>,
 }
 
 /// The shared state of a server on this config: its rules and a (not yet started) worker per PLC, whose events go
@@ -83,7 +85,7 @@ pub(crate) fn build(
         writes: AtomicU64::new(0),
         write_rejects: AtomicU64::new(0),
         momentary_timeouts: AtomicU64::new(0),
-        audit_errors: AtomicU64::new(0),
+        audit_errors: Arc::new(AtomicU64::new(0)),
         started: std::time::Instant::now(),
     }))
 }
@@ -198,8 +200,8 @@ async fn serve_built(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
     let handshake = ms(shared.config.hello_timeout_ms);
-    let hub = Hub::new(Arc::clone(&shared), tx.clone());
-    let hub_task = tokio::spawn(hub.run(rx));
+    let service = TagService::new(Arc::clone(&shared), tx.clone());
+    let service_task = tokio::spawn(service.run(rx));
 
     let (closing_tx, closing) = watch::channel(false);
     let state = AppState {
@@ -219,7 +221,7 @@ async fn serve_built(
         .route("/metrics", get(metrics))
         .route("/status", get(status))
         .route("/tags", get(tags))
-        .route("/ws", get(ws))
+        .route("/ws", get(crate::ws::upgrade))
         .layer(cors)
         .with_state(state);
     let signal = async move {
@@ -244,7 +246,7 @@ async fn serve_built(
     if tx.send(Msg::Stop(done_tx)).is_ok() {
         let _ = done_rx.await;
     }
-    let _ = hub_task.await;
+    let _ = service_task.await;
     result
 }
 
@@ -361,7 +363,7 @@ impl Drop for ServerHandle {
 
 // ------------------------------------------------------------------------------------------------ HTTP
 
-fn detail(status: StatusCode, message: &str) -> Response {
+pub(crate) fn detail(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(json!({"detail": message}))).into_response()
 }
 
@@ -389,7 +391,7 @@ async fn health(State(state): State<AppState>) -> Response {
         .shared
         .workers
         .values()
-        .all(|w| w.state() == "connected");
+        .all(|w| w.state() == crate::kinds::PlcState::Connected);
     let status = if up {
         StatusCode::OK
     } else {
@@ -414,7 +416,7 @@ fn stats_allowed(state: &AppState, headers: &HeaderMap, query: &HashMap<String, 
     let given = bearer(headers)
         .or(query.get("token").map(String::as_str))
         .unwrap_or_default();
-    crate::hub::constant_time_eq(token.as_bytes(), given.as_bytes())
+    constant_time_eq(token.as_bytes(), given.as_bytes())
 }
 
 /// The counters of the server and of each PLC; behind `stats_token` when it is set.
@@ -476,10 +478,7 @@ async fn tags(
 ) -> Response {
     let shared = &state.shared;
     let secret = bearer(&headers);
-    if shared
-        .authenticate(secret.map(|s| Json::String(s.to_owned())).as_ref())
-        .is_none()
-    {
+    if shared.authenticate(secret).is_none() {
         return detail(StatusCode::UNAUTHORIZED, "invalid token");
     }
     let plc = match query.get("plc") {
@@ -514,203 +513,6 @@ async fn tags(
     .into_response()
 }
 
-// ------------------------------------------------------------------------------------------------ WebSocket
-
-/// Largest WebSocket message (and frame) a client may send.
-pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
-/// Client messages of one connection the hub may have queued; one more closes the connection with 1008.
-pub const MAX_INFLIGHT: usize = 256;
-/// Their total size: one more byte closes the connection with 1008.
-pub const MAX_INFLIGHT_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
-
-/// Completes once the server is closing.
-async fn closed(mut closing: watch::Receiver<bool>) {
-    while !*closing.borrow_and_update() {
-        if closing.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
-/// One open WebSocket counted against `max_sessions`, until dropped.
-struct Slot(Arc<AtomicUsize>);
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-async fn ws(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
-    if state.open.fetch_add(1, Ordering::SeqCst) >= state.shared.config.max_sessions {
-        state.open.fetch_sub(1, Ordering::SeqCst);
-        return detail(StatusCode::SERVICE_UNAVAILABLE, "too many connections");
-    }
-    let slot = Slot(Arc::clone(&state.open));
-    upgrade
-        .max_message_size(MAX_MESSAGE_BYTES)
-        .max_frame_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| async move {
-            session(socket, state).await;
-            drop(slot);
-        })
-}
-
-fn ms(ms: u64) -> Duration {
+pub(crate) fn ms(ms: u64) -> Duration {
     Duration::from_millis(ms)
-}
-
-async fn close(sink: &mut SplitSink<WebSocket, Message>, code: u16, reason: &str, wait: Duration) {
-    let frame = CloseFrame {
-        code,
-        reason: reason.into(),
-    };
-    let _ = tokio::time::timeout(wait, sink.send(Message::Close(Some(frame)))).await;
-}
-
-/// One client: `hello` first (else closed with 4401, or 1008 after `hello_timeout_ms`), then messages to the hub
-/// and the outbox to the client. The server pings; a client not heard from for `idle_timeout_ms` is dropped, as is
-/// one that does not take a message within `send_timeout_ms`.
-async fn session(socket: WebSocket, state: AppState) {
-    let config = Arc::clone(&state.shared.config);
-    let send_timeout = ms(config.send_timeout_ms);
-    let (mut sink, mut stream) = socket.split();
-    let hello = tokio::time::timeout(ms(config.hello_timeout_ms), async {
-        loop {
-            match stream.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    break Some(serde_json::from_str::<Json>(&text).ok());
-                }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(Message::Binary(_))) => break Some(None),
-                _ => break None,
-            }
-        }
-    })
-    .await;
-    let hello = match hello {
-        Ok(Some(hello)) => hello,
-        Ok(None) => return,
-        Err(_) => {
-            close(&mut sink, 1008, "no hello", send_timeout).await;
-            return;
-        }
-    };
-    let token = hello
-        .filter(|h| h.get("op").and_then(Json::as_str) == Some("hello"))
-        .filter(|h| h.get("v").and_then(Json::as_u64) == Some(PROTOCOL))
-        .and_then(|h| state.shared.authenticate(h.get("token")));
-    let Some(token) = token else {
-        close(&mut sink, 4401, "", send_timeout).await;
-        return;
-    };
-    let id = state.next_id.fetch_add(1, Ordering::Relaxed);
-    let outbox = Arc::new(Outbox::default());
-    outbox.send(json!({
-        "op": "welcome",
-        "v": PROTOCOL,
-        "plcs": state.shared.states(),
-        "write": !token.write.is_empty(),
-        "features": FEATURES,
-    }));
-    if state
-        .tx
-        .send(Msg::Open(id, token, Arc::clone(&outbox)))
-        .is_err()
-    {
-        return;
-    }
-    let idle = ms(config.idle_timeout_ms);
-    let mut closing = Box::pin(closed(state.closing.clone()));
-    let sending = Arc::clone(&outbox);
-    let mut sender = tokio::spawn(async move {
-        let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + idle / 3, idle / 3);
-        loop {
-            let message = tokio::select! {
-                next = sending.next() => match next {
-                    Next::Send(messages) => messages,
-                    Next::Close(code, reason) => {
-                        close(&mut sink, code, reason, send_timeout).await;
-                        return;
-                    }
-                },
-                _ = ping.tick() => vec![],
-                () = &mut closing => {
-                    close(&mut sink, 1001, "server stopping", send_timeout).await;
-                    return;
-                }
-            };
-            let frames: Vec<Message> = if message.is_empty() {
-                vec![Message::Ping(Default::default())]
-            } else {
-                message
-                    .into_iter()
-                    .map(|m| Message::Text(m.into()))
-                    .collect()
-            };
-            for frame in frames {
-                // a client that does not take its messages is dropped
-                if !matches!(
-                    tokio::time::timeout(send_timeout, sink.send(frame)).await,
-                    Ok(Ok(()))
-                ) {
-                    return;
-                }
-            }
-        }
-    });
-    let mut closing = Box::pin(closed(state.closing.clone()));
-    let mut heard = tokio::time::Instant::now();
-    let mut sender_done = false;
-    loop {
-        tokio::select! {
-            message = stream.next() => {
-                heard = tokio::time::Instant::now();
-                match message {
-                    Some(Ok(Message::Text(text))) => {
-                        let bytes = outbox.inflight_bytes.fetch_add(text.len(), Ordering::Relaxed);
-                        if outbox.inflight.fetch_add(1, Ordering::Relaxed) >= MAX_INFLIGHT
-                            || bytes + text.len() > MAX_INFLIGHT_BYTES
-                        {
-                            outbox.close(1008, "too many requests");
-                            break;
-                        }
-                        let _ = state.tx.send(Msg::Text(id, text.to_string()));
-                    }
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                    Some(Ok(_)) => {}
-                }
-            }
-            () = tokio::time::sleep_until(heard + idle) => {
-                outbox.close(1001, "idle");
-                break;
-            }
-            _ = &mut sender => {
-                sender_done = true; // it closed the connection, or the client is gone
-                break;
-            }
-            () = &mut closing => break,
-        }
-    }
-    let _ = state.tx.send(Msg::Close(id));
-    if *state.closing.borrow() || outbox.closing() {
-        // the sender sends the close frame (or has sent it); reading on until the client answers it (dropping what
-        // it still sends) lets the client see the code, where closing with unread data would reset the connection
-        let answered = async {
-            while let Some(Ok(message)) = stream.next().await {
-                if matches!(message, Message::Close(_)) {
-                    break;
-                }
-            }
-        };
-        let _ = tokio::time::timeout(send_timeout, async {
-            if sender_done {
-                answered.await;
-            } else {
-                let _ = tokio::join!(&mut sender, answered);
-            }
-        })
-        .await;
-    }
-    sender.abort();
 }

@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use ciplink::session::SessionStats;
 use serde_json::{Map, Value as Json, json};
 
-use crate::hub::Shared;
+use crate::tagservice::Shared;
 use crate::values::now_ms;
 use crate::worker::{MAX_TAG_ERRORS, PlcWorker, Stats, round1};
 
@@ -182,7 +182,11 @@ pub fn metrics(shared: &Shared) -> String {
             "ciplink_plc_connected",
             "gauge",
             "1 while the PLC is connected, else 0.",
-            |w, _| Some(f64::from(u8::from(w.state() == "connected"))),
+            |w, _| {
+                Some(f64::from(u8::from(
+                    w.state() == crate::kinds::PlcState::Connected,
+                )))
+            },
         ),
         (
             "ciplink_plc_state_seconds",
