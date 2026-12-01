@@ -25,7 +25,7 @@ impl Drop for PyModbusDriver {
     }
 }
 
-fn seconds(s: f64, what: &str) -> PyResult<Duration> {
+pub(crate) fn seconds(s: f64, what: &str) -> PyResult<Duration> {
     if s.is_finite() && s > 0.0 {
         Ok(Duration::from_secs_f64(s))
     } else {

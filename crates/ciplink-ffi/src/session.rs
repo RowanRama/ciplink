@@ -237,6 +237,7 @@ pub unsafe extern "C" fn ciplink_read_async(
             Driver::Cip(_) => return Err(FfiError::Unsupported("read_async")),
             Driver::Modbus(d) => d.read_async(&names),
             Driver::S7Plus(d) => d.read_async(&names),
+            Driver::S7(d) => d.read_async(&names),
         };
         submit(pending, done, user, out_request);
         Ok(())
@@ -267,6 +268,7 @@ pub unsafe extern "C" fn ciplink_write_async(
             Driver::Cip(_) => return Err(FfiError::Unsupported("write_async")),
             Driver::Modbus(d) => d.write_async(&pairs),
             Driver::S7Plus(d) => d.write_async(&pairs),
+            Driver::S7(d) => d.write_async(&pairs),
         };
         submit(pending, done, user, out_request);
         Ok(())
@@ -418,6 +420,7 @@ pub unsafe extern "C" fn ciplink_subscribe(
             Driver::Cip(_) => return Err(FfiError::Unsupported("subscribe")),
             Driver::Modbus(d) => d.subscribe(&names, options)?,
             Driver::S7Plus(d) => d.subscribe(&names, options)?,
+            Driver::S7(d) => d.subscribe(&names, options)?,
         };
         if let Some(on_changes) = on_changes {
             let user = User(user);
@@ -546,6 +549,7 @@ pub unsafe extern "C" fn ciplink_set_connection_callback(
             Driver::Cip(_) => return Err(FfiError::Unsupported("set_connection_callback")),
             Driver::Modbus(d) => d.set_connection_callback(callback),
             Driver::S7Plus(d) => d.set_connection_callback(callback),
+            Driver::S7(d) => d.set_connection_callback(callback),
         }
         Ok(())
     })
@@ -571,6 +575,7 @@ pub unsafe extern "C" fn ciplink_connection_state(
         Driver::Cip(_) => ConnectionState::Closed,
         Driver::Modbus(d) => d.connection_state(),
         Driver::S7Plus(d) => d.connection_state(),
+        Driver::S7(d) => d.connection_state(),
     }))
     .unwrap_or(ConnectionState::Closed);
     match state {
@@ -606,6 +611,7 @@ pub unsafe extern "C" fn ciplink_stats(
             Driver::Cip(_) => return Err(FfiError::Unsupported("stats")),
             Driver::Modbus(d) => d.stats(),
             Driver::S7Plus(d) => d.stats(),
+            Driver::S7(d) => d.stats(),
         };
         put_string(out_json, to_json(&stats))
     })
@@ -625,6 +631,7 @@ pub unsafe extern "C" fn ciplink_reset_stats(handle: *const CiplinkDriver) -> Ci
             Driver::Cip(_) => return Err(FfiError::Unsupported("reset_stats")),
             Driver::Modbus(d) => d.reset_stats(),
             Driver::S7Plus(d) => d.reset_stats(),
+            Driver::S7(d) => d.reset_stats(),
         }
         Ok(())
     })

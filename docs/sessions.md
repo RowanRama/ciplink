@@ -59,7 +59,7 @@ flooded or whose callers would rather fail than wait:
 | `max_queue=100` | `"max_queue": 100` | `MaxQueue = 100` | `max_queue: Some(100)` |
 | `request_deadline=2.0` | `"request_deadline": 2.0` | `RequestDeadline = TimeSpan.FromSeconds(2)` | `request_deadline: Some(Duration::from_secs(2))` |
 
-Every driver with a session takes them: Logix, SLC, Modbus and S7comm-plus.
+Every driver with a session takes them: Logix, SLC, Modbus, classic S7 and S7comm-plus.
 
 ## Socket timeout
 
@@ -89,7 +89,7 @@ closes the connection, with no stats and no reconnect.
 Properties that do no I/O (`tags`, `data_types`, `name`, `info`, `socket_timeout`, `connection_size`, an S7
 driver's `tags_version`, the driver's text) read a copy the session thread updates after every request, so they
 answer at once even while a reconnect or a tag upload is in flight. They show the state as of the last finished
-request. This holds for every driver with a session (Logix, SLC, Modbus, S7comm-plus) in every binding. Setters
+request. This holds for every driver with a session (Logix, SLC, Modbus, classic S7, S7comm-plus) in every binding. Setters
 such as `socket_timeout = ...` wait for the request in flight, then show at once.
 
 ## Keep-alive

@@ -44,15 +44,15 @@ fn weekday(days: i64) -> u8 {
 }
 
 const DAY_NS: u64 = 86_400_000_000_000;
-const DATE_EPOCH_1990: i64 = 7305; // days from 1970-01-01 to 1990-01-01
+pub(crate) const DATE_EPOCH_1990: i64 = 7305; // days from 1970-01-01 to 1990-01-01
 
-fn fmt_date(days: i64) -> String {
+pub(crate) fn fmt_date(days: i64) -> String {
     let (y, m, d) = civil_from_days(days);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// `HH:MM:SS` and the fraction with `digits` digits of `ns`.
-fn fmt_time(ns_of_day: u64, digits: usize) -> String {
+pub(crate) fn fmt_time(ns_of_day: u64, digits: usize) -> String {
     let secs = ns_of_day / 1_000_000_000;
     let frac = ns_of_day % 1_000_000_000;
     let base = format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
@@ -67,7 +67,7 @@ fn fmt_datetime(ns_since_1970: i128, digits: usize) -> String {
 }
 
 /// Parses `HH:MM:SS[.fffffffff]` to ns of day.
-fn parse_time(s: &str) -> Option<u64> {
+pub(crate) fn parse_time(s: &str) -> Option<u64> {
     let (hms, frac) = match s.split_once('.') {
         Some((a, b)) => (a, b),
         None => (s, ""),
@@ -96,7 +96,7 @@ fn parse_time(s: &str) -> Option<u64> {
 }
 
 /// Parses `YYYY-MM-DD` to days since 1970-01-01.
-fn parse_date(s: &str) -> Option<i64> {
+pub(crate) fn parse_date(s: &str) -> Option<i64> {
     let mut it = s.split('-');
     let y: i64 = it.next()?.parse().ok()?;
     let m: u32 = it.next()?.parse().ok()?;
@@ -123,11 +123,11 @@ fn parse_datetime(s: &str) -> Option<i128> {
     Some(i128::from(days) * i128::from(DAY_NS) + i128::from(ns))
 }
 
-fn bcd(b: u8) -> u32 {
+pub(crate) fn bcd(b: u8) -> u32 {
     u32::from(b >> 4) * 10 + u32::from(b & 0x0F)
 }
 
-fn to_bcd(v: u32) -> u8 {
+pub(crate) fn to_bcd(v: u32) -> u8 {
     (((v / 10) % 10) << 4 | (v % 10)) as u8
 }
 
@@ -212,7 +212,7 @@ pub(crate) fn generic(v: &WireValue) -> Value {
     }
 }
 
-fn latin1(bytes: &[u8]) -> String {
+pub(crate) fn latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| char::from(b)).collect()
 }
 
@@ -245,13 +245,23 @@ fn s7_wstring(items: &[Scalar]) -> Option<String> {
     Some(String::from_utf16_lossy(chars))
 }
 
-fn s5time_ms(w: u16) -> i32 {
+pub(crate) fn s5time_ms(w: u16) -> i32 {
     let base = [10, 100, 1000, 10_000][usize::from((w >> 12) & 3)];
     let digits = bcd((w >> 8) as u8 & 0x0F) * 100 + bcd(w as u8);
     (digits * base) as i32
 }
 
-fn dt_string(b: &[u8]) -> Option<String> {
+/// The S5TIME word of `ms` milliseconds (the finest time base that holds it), None outside 0 to 9990 s.
+pub(crate) fn s5time_word(ms: i64) -> Option<u16> {
+    let (base, unit) = [(0u16, 10i64), (1, 100), (2, 1000), (3, 10_000)]
+        .into_iter()
+        .find(|(_, unit)| ms >= 0 && ms <= 999 * unit)?;
+    let n = (ms / unit) as u32;
+    let digits = u16::from(to_bcd(n / 100)) << 8 | u16::from(to_bcd(n % 100));
+    Some(base << 12 | digits)
+}
+
+pub(crate) fn dt_string(b: &[u8]) -> Option<String> {
     if b.len() != 8 {
         return None;
     }
@@ -265,7 +275,7 @@ fn dt_string(b: &[u8]) -> Option<String> {
     Some(format!("{}T{}", fmt_date(days), fmt_time(ns, 3)))
 }
 
-fn dtl_string(b: &[u8]) -> Option<String> {
+pub(crate) fn dtl_string(b: &[u8]) -> Option<String> {
     if b.len() < 12 {
         return None;
     }
@@ -589,21 +599,21 @@ fn decode_packed(
 
 // ------------------------------------------------------------------------------------------------ encode
 
-fn bad_value(name: &str, value: &Value, why: &str) -> TagError {
+pub(crate) fn bad_value(name: &str, value: &Value, why: &str) -> TagError {
     TagError::new(
         format!("Cannot write {} to {name}: {why}", value.py_repr()),
         ErrorKind::BadValue,
     )
 }
 
-fn int_in<T: TryFrom<i128>>(name: &str, value: &Value) -> Result<T, TagError> {
+pub(crate) fn int_in<T: TryFrom<i128>>(name: &str, value: &Value) -> Result<T, TagError> {
     value
         .as_i128()
         .and_then(|v| T::try_from(v).ok())
         .ok_or_else(|| bad_value(name, value, "not an integer in range"))
 }
 
-fn text<'a>(name: &str, value: &'a Value) -> Result<&'a str, TagError> {
+pub(crate) fn text<'a>(name: &str, value: &'a Value) -> Result<&'a str, TagError> {
     match value {
         Value::String(s) => Ok(s),
         _ => Err(bad_value(name, value, "expected a string")),
@@ -649,16 +659,9 @@ fn encode_scalar(name: &str, code: u8, value: &Value) -> Result<Scalar, TagError
                 _ => return Err(bad("expected one UTF-16 character")),
             }
         }
-        sdt::S5TIME => {
-            let ms: i64 = int_in(name, value)?;
-            let (base, unit) = [(0u16, 10i64), (1, 100), (2, 1000), (3, 10_000)]
-                .into_iter()
-                .find(|(_, unit)| ms >= 0 && ms <= 999 * unit)
-                .ok_or_else(|| bad("S5TIME holds 0 to 9990 s"))?;
-            let n = (ms / unit) as u32;
-            let digits = u16::from(to_bcd(n / 100)) << 8 | u16::from(to_bcd(n % 100));
-            Scalar::Word(base << 12 | digits)
-        }
+        sdt::S5TIME => Scalar::Word(
+            s5time_word(int_in(name, value)?).ok_or_else(|| bad("S5TIME holds 0 to 9990 s"))?,
+        ),
         sdt::DATE => {
             let days = parse_date(text(name, value)?).ok_or_else(|| bad("expected YYYY-MM-DD"))?;
             Scalar::UInt(
@@ -689,7 +692,7 @@ fn encode_scalar(name: &str, code: u8, value: &Value) -> Result<Scalar, TagError
     })
 }
 
-fn dt_bytes(name: &str, value: &Value) -> Result<Vec<u8>, TagError> {
+pub(crate) fn dt_bytes(name: &str, value: &Value) -> Result<Vec<u8>, TagError> {
     let bad = |why: &str| bad_value(name, value, why);
     let ns = parse_datetime(text(name, value)?)
         .ok_or_else(|| bad("expected an ISO 8601 date and time"))?;
@@ -713,7 +716,7 @@ fn dt_bytes(name: &str, value: &Value) -> Result<Vec<u8>, TagError> {
     ])
 }
 
-fn dtl_bytes(name: &str, value: &Value) -> Result<Vec<u8>, TagError> {
+pub(crate) fn dtl_bytes(name: &str, value: &Value) -> Result<Vec<u8>, TagError> {
     let bad = |why: &str| bad_value(name, value, why);
     let ns = parse_datetime(text(name, value)?)
         .ok_or_else(|| bad("expected an ISO 8601 date and time"))?;

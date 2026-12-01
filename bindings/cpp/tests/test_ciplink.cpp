@@ -100,6 +100,7 @@ using ciplink::Value;
 }  // namespace
 
 #include "s7plus_tests.inc"
+#include "s7_tests.inc"
 
 int main(int argc, char** argv) {
     if (argc < 3) {
@@ -969,6 +970,7 @@ int main(int argc, char** argv) {
         });
     }
     run_s7plus_tests();
+    run_s7_tests();
 
     std::cout << checks << " checks, " << failures << " failures\n";
     return failures == 0 ? 0 : 1;

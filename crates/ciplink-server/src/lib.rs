@@ -15,6 +15,7 @@ pub mod modbus;
 pub mod planner;
 pub mod plc;
 pub mod rules;
+pub mod s7_plc;
 pub mod s7plus_plc;
 pub mod server;
 pub mod service;
@@ -44,6 +45,7 @@ pub fn real_plc(cfg: &config::PlcConfig) -> Result<Box<dyn plc::Plc>, String> {
     match cfg.protocol.as_str() {
         "modbus" => Ok(Box::new(modbus::ModbusPlc::new(cfg)?)),
         "s7plus" => Ok(Box::new(s7plus_plc::S7PlusPlc::new(cfg)?)),
+        "s7" => Ok(Box::new(s7_plc::S7Plc::new(cfg)?)),
         _ => Ok(Box::new(plc::LogixPlc::new(cfg)?)),
     }
 }
