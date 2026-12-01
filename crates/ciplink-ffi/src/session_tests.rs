@@ -554,6 +554,32 @@ fn slc_subscriptions_and_async_reads_work() {
     unsafe { ciplink_subscription_free(sub) };
 }
 
+#[test]
+fn a_subscription_read_that_times_out_delivers_the_comm_kind() {
+    let (sim, server) = serve("example_controller.json");
+    let d = open(
+        ciplink_logix_new,
+        &server,
+        r#"{"socket_timeout": 0.3, "reconnect_min": 0.02, "reconnect_max": 0.1}"#,
+    );
+    let seen = Seen::default();
+    let (st, sub) = subscribe(&d, &["dint1"], r#"{"interval": 0.02}"#, &seen);
+    assert_eq!(st, CiplinkStatus::Ok, "{}", thread_error());
+    assert!(seen.wait_for(|s| !s.is_empty()));
+    sim.inject(Fault::DropReplies(1));
+    assert!(seen.wait_for(|s| s.iter().any(|(_, t)| t.contains("\"comm\":\""))));
+    let failed: Json = seen
+        .texts()
+        .iter()
+        .map(|t| serde_json::from_str::<Json>(t).unwrap())
+        .find(|j| j[0]["error"].is_object())
+        .unwrap();
+    assert_eq!(failed[0]["error"]["kind"], "comm", "{failed}");
+    assert_eq!(failed[0]["error"]["comm"], "timeout", "{failed}");
+    // SAFETY: a live subscription, freed once.
+    unsafe { ciplink_subscription_free(sub) };
+}
+
 // ------------------------------------------------------------------------------------------------ stats
 
 fn stats(d: &Driver) -> Json {

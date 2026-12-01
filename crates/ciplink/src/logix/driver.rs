@@ -133,19 +133,28 @@ pub struct PlcInfo {
 /// `serial`, `product_name`, see [`ModuleIdentity`]), `keyswitch`, `name`, `programs` (`{name: {"instance_id",
 /// "routines"}}`), `tasks` (`{name: {"instance_id"}}`) and `modules` (`{name: {"slots": {slot: {"types"}}, "types"
 /// or "__UNKNOWN__": [...]}}`), in that order, each only when known.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct ControllerInfo {
     /// The Identity Object attributes.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub identity: Option<ModuleIdentity>,
     /// Keyswitch position decoded from the identity's status word, e.g. `"REMOTE RUN"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub keyswitch: Option<String>,
     /// The program name (`get_plc_name`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Programs by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub programs: Option<IndexMap<String, ProgramInfo>>,
     /// Task instance ids by task name.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::logix::types::some_tasks_json"
+    )]
     pub tasks: Option<IndexMap<String, u32>>,
     /// I/O modules by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub modules: Option<IndexMap<String, ModuleInfo>>,
 }
 
@@ -187,47 +196,6 @@ impl ControllerInfo {
         self.programs = Some(scope.programs);
         self.tasks = Some(scope.tasks);
         self.modules = Some(scope.modules);
-    }
-}
-
-impl serde::Serialize for ControllerInfo {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        struct Tasks<'a>(&'a IndexMap<String, u32>);
-        impl serde::Serialize for Tasks<'_> {
-            fn serialize<S: serde::Serializer>(
-                &self,
-                s: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
-                crate::logix::types::tasks_json(self.0, s)
-            }
-        }
-        let mut m = s.serialize_map(None)?;
-        if let Some(id) = &self.identity {
-            m.serialize_entry("vendor", &id.vendor)?;
-            m.serialize_entry("product_type", &id.product_type)?;
-            m.serialize_entry("product_code", &id.product_code)?;
-            m.serialize_entry("revision", &id.revision)?;
-            m.serialize_entry("status", &Value::Bytes(id.status.to_vec()))?;
-            m.serialize_entry("serial", &id.serial)?;
-            m.serialize_entry("product_name", &id.product_name)?;
-        }
-        if let Some(k) = &self.keyswitch {
-            m.serialize_entry("keyswitch", k)?;
-        }
-        if let Some(name) = &self.name {
-            m.serialize_entry("name", name)?;
-        }
-        if let Some(programs) = &self.programs {
-            m.serialize_entry("programs", programs)?;
-        }
-        if let Some(tasks) = &self.tasks {
-            m.serialize_entry("tasks", &Tasks(tasks))?;
-        }
-        if let Some(modules) = &self.modules {
-            m.serialize_entry("modules", modules)?;
-        }
-        m.end()
     }
 }
 
@@ -1068,7 +1036,7 @@ pub fn format_plc_time_utc(microseconds: u64) -> String {
 /// [`SessionOptions`]); one from [`with_connector`](Self::with_connector) does neither.
 ///
 /// [`connected`](Self::connected) and [`connection_state`](Self::connection_state) never wait. The accessors of
-/// the driver's state ([`tags`](Self::tags), [`info_py`](Self::info_py), [`connection_size`](Self::connection_size),
+/// the driver's state ([`tags`](Self::tags), [`info`](Self::info), [`connection_size`](Self::connection_size),
 /// ...) wait for the request in flight, a background reconnect included.
 pub struct LogixDriver {
     pub(crate) session: Session<Logix>,
@@ -1415,7 +1383,7 @@ impl LogixDriver {
         crate::cip::CipDriver::discover(broadcast)
     }
 
-    /// Reads the controller's identity and keyswitch position and stores them in [`info`](Self::info_py).
+    /// Reads the controller's identity and keyswitch position and stores them in [`info`](Self::info).
     pub fn get_plc_info(&self) -> Result<PlcInfo> {
         self.run(Logix::plc_info)
     }

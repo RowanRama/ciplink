@@ -23,10 +23,9 @@ use ciplink::logix::descriptions::DEFAULT_LANGUAGE;
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
 use ciplink::logix::trend::{Trend, TrendOptions};
-use ciplink::logix::types::WithProbes;
 use ciplink::slc::driver::SlcDriver;
 use ciplink::transport::{Connector, Transport, tcp_connector};
-use ciplink::{Error, Value};
+use ciplink::{CommKind, Error, Value};
 use defs::DefsCache;
 use indexmap::IndexMap;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -60,11 +59,11 @@ fn make_py_err(py: Python<'_>, err: &Error) -> PyResult<PyErr> {
             kind: Some(kind),
             status,
             ext,
-        } => tag_error(py, message, kind.as_str(), *status, *ext)?.unbind(),
+        } => tag_error(py, message, kind.as_str(), *status, *ext, None)?.unbind(),
         Error::Request {
             message,
             kind: Some(kind),
-        } => tag_error(py, message, kind.as_str(), None, None)?.unbind(),
+        } => tag_error(py, message, kind.as_str(), None, None, None)?.unbind(),
         other => PyString::new(py, &other.to_string()).into_any().unbind(),
     };
     let instance = module.getattr(class)?.call1((message,))?;
@@ -173,8 +172,15 @@ fn tag_error<'py>(
     kind: &str,
     status: Option<u8>,
     ext: Option<u16>,
+    comm: Option<CommKind>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    cached(py, &TAG_ERROR_CLASS, "ciplink.tag", "TagError")?.call1((message, kind, status, ext))
+    cached(py, &TAG_ERROR_CLASS, "ciplink.tag", "TagError")?.call1((
+        message,
+        kind,
+        status,
+        ext,
+        comm.map(CommKind::as_str),
+    ))
 }
 
 /// A `ciplink.tag.Tag`, built with `tuple.__new__` (a C call) instead of the NamedTuple's Python `__new__`.
@@ -203,7 +209,7 @@ fn tag_result_as<'py>(
         (None, _) => py.None().into_bound(py),
     };
     let error = match &result.error {
-        Some(e) => tag_error(py, &e.message, e.kind.as_str(), e.status, e.ext)?,
+        Some(e) => tag_error(py, &e.message, e.kind.as_str(), e.status, e.ext, e.comm)?,
         None => py.None().into_bound(py),
     };
     let items = PyTuple::new(
@@ -1673,15 +1679,12 @@ impl PyLogixDriver {
         py.detach(|| self.inner.check_tag_table()).py()
     }
 
-    fn get_tag_info<'py>(&self, py: Python<'py>, tag_name: &str) -> PyResult<Bound<'py, PyAny>> {
+    /// Resolves (and lazily loads) a tag or member; the wrapper reads the result from `tags`. Raises the core's
+    /// error.
+    fn get_tag_info(&self, py: Python<'_>, tag_name: &str) -> PyResult<()> {
         sync_log_level(py);
-        let (info, probes) = py
-            .detach(|| {
-                let info = self.inner.get_tag_info(tag_name)?;
-                Ok((info, self.inner.aoi_probes()))
-            })
-            .py()?;
-        Ok(pythonize::pythonize(py, &WithProbes::new(&info, &probes))?)
+        py.detach(|| self.inner.get_tag_info(tag_name).map(drop))
+            .py()
     }
 
     /// The reference driver's `tags`: {name: tag dict}, type classes included, kept until the definitions

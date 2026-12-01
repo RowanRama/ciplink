@@ -431,10 +431,11 @@ impl Rust {
                 .collect();
             json!({ "list": items })
         });
+        let defs = d.definitions();
         json!({
             "connected": d.connected(),
-            "tags": tagged(&WithProbes::new(&d.tags(), &d.aoi_probes())),
-            "data_types": tagged(&WithProbes::new(&d.data_types(), &d.aoi_probes())),
+            "tags": tagged(&WithProbes::new(&defs.tags, &defs.probes)),
+            "data_types": tagged(&WithProbes::new(&defs.data_types, &defs.probes)),
             "info": info_json(&d.info()),
             "version": version,
             "use_ids": d.use_instance_ids(),

@@ -9,7 +9,7 @@
 use super::*;
 use ciplink_core::session::{
     Canceller, ConnectionCallback, ConnectionEvent, ConnectionState, Handle, SessionOptions,
-    SessionStats, SubscribeOptions, Subscription,
+    SubscribeOptions, Subscription,
 };
 use std::sync::{Arc, Condvar};
 use std::time::Instant;
@@ -185,7 +185,7 @@ fn submit(
     let user = User(user);
     pending.on_complete(move |result| {
         let (status, text) = match result {
-            Ok(results) => (CiplinkStatus::Ok, results_json(&results)),
+            Ok(results) => (CiplinkStatus::Ok, to_json(&results)),
             Err(e) => status_of(&FfiError::Core(e)),
         };
         let c = c_text(&text);
@@ -422,7 +422,7 @@ pub unsafe extern "C" fn ciplink_subscribe(
         if let Some(on_changes) = on_changes {
             let user = User(user);
             subscription.on_changes(move |changes| {
-                let c = c_text(&results_json(&changes.results));
+                let c = c_text(&to_json(&changes.results));
                 // SAFETY: the caller passes a callback taking `user` and a string valid during the call.
                 unsafe { on_changes(user.ptr(), c.as_ptr()) };
             });
@@ -481,7 +481,7 @@ pub unsafe extern "C" fn ciplink_subscription_next(
                 out_json,
                 format!(
                     "{{\"results\":{},\"dropped\":{}}}",
-                    results_json(&c.results),
+                    to_json(&c.results),
                     c.dropped
                 ),
             ),
@@ -513,10 +513,6 @@ pub unsafe extern "C" fn ciplink_subscription_free(subscription: *mut CiplinkSub
 
 // ------------------------------------------------------------------------------------------------ connection state
 
-fn event_json(event: &ConnectionEvent) -> String {
-    to_json(event)
-}
-
 /// Sets the callback told of connection changes (see [`CiplinkConnectionCallback`]), or removes it with a NULL
 /// `callback`. Once this returns the old callback is not running and will not be called again (unless this is
 /// called from the callback thread), so its `user` can be freed. Unsupported for a plain CIP driver.
@@ -539,7 +535,7 @@ pub unsafe extern "C" fn ciplink_set_connection_callback(
         let callback = callback.map(|f| {
             let user = User(user);
             Box::new(move |event: &ConnectionEvent| {
-                let c = c_text(&event_json(event));
+                let c = c_text(&to_json(event));
                 // SAFETY: the caller passes a callback taking `user` and a string valid during the call.
                 unsafe { f(user.ptr(), c.as_ptr()) };
             }) as ConnectionCallback
@@ -584,11 +580,6 @@ pub unsafe extern "C" fn ciplink_connection_state(
     }
 }
 
-/// The JSON of [`ciplink_stats`].
-pub(crate) fn stats_json(s: &SessionStats) -> String {
-    to_json(s)
-}
-
 /// The driver's connection diagnostics as a JSON object; never waits for I/O. Keys: `state` (`"closed"`,
 /// `"connected"`, `"reconnecting"`), `state_seconds` (time in that state), `requests` and `replies` (frames
 /// sent and received), `errors` (requests that failed as a whole; a Modbus request that failed on the wire comes
@@ -616,7 +607,7 @@ pub unsafe extern "C" fn ciplink_stats(
             Driver::Modbus(d) => d.stats(),
             Driver::S7Plus(d) => d.stats(),
         };
-        put_string(out_json, stats_json(&stats))
+        put_string(out_json, to_json(&stats))
     })
 }
 

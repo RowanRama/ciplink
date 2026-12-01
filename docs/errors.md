@@ -60,10 +60,13 @@ A communication failure also says what failed, so code can react without parsing
 | `other` | not classified |
 
 It is on the failed call's error in Python (`CommError.comm_kind`) and Rust (`Error::Comm { kind, .. }`,
-`error.comm_kind()`), and on a tag error of kind `comm` when the driver knows it: Rust `TagError::comm`, the `comm`
-key of a C tag result's `error` object, C++ `TagError::comm`, C# `Tag.CommKind`. Connection events carry the kind of
-the failure that lost the link: the `comm` key of the C event JSON, C++ `ConnectionEvent::comm`, C#
-`ConnectionEventArgs.CommKind`. The messages are unchanged.
+`error.comm_kind()`), and on a tag error of kind `comm` when the driver knows it: Python `TagError.comm`, Rust
+`TagError::comm`, the `comm` key of a C tag result's `error` object, C++ `TagError::comm`, C# `Tag.CommKind`.
+Connection events carry the kind of the failure that lost the link: Python `ConnectionEvent.comm`, the `comm` key of
+the C event JSON, C++ `ConnectionEvent::comm`, C# `ConnectionEventArgs.CommKind`. The messages are unchanged.
+
+In C, C++ and C# only tag errors and connection events carry the kind: a call that fails (`CIPLINK_STATUS_COMM`,
+`ciplink::Error`, `CiplinkException`) reports its message and status only.
 
 In C, `ciplink_last_error(handle)` returns the message of the handle's latest failure, and `ciplink_last_error(NULL)`
 the calling thread's latest failure (use it after a constructor, a handle-less call, or with a handle shared by
