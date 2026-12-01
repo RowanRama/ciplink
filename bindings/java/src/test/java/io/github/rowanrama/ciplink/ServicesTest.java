@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 
 /** The adapter, the tag server and controller-side trends. */
@@ -68,9 +69,17 @@ class ServicesTest {
     @Test
     void stopWakesAWaitingThreadAndLaterCallsThrow() throws Exception {
         try (Adapter adapter = station()) {
-            CompletableFuture<Object> waiting = CompletableFuture.supplyAsync(() -> adapter.nextEvent(null));
+            AtomicBoolean entering = new AtomicBoolean();
+            CompletableFuture<Object> waiting = CompletableFuture.supplyAsync(() -> {
+                entering.set(true);
+                return adapter.nextEvent(null); // waits until an event or the stop
+            });
+            Sim.waitFor(entering::get, "the waiting thread");
             adapter.stop();
-            assertNull(waiting.get(10, TimeUnit.SECONDS));
+            // woken with no event; or, if the stop won the race into the library, refused like any later call
+            Object woken = waiting.handle((event, error) -> error == null ? event : error.getCause())
+                .get(10, TimeUnit.SECONDS);
+            assertTrue(woken == null || woken instanceof InvalidArgumentException, String.valueOf(woken));
             assertThrows(InvalidArgumentException.class, () -> adapter.input(100));
             adapter.stop(); // twice is fine
         }
