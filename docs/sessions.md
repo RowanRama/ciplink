@@ -29,8 +29,9 @@ change, the tag list uploaded before is kept, so a reconnect uploads nothing.
   first.
 - Connection events tell you what happens: `connected` (opened, or reconnected), `disconnected` with the error,
   and `reconnecting` with the attempt number, the wait before it and the error that keeps the link down (the loss
-  for attempt 1, then the previous attempt's failure, e.g. `reconnect refused by the target`). A failed `open()`
-  and `close()` send none.
+  for attempt 1, then the previous attempt's failure, e.g. `reconnect refused by the target`), each error with its
+  [comm kind](errors.md#communication-failure-kinds) (`e.comm` in Python). A failed `open()` and `close()` send
+  none.
 - `connection_state` is closed, connected or reconnecting, and never waits. `stats()` adds the counters: requests,
   replies, errors, timeouts, reconnects and their last cause, round trips and the queue. See
   [Connection diagnostics](diagnostics.md).
