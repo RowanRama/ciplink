@@ -14,8 +14,8 @@ pub struct PlcConfig {
     pub name: String,
     /// A ciplink path, e.g. `"10.0.0.5"` or `"10.0.0.5/1/3"`.
     pub path: String,
-    /// The driver: `"logix"` (the default), `"modbus"` (Modbus TCP or RTU) or `"s7plus"` (Siemens S7-1500 /
-    /// S7-1200 over TLS).
+    /// The driver: `"logix"` (the default), `"modbus"` (Modbus TCP or RTU), `"s7plus"` (Siemens S7-1500 /
+    /// S7-1200 over TLS) or `"s7"` (classic S7comm: S7-300 / S7-400, S7-1200 / S7-1500 with PUT/GET).
     pub protocol: String,
     /// `"s7plus"`: the SHA-256 fingerprint of the PLC certificate to require; None accepts any.
     pub tls_fingerprint: Option<String>,
@@ -35,6 +35,8 @@ pub struct PlcConfig {
     pub map_file: Option<PathBuf>,
     /// `[plc.X.modbus]`: Modbus driver options.
     pub modbus: Map<String, Json>,
+    /// `[plc.X.s7]`: classic S7 driver options and its `tags` table (name = address).
+    pub s7: Map<String, Json>,
 }
 
 /// One `[token.NAME]` table.
@@ -204,6 +206,7 @@ const PLC_KEYS: &[&str] = &[
     "tags",
     "map_file",
     "modbus",
+    "s7",
 ];
 const TOKEN_KEYS: &[&str] = &["secret", "write"];
 
@@ -331,9 +334,9 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
             .get("protocol")
             .and_then(Json::as_str)
             .unwrap_or("logix");
-        if !matches!(protocol, "logix" | "modbus" | "s7plus") {
+        if !matches!(protocol, "logix" | "modbus" | "s7plus" | "s7") {
             return Err(format!(
-                "{where_}.protocol must be \"logix\", \"modbus\" or \"s7plus\", not {protocol:?}"
+                "{where_}.protocol must be \"logix\", \"modbus\", \"s7plus\" or \"s7\", not {protocol:?}"
             ));
         }
         let cfg = PlcConfig {
@@ -352,6 +355,7 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
             tags: object(plc.get("tags"), &format!("{where_}.tags"))?,
             map_file: resolve(plc.get("map_file")),
             modbus: object(plc.get("modbus"), &format!("{where_}.modbus"))?,
+            s7: object(plc.get("s7"), &format!("{where_}.s7"))?,
         };
         if cfg.protocol == "modbus" && cfg.map_file.is_none() {
             return Err(format!("{where_} needs a map_file (protocol = \"modbus\")"));
