@@ -198,6 +198,7 @@ impl axum::serve::Listener for TlsListener {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_built(
     shared: Arc<Shared>,
     tx: mpsc::UnboundedSender<Msg>,
