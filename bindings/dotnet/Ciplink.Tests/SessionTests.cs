@@ -124,6 +124,107 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public async Task Cancelling_a_queued_write_takes_it_back_and_a_read_in_flight_finishes()
+    {
+        using var plc = OpenPlc();
+        long before = (long)plc.Read("dint_ary[6]").Value!;
+        // a long hold, so queueing and cancelling the write fits in it even on a slow machine (JIT on first use)
+        await WithDelay(2000, async () =>
+        {
+            long sent = _sim.Requests();
+            Task<IReadOnlyList<Tag>> read = plc.ReadAsync(new[] { "dint1" });
+            WaitFor(() => _sim.Requests() > sent, "the read to reach the simulator");
+            // the read is in flight (held by the delay), so the write waits in the queue behind it
+            using var cts = new CancellationTokenSource();
+            Task<IReadOnlyList<Tag>> write = plc.WriteAsync(new (string, object?)[] { ("dint_ary[6]", before + 1) }, cts.Token);
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write);
+            Assert.True((await read.WaitAsync(Long))[0].IsOk);
+        });
+        Assert.Equal(before, (long)plc.Read("dint_ary[6]").Value!);
+    }
+
+    [Fact]
+    public void The_library_has_the_wrapper_abi_and_a_mismatch_says_so()
+    {
+        Assert.Equal(Library.WrapperAbiVersion, Library.AbiVersion);
+        string header = File.ReadAllText(Path.Combine(_sim.RepoPath, "crates", "ciplink-ffi", "include", "ciplink.h"));
+        Assert.Contains($"#define CIPLINK_ABI_VERSION {Library.WrapperAbiVersion}", header);
+        Library.EnsureAbi();
+        var e = Assert.Throws<CiplinkException>(() => Library.CheckAbi(Library.WrapperAbiVersion + 1, Library.WrapperAbiVersion));
+        Assert.Equal(CiplinkStatus.Unsupported, e.Status);
+        Assert.Equal($"ciplink.dll ABI {Library.WrapperAbiVersion + 1}, wrapper expects {Library.WrapperAbiVersion}", e.Message);
+    }
+
+    [Fact]
+    public void A_pull_subscription_gives_batches_until_the_driver_closes()
+    {
+        var plc = OpenPlc();
+        using PullSubscription sub = plc.SubscribePull(new[] { "dint_ary[4]", "int1" }, TimeSpan.FromMilliseconds(20));
+        SubscriptionBatch first = sub.Next(Long)!;
+        Assert.Equal(new[] { "dint_ary[4]", "int1" }, first.Tags.Select(t => t.Name));
+        Assert.Equal(0, first.Dropped);
+        long before = (long)first.Tags[0].Value!;
+        Assert.Null(sub.Next(TimeSpan.Zero));
+        plc.Write("dint_ary[4]", before + 1);
+        WaitFor(() => sub.Next(Long) is { } b && b.Tags.Any(t => t.Name == "dint_ary[4]" && (long)t.Value! == before + 1),
+            "the written value");
+        plc.Write("dint_ary[4]", before);
+        plc.Dispose();
+        var e = Assert.Throws<CiplinkException>(() =>
+        {
+            while (sub.Next(Timeout.InfiniteTimeSpan) is not null)
+            {
+            }
+        });
+        Assert.Equal(CiplinkStatus.Comm, e.Status);
+        sub.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => sub.Next(TimeSpan.Zero));
+    }
+
+    [Fact]
+    public async Task Disposing_a_pull_subscription_ends_a_Next_waiting_forever()
+    {
+        using var plc = OpenPlc();
+        var sub = plc.SubscribePull(new[] { "dint_ary[4]" }, TimeSpan.FromMilliseconds(20));
+        Assert.NotNull(sub.Next(Long));
+        Task<SubscriptionBatch?> waiting = Task.Run(() => sub.Next(Timeout.InfiniteTimeSpan));
+        sub.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => waiting.WaitAsync(Long));
+    }
+
+    [Fact]
+    public void The_log_callback_gets_the_hex_dump_until_removed()
+    {
+        var lines = new ConcurrentQueue<string>();
+        Library.SetLogCallback((level, target, message) =>
+        {
+            if (level == CiplinkLogLevel.Debug && target == "ciplink::traffic")
+            {
+                lines.Enqueue(message);
+            }
+        }, CiplinkLogLevel.Debug);
+        try
+        {
+            using var plc = OpenPlc(new LogixOptions { HexDump = true });
+            Assert.True(plc.Read("dint1").IsOk);
+            WaitFor(() => lines.Any(l => l.Contains(_sim.LogixPath) && l.Contains(">>>")), "a hex dump line");
+        }
+        finally
+        {
+            Library.SetLogCallback(null);
+        }
+        int count = lines.Count;
+        using (var plc = OpenPlc(new LogixOptions { HexDump = true }))
+        {
+            Assert.True(plc.Read("dint1").IsOk);
+        }
+        Assert.Equal(count, lines.Count);
+        var e = Assert.Throws<CiplinkException>(() => Library.SetLogCallback((_, _, _) => { }, (CiplinkLogLevel)9));
+        Assert.Equal(CiplinkStatus.InvalidArgument, e.Status);
+    }
+
+    [Fact]
     public void Sync_callers_on_many_threads_share_one_driver()
     {
         using var plc = OpenPlc();

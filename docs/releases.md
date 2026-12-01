@@ -11,6 +11,25 @@
   Logix, SLC, Modbus and S7comm-plus) and `ciplink::Cip` (connection size, socket timeout, generic and raw
   messages, module identity, browsing; `CipDriver`, Logix and SLC). The calls are the same, but existing Rust code
   must add `use ciplink::prelude::*;` to bring them into scope. Python, C, C++ and C# are unchanged.
+- :sparkles: C: `ciplink_abi_version()` and `#define CIPLINK_ABI_VERSION` (now 1) in `ciplink.h`. The number goes up
+  by one with every breaking change of the C ABI; additions keep it. The C++ and C# wrappers check it on their first
+  constructor and fail with `ciplink.dll ABI N, wrapper expects M` on a mismatch. C++ `ciplink::abi_version()`, C#
+  `Library.AbiVersion` and `Library.WrapperAbiVersion`. See [Other languages](api.md#using-the-c-library).
+- :loud_sound: C, C++ and C# can see the library's log, the `hex_dump` frames included: C
+  `ciplink_set_log_callback(callback, user, level)` (a NULL callback turns it off), C++ `ciplink::set_log_callback`,
+  C# `Library.SetLogCallback`. See [Logging](logging.md) and
+  [Connection diagnostics](diagnostics.md#traffic-hex-dump).
+- :sparkles: pull subscriptions for languages without safe native callbacks (Go, Java through JNA): C
+  `ciplink_subscribe` with a NULL callback, then `ciplink_subscription_next(sub, timeout_ms, &json)` returns the next
+  batch `{"results": [...], "dropped": n}` or `CIPLINK_STATUS_TIMEOUT`. The buffer keeps one pending result per tag,
+  the latest; an older change replaced before it was taken is dropped and counted in the next batch's `dropped`
+  (Rust `Changes::dropped`, Python `Subscription.dropped`). Callback subscriptions are unchanged. C++
+  `subscribe_pull` and `Subscription::next`, C# `SubscribePull` and `PullSubscription.Next`. See [Other languages](api.md#async-calls-subscriptions-and-connection-events-c-and-c).
+- :sparkles: cancel a request still waiting in the driver's queue: it is never sent and completes with a comm error
+  of kind `cancelled`; a request already sent finishes normally. C `ciplink_request_cancel` (and the new status
+  `CIPLINK_STATUS_CANCELLED`), C++ `read_request` / `write_request` returning a `ciplink::Request` with `cancel()`,
+  C# the `CancellationToken` of `ReadAsync` / `WriteAsync` (it used to cancel the task only), Rust
+  `Handle::cancel` and `Handle::canceller`. See [Other languages](api.md#async-calls-subscriptions-and-connection-events-c-and-c).
 - :boom: Rust: the core no longer builds Python objects. `PyObj` and `LogixDriver::tags_py`, `data_types_py`,
   `tag_list_py`, `get_tag_info_py` and `info_py` are gone: the tag model (`TagDef`, `DataType`, `MemberInfo`,
   `TagDefinition`) implements serde, and `WithProbes::new(&defs.tags, &defs.probes)` (with

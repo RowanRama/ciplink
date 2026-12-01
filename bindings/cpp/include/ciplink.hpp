@@ -10,7 +10,8 @@
 //   auto pending = plc.read_async({"Counter"});        // std::future, waitable on any thread
 //   auto sub = plc.subscribe({"Counter"}, [](const std::vector<ciplink::Tag>& changed) { /* ... */ }, 0.5);
 //
-// Connection and argument failures throw ciplink::Error; per-tag failures are returned in Tag::error.
+// Connection and argument failures throw ciplink::Error; per-tag failures are returned in Tag::error. The first
+// constructor checks that the loaded library has this header's ABI version (CIPLINK_ABI_VERSION).
 // Callbacks (subscriptions, on_connection) run on the driver's callback thread, one at a time: keep them short.
 // They may call the driver, but an exception thrown from one is swallowed (it must not cross the C ABI).
 // Values follow the C ABI's JSON forms (see ciplink.h): integers are int64_t (uint64_t above INT64_MAX),
@@ -30,6 +31,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -66,6 +68,21 @@ inline void check(CiplinkStatus st) {
         // the thread's error is always the one of this call, even when a handle is shared by threads
         throw Error(st, take(ciplink_last_error(nullptr)));
     }
+}
+
+/// Throws ciplink::Error (Unsupported) unless the library's ABI version is the one this header was written for.
+inline void check_abi(uint32_t library, uint32_t expected = CIPLINK_ABI_VERSION) {
+    if (library != expected) {
+        throw Error(CIPLINK_STATUS_UNSUPPORTED, "ciplink.dll ABI " + std::to_string(library) + ", wrapper expects " +
+                                                    std::to_string(expected));
+    }
+}
+
+/// check_abi with the loaded library, once per process (again after a failure); called before the first call that
+/// makes a handle.
+inline void ensure_abi() {
+    static const bool checked = (check_abi(ciplink_abi_version()), true);
+    (void)checked;
 }
 
 }  // namespace detail
@@ -371,7 +388,7 @@ struct TagError {
     std::optional<int> status;
     std::optional<int> ext;
     /// The kind of a communication failure (kind "comm") when known: connect, refused, dns, timeout, lost,
-    /// not_connected, reconnecting, closed, tls, protocol, queue_full, deadline, internal or other.
+    /// not_connected, reconnecting, closed, tls, protocol, queue_full, deadline, cancelled, internal or other.
     std::optional<std::string> comm;
 };
 
@@ -524,12 +541,37 @@ struct SessionStats {
     }
 };
 
-/// A running subscription from Logix::subscribe or Slc::subscribe (movable, not copyable). Destroying it or close()
+/// One batch of a pull subscription (Subscription::next).
+struct Changes {
+    /// The tags that changed since the previous batch, in subscription order (every tag the first time).
+    std::vector<Tag> tags;
+    /// Changes dropped since the previous batch: a tag changed again before its change was taken, so only its
+    /// latest result is in `tags`.
+    uint64_t dropped = 0;
+};
+
+/// A running subscription from subscribe or subscribe_pull (movable, not copyable). Destroying it or close()
 /// unsubscribes; once that returns its function is not running and will not run again (unless it is done from the
 /// subscription's own callback).
 class Subscription {
 public:
     using Fn = std::function<void(const std::vector<Tag>&)>;
+
+    /// A subscription from subscribe_pull: the next batch of changes, waiting up to `timeout_ms` milliseconds (0
+    /// does not wait, a negative value waits forever); nullopt if nothing changed in time. Throws ciplink::Error
+    /// (Comm) once the subscription has ended (the driver was closed), and (InvalidArgument) for one with a
+    /// function. Holds one pending result per tag, the latest: see Changes::dropped.
+    std::optional<Changes> next(int64_t timeout_ms = -1) {
+        char* out = nullptr;
+        CiplinkStatus st = ciplink_subscription_next(handle_.get(), timeout_ms, &out);
+        if (st == CIPLINK_STATUS_TIMEOUT) return std::nullopt;
+        detail::check(st);
+        Value parsed = parse_json(detail::take(out));
+        Changes c;
+        for (auto& j : parsed["results"].as_array()) c.tags.push_back(Tag::from(j));
+        c.dropped = parsed["dropped"].as_uint();
+        return c;
+    }
 
     Subscription(Subscription&&) noexcept = default;
     Subscription& operator=(Subscription&& o) noexcept {
@@ -560,6 +602,35 @@ private:
     };
     std::unique_ptr<Fn> fn_;
     std::unique_ptr<CiplinkSubscription, Free> handle_;
+};
+
+/// A read or write queued by read_request or write_request (movable, not copyable): wait for it with get() or
+/// future(), or take it back with cancel() while it is still queued. Destroying it does not cancel it.
+class Request {
+public:
+    Request(Request&&) noexcept = default;
+    Request& operator=(Request&&) noexcept = default;
+
+    /// Cancels the request if it is still waiting in the driver's queue: it is never sent, and get() throws
+    /// ciplink::Error with CIPLINK_STATUS_CANCELLED. False if it is already in flight (it finishes normally: a
+    /// write may be written) or done.
+    bool cancel() { return ciplink_request_cancel(handle_.get()); }
+    /// Waits for the results; throws ciplink::Error as the future of read_async does.
+    std::vector<Tag> get() { return future_.get(); }
+    /// The future of the results (get() takes them once).
+    std::future<std::vector<Tag>>& future() { return future_; }
+    /// The raw handle.
+    CiplinkRequest* handle() const { return handle_.get(); }
+
+private:
+    friend class Driver;
+    Request(std::future<std::vector<Tag>> future, CiplinkRequest* raw) : future_(std::move(future)), handle_(raw) {}
+
+    struct Free {
+        void operator()(CiplinkRequest* p) const noexcept { ciplink_request_free(p); }
+    };
+    std::future<std::vector<Tag>> future_;
+    std::unique_ptr<CiplinkRequest, Free> handle_;
 };
 
 // ---------------------------------------------------------------------------------------------- drivers
@@ -737,6 +808,7 @@ public:
 protected:
     using New = CiplinkStatus (*)(const char*, const char*, CiplinkDriver**);
     Driver(New make, const std::string& path, const std::string& options_json) {
+        detail::ensure_abi();
         CiplinkDriver* raw = nullptr;
         detail::check(make(path.c_str(), options_json.empty() ? nullptr : options_json.c_str(), &raw));
         handle_.reset(raw);
@@ -798,22 +870,37 @@ protected:
         return future;
     }
 
-    std::future<std::vector<Tag>> read_async_(const std::vector<std::string>& tags) {
+    /// `out` (may be null) receives the request handle, for read_request_.
+    std::future<std::vector<Tag>> read_async_(const std::vector<std::string>& tags, CiplinkRequest** out = nullptr) {
         std::vector<const char*> ptrs;
         ptrs.reserve(tags.size());
         for (auto& t : tags) ptrs.push_back(t.c_str());
         return async_([&](CiplinkDone done, void* user) {
-            return ciplink_read_async(h(), ptrs.data(), ptrs.size(), done, user, nullptr);
+            return ciplink_read_async(h(), ptrs.data(), ptrs.size(), done, user, out);
         });
     }
 
-    std::future<std::vector<Tag>> write_async_(const std::vector<std::pair<std::string, Value>>& items) {
+    std::future<std::vector<Tag>> write_async_(const std::vector<std::pair<std::string, Value>>& items,
+                                               CiplinkRequest** out = nullptr) {
         std::string json = items_json(items);
         return async_([&](CiplinkDone done, void* user) {
-            return ciplink_write_async(h(), json.c_str(), done, user, nullptr);
+            return ciplink_write_async(h(), json.c_str(), done, user, out);
         });
     }
 
+    Request read_request_(const std::vector<std::string>& tags) {
+        CiplinkRequest* raw = nullptr;
+        auto future = read_async_(tags, &raw);
+        return Request(std::move(future), raw);
+    }
+
+    Request write_request_(const std::vector<std::pair<std::string, Value>>& items) {
+        CiplinkRequest* raw = nullptr;
+        auto future = write_async_(items, &raw);
+        return Request(std::move(future), raw);
+    }
+
+    /// An empty `f` makes a pull subscription (Subscription::next).
     Subscription subscribe_(const std::vector<std::string>& tags, Subscription::Fn f, double interval_s,
                             std::optional<double> deadband) {
         std::vector<const char*> ptrs;
@@ -821,13 +908,17 @@ protected:
         for (auto& t : tags) ptrs.push_back(t.c_str());
         std::string options = to_json(Value(Struct{{"interval", Value(interval_s)},
                                                    {"deadband", deadband ? Value(*deadband) : Value()}}));
-        auto fn = std::make_unique<Subscription::Fn>(std::move(f));
-        auto trampoline = [](void* user, const char* json) {
-            try {
-                (*static_cast<Subscription::Fn*>(user))(results(json));
-            } catch (...) {
-            }
-        };
+        std::unique_ptr<Subscription::Fn> fn;
+        CiplinkChanges trampoline = nullptr;
+        if (f) {
+            fn = std::make_unique<Subscription::Fn>(std::move(f));
+            trampoline = [](void* user, const char* json) {
+                try {
+                    (*static_cast<Subscription::Fn*>(user))(results(json));
+                } catch (...) {
+                }
+            };
+        }
         CiplinkSubscription* raw = nullptr;
         detail::check(ciplink_subscribe(h(), ptrs.data(), ptrs.size(), options.c_str(), trampoline, fn.get(), &raw));
         return Subscription(std::move(fn), raw);
@@ -978,12 +1069,20 @@ public:
     std::future<std::vector<Tag>> write_async(const std::vector<std::pair<std::string, Value>>& items) {
         return write_async_(items);
     }
+    /// read_async and write_async as a Request, which can also be cancelled while it is queued.
+    Request read_request(const std::vector<std::string>& tags) { return read_request_(tags); }
+    Request write_request(const std::vector<std::pair<std::string, Value>>& items) { return write_request_(items); }
     /// Reads `tags` every `interval_s` seconds (packed with the other reads) and calls `on_changes` on the driver's
     /// callback thread with the tags whose value or error changed (all of them the first time). With `deadband`,
     /// a numeric change smaller than it is not passed. A failed read is a change to Tag::error (kind "comm").
     Subscription subscribe(const std::vector<std::string>& tags, Subscription::Fn on_changes, double interval_s = 1.0,
                            std::optional<double> deadband = std::nullopt) {
         return subscribe_(tags, std::move(on_changes), interval_s, deadband);
+    }
+    /// subscribe without a function: take the changes with Subscription::next.
+    Subscription subscribe_pull(const std::vector<std::string>& tags, double interval_s = 1.0,
+                                std::optional<double> deadband = std::nullopt) {
+        return subscribe_(tags, nullptr, interval_s, deadband);
     }
 
     /// Starts a controller-side trend: the controller samples `tags` (atomic tags, members or elements of up to
@@ -1096,9 +1195,15 @@ public:
     std::future<std::vector<Tag>> write_async(const std::vector<std::pair<std::string, Value>>& items) {
         return write_async_(items);
     }
+    Request read_request(const std::vector<std::string>& addresses) { return read_request_(addresses); }
+    Request write_request(const std::vector<std::pair<std::string, Value>>& items) { return write_request_(items); }
     Subscription subscribe(const std::vector<std::string>& addresses, Subscription::Fn on_changes,
                            double interval_s = 1.0, std::optional<double> deadband = std::nullopt) {
         return subscribe_(addresses, std::move(on_changes), interval_s, deadband);
+    }
+    Subscription subscribe_pull(const std::vector<std::string>& addresses, double interval_s = 1.0,
+                                std::optional<double> deadband = std::nullopt) {
+        return subscribe_(addresses, nullptr, interval_s, deadband);
     }
 
     /// The processor type, e.g. "1747-L552", or null if unknown.
@@ -1143,9 +1248,16 @@ public:
     std::future<std::vector<Tag>> write_async(const std::vector<std::pair<std::string, Value>>& items) {
         return write_async_(items);
     }
+    Request read_request(const std::vector<std::string>& tags) { return read_request_(tags); }
+    Request write_request(const std::vector<std::pair<std::string, Value>>& items) { return write_request_(items); }
     Subscription subscribe(const std::vector<std::string>& tags, Subscription::Fn on_changes, double interval_s = 1.0,
                            std::optional<double> deadband = std::nullopt) {
         return subscribe_(tags, std::move(on_changes), interval_s, deadband);
+    }
+    /// subscribe without a function: take the changes with Subscription::next.
+    Subscription subscribe_pull(const std::vector<std::string>& tags, double interval_s = 1.0,
+                                std::optional<double> deadband = std::nullopt) {
+        return subscribe_(tags, nullptr, interval_s, deadband);
     }
 
     /// Read Device Identification (FC43 / MEI 14) of `unit` (nullopt: the path's unit): {"vendor_name",
@@ -1192,9 +1304,16 @@ public:
     std::future<std::vector<Tag>> write_async(const std::vector<std::pair<std::string, Value>>& items) {
         return write_async_(items);
     }
+    Request read_request(const std::vector<std::string>& tags) { return read_request_(tags); }
+    Request write_request(const std::vector<std::pair<std::string, Value>>& items) { return write_request_(items); }
     Subscription subscribe(const std::vector<std::string>& tags, Subscription::Fn on_changes, double interval_s = 1.0,
                            std::optional<double> deadband = std::nullopt) {
         return subscribe_(tags, std::move(on_changes), interval_s, deadband);
+    }
+    /// subscribe without a function: take the changes with Subscription::next.
+    Subscription subscribe_pull(const std::vector<std::string>& tags, double interval_s = 1.0,
+                                std::optional<double> deadband = std::nullopt) {
+        return subscribe_(tags, nullptr, interval_s, deadband);
     }
 
     /// Top-level tags (data blocks and I/Q/M PLC tags) by name: {name, type, kind, softdatatype, dims,
@@ -1238,6 +1357,7 @@ public:
 
 /// The ListIdentity reply of the device at `path`, or null if it refused.
 inline Value list_identity(const std::string& path) {
+    detail::ensure_abi();
     char* o = nullptr;
     detail::check(ciplink_list_identity(path.c_str(), &o));
     return parse_json(detail::take(o));
@@ -1245,6 +1365,7 @@ inline Value list_identity(const std::string& path) {
 
 /// Devices answering a ListIdentity broadcast (takes a few seconds).
 inline Value discover(const std::string& broadcast = "255.255.255.255") {
+    detail::ensure_abi();
     char* o = nullptr;
     detail::check(ciplink_discover(broadcast.c_str(), &o));
     return parse_json(detail::take(o));
@@ -1264,6 +1385,7 @@ public:
         Struct options{{"mock", Value(mock)}};
         if (host) options.emplace_back("host", Value(*host));
         if (port) options.emplace_back("port", Value(int64_t(*port)));
+        detail::ensure_abi();
         CiplinkServer* raw = nullptr;
         detail::check(ciplink_server_start(config_path.c_str(), to_json(Value(options)).c_str(), &raw));
         handle_.reset(raw);
@@ -1361,6 +1483,7 @@ struct AdapterOutput {
 class Adapter {
 public:
     explicit Adapter(const AdapterConfig& config) {
+        detail::ensure_abi();
         CiplinkAdapter* raw = nullptr;
         detail::check(ciplink_adapter_start(config.to_json().c_str(), &raw));
         handle_.reset(raw);
@@ -1441,6 +1564,44 @@ private:
 };
 
 inline std::string version() { return ciplink_version(); }
+
+/// The ABI version of the loaded library (CIPLINK_ABI_VERSION of the header it was built with). Every constructor
+/// checks it against this header's once and throws ciplink::Error (Unsupported) on a mismatch.
+inline uint32_t abi_version() { return ciplink_abi_version(); }
+
+/// A log record: its level, its target (the Rust module, e.g. "ciplink::session", or "ciplink::traffic" for the
+/// hex dump of the "hex_dump" option) and its message.
+using LogFn = std::function<void(CiplinkLogLevel level, const std::string& target, const std::string& message)>;
+
+/// Passes the library's log records at `level` or more severe to `f`, for the whole process (every driver); an
+/// empty `f` turns logging off. `f` runs on the library thread that logs, possibly on several threads at once and
+/// sometimes while the library holds a driver's lock, so it must be thread-safe; an exception it throws is dropped.
+/// It must not call into the library (neither set_log_callback nor a driver: that can deadlock); copy the record
+/// and hand it to another thread for anything more. Once this
+/// returns the old function is not running and is destroyed. Throws ciplink::Error (Unsupported) if another Rust
+/// logger runs in this process.
+inline void set_log_callback(LogFn f, CiplinkLogLevel level = CIPLINK_LOG_LEVEL_INFO) {
+    detail::ensure_abi();
+    static std::mutex lock;
+    static LogFn* current = nullptr;  // never destroyed at exit: a library thread may still log then
+    std::lock_guard<std::mutex> guard(lock);
+    if (!f) {
+        detail::check(ciplink_set_log_callback(nullptr, nullptr, 0));
+        delete current;
+        current = nullptr;
+        return;
+    }
+    auto fn = std::make_unique<LogFn>(std::move(f));
+    auto trampoline = [](void* user, CiplinkLogLevel lvl, const char* target, const char* message) {
+        try {
+            (*static_cast<LogFn*>(user))(lvl, target, message);
+        } catch (...) {
+        }
+    };
+    detail::check(ciplink_set_log_callback(trampoline, fn.get(), int32_t(level)));
+    delete current;  // no longer called
+    current = fn.release();
+}
 
 }  // namespace ciplink
 

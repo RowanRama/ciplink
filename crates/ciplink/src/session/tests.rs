@@ -1076,3 +1076,41 @@ fn a_request_past_its_deadline_fails_without_being_sent() {
     assert!(s.read(&["fresh"]).wait().is_ok(), "a fresh request runs");
     assert_eq!(fake.log(), ["read fresh"]);
 }
+
+#[test]
+fn a_queued_request_can_be_cancelled_and_one_in_flight_cannot() {
+    let fake = Fake::new();
+    let s = session(
+        &fake,
+        SessionOptions {
+            max_queue: Some(2),
+            ..SessionOptions::off()
+        },
+    );
+    let (release, held) = hold(&s);
+    assert!(!held.cancel(), "the held call is in flight");
+    let w = s.write(&[("w", Value::DInt(1))]);
+    let canceller = w.canceller();
+    assert!(canceller.cancel());
+    assert!(!w.cancel(), "already cancelled");
+    assert!(w.is_done());
+    assert_eq!(s.stats().queue_depth, 0);
+    // the cancelled write no longer takes a queue place
+    let r = s.read(&["a"]);
+    let (tx, rx) = channel();
+    let c = s.call(|_| Ok(1));
+    c.cancel();
+    c.on_complete(move |result| tx.send(result).unwrap());
+    release.send(()).unwrap();
+    held.wait().unwrap();
+    assert_eq!(
+        w.wait(),
+        Err(Error::comm(CommKind::Cancelled, "request cancelled"))
+    );
+    assert!(r.wait().is_ok());
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        Err(Error::comm(CommKind::Cancelled, "request cancelled"))
+    );
+    assert_eq!(fake.log(), ["read a"], "nothing cancelled was sent");
+}

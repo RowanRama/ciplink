@@ -336,18 +336,103 @@ public sealed class Subscription : IDisposable, IAsyncEnumerable<IReadOnlyList<T
     }
 }
 
-/// <summary>A read or write queued with the native library: its task, completed from the native callback.</summary>
+/// <summary>One batch of a <see cref="PullSubscription"/>.</summary>
+/// <param name="Tags">The tags that changed since the previous batch, in subscription order (every tag the first time).</param>
+/// <param name="Dropped">
+/// Changes dropped since the previous batch: a tag changed again before its change was taken, so only its latest
+/// result is in <paramref name="Tags"/>.
+/// </param>
+public sealed record SubscriptionBatch(IReadOnlyList<Tag> Tags, long Dropped);
+
+/// <summary>
+/// A subscription without callbacks, from <see cref="Driver.SubscribePull"/>: take its changes with
+/// <see cref="Next"/>. It holds one pending result per tag, the latest, so a slow caller always gets the current state
+/// of every tag and learns from <see cref="SubscriptionBatch.Dropped"/> how many changes it missed. Thread-safe.
+/// </summary>
+public sealed class PullSubscription : IDisposable
+{
+    // the longest single native wait, so a waiting Next sees Dispose soon
+    private const long SliceMs = 250;
+
+    private readonly SubscriptionHandle _handle;
+    private volatile bool _disposed;
+
+    internal PullSubscription(SubscriptionHandle handle, IReadOnlyList<string> tags)
+    {
+        _handle = handle;
+        Tags = tags;
+    }
+
+    /// <summary>The subscribed tags, in order.</summary>
+    public IReadOnlyList<string> Tags { get; }
+
+    /// <summary>
+    /// The next batch of changes, waiting up to <paramref name="timeout"/> for one (<see cref="TimeSpan.Zero"/> does
+    /// not wait, <see cref="Timeout.InfiniteTimeSpan"/> waits until a change, the end or <see cref="Dispose"/>); null if
+    /// nothing changed in time.
+    /// </summary>
+    /// <exception cref="CiplinkException">The subscription has ended: its driver was closed or disposed
+    /// (<see cref="CiplinkStatus.Comm"/>).</exception>
+    /// <exception cref="ObjectDisposedException">The subscription was disposed.</exception>
+    public SubscriptionBatch? Next(TimeSpan timeout)
+    {
+        bool forever = timeout == Timeout.InfiniteTimeSpan;
+        long total = forever ? 0 : (long)Math.Max(0, timeout.TotalMilliseconds);
+        var clock = Stopwatch.StartNew();
+        while (true)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            long left = forever ? SliceMs : Math.Max(0, total - clock.ElapsedMilliseconds);
+            // waits in slices so Dispose ends it; the SafeHandle keeps the native subscription alive during a slice
+            int status = Native.ciplink_subscription_next(_handle, Math.Min(left, SliceMs), out IntPtr json);
+            string? text = Native.TakeString(json);
+            if (status == (int)CiplinkStatus.Timeout)
+            {
+                if (forever || clock.ElapsedMilliseconds < total)
+                {
+                    continue;
+                }
+                return null;
+            }
+            Native.Check(status);
+            JsonNode node = JsonNode.Parse(text!)!;
+            return new SubscriptionBatch(Values.ParseTags(node["results"]!.ToJsonString()), (long)node["dropped"]!);
+        }
+    }
+
+    /// <summary>
+    /// Unsubscribes. Idempotent. A <see cref="Next"/> waiting on another thread throws
+    /// <see cref="ObjectDisposedException"/> within a quarter of a second.
+    /// </summary>
+    public void Dispose()
+    {
+        _disposed = true;
+        _handle.Dispose();
+    }
+}
+
+/// <summary>
+/// A read or write queued with the native library: its task, completed from the native callback, and its native
+/// request handle, which a cancelled token uses to take the request back while it is still queued.
+/// </summary>
 internal sealed class PendingRequest
 {
+    internal delegate int Submit(IntPtr user, out IntPtr request);
+
     private readonly TaskCompletionSource<IReadOnlyList<Tag>> _tcs =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object _lock = new();
     private CancellationTokenRegistration _registration;
+    // the native CiplinkRequest*, until done fires (then freed)
+    private IntPtr _request;
+    private bool _done;
 
     /// <summary>
     /// Queues a request: <paramref name="submit"/> gets the user data for the done callback and returns the native
-    /// status. Any failure to queue is a faulted task, as the thread-pool versions of ReadAsync/WriteAsync gave.
+    /// status and request handle. Any failure to queue is a faulted task, as the thread-pool versions of
+    /// ReadAsync/WriteAsync gave.
     /// </summary>
-    internal static Task<IReadOnlyList<Tag>> Start(Func<IntPtr, int> submit, CancellationToken cancellationToken)
+    internal static Task<IReadOnlyList<Tag>> Start(Submit submit, CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested)
         {
@@ -359,12 +444,12 @@ internal sealed class PendingRequest
         if (cancellationToken.CanBeCanceled)
         {
             pending._registration = cancellationToken.Register(
-                static (state, token) => ((TaskCompletionSource<IReadOnlyList<Tag>>)state!).TrySetCanceled(token),
-                pending._tcs);
+                static (state, token) => ((PendingRequest)state!).Cancel(token), pending);
         }
+        IntPtr request;
         try
         {
-            Native.Check(submit(GCHandle.ToIntPtr(handle)));
+            Native.Check(submit(GCHandle.ToIntPtr(handle), out request));
         }
         catch (Exception e)
         {
@@ -373,7 +458,36 @@ internal sealed class PendingRequest
             pending._registration.Dispose();
             return Task.FromException<IReadOnlyList<Tag>>(e);
         }
+        lock (pending._lock)
+        {
+            if (pending._done)
+            {
+                Native.ciplink_request_free(request);
+            }
+            else
+            {
+                pending._request = request;
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    // cancelled while it was being queued
+                    Native.ciplink_request_cancel(request);
+                }
+            }
+        }
         return pending._tcs.Task;
+    }
+
+    private void Cancel(CancellationToken token)
+    {
+        _tcs.TrySetCanceled(token);
+        lock (_lock)
+        {
+            if (_request != IntPtr.Zero)
+            {
+                // still queued: never sent, and done fires with Cancelled (the task is cancelled already)
+                Native.ciplink_request_cancel(_request);
+            }
+        }
     }
 
     [UnmanagedCallersOnly]
@@ -382,6 +496,12 @@ internal sealed class PendingRequest
         GCHandle handle = GCHandle.FromIntPtr(user);
         var pending = (PendingRequest)handle.Target!;
         handle.Free();
+        lock (pending._lock)
+        {
+            pending._done = true;
+            Native.ciplink_request_free(pending._request);
+            pending._request = IntPtr.Zero;
+        }
         try
         {
             string text = Marshal.PtrToStringUTF8(json) ?? "";

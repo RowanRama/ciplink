@@ -81,6 +81,8 @@ pub enum CommKind {
     QueueFull,
     /// The request waited longer than its deadline in the queue.
     Deadline,
+    /// The request was cancelled while it waited in the queue ([`Handle::cancel`](crate::session::Handle::cancel)).
+    Cancelled,
     /// A failure inside the library: a panic, a thread that could not start, no random numbers.
     Internal,
     /// Not classified.
@@ -103,6 +105,7 @@ impl CommKind {
             CommKind::Protocol => "protocol",
             CommKind::QueueFull => "queue_full",
             CommKind::Deadline => "deadline",
+            CommKind::Cancelled => "cancelled",
             CommKind::Internal => "internal",
             CommKind::Other => "other",
         }

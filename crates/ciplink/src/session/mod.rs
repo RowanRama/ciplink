@@ -23,7 +23,7 @@ mod handle;
 mod stats;
 mod subscribe;
 
-pub use handle::Handle;
+pub use handle::{Canceller, Handle};
 pub use stats::SessionStats;
 pub(crate) use stats::Traffic;
 pub use subscribe::{Changes, SubscribeOptions, Subscription};
@@ -503,10 +503,9 @@ impl<P: Protocol> Session<P> {
                 ..SessionStats::default()
             };
             stats.state_duration = now.saturating_duration_since(q.since);
-            stats.queue_depth = q.jobs.len();
-            stats.oldest_queued = q
-                .jobs
-                .iter()
+            let queued = || q.jobs.iter().filter(|queued| !queued.job.is_cancelled());
+            stats.queue_depth = queued().count();
+            stats.oldest_queued = queued()
                 .map(|queued| queued.at)
                 .min()
                 .map(|at| now.saturating_duration_since(at));
@@ -565,6 +564,8 @@ impl<P: Protocol> Session<P> {
 
     fn submit(&self, job: Job<P>) {
         let mut q = self.shared.lock_queue();
+        // cancelled requests are complete already; they no longer count against max_queue
+        q.jobs.retain(|queued| !queued.job.is_cancelled());
         let mut queue_full = false;
         let reject = if q.thread_id == Some(std::thread::current().id()) {
             Some(own_thread_error())
@@ -638,18 +639,22 @@ impl<P: Protocol> Session<P> {
         f: impl FnOnce(&mut P) -> Result<R> + Send + 'static,
     ) -> Handle<R> {
         let (handle, done) = self.handle();
-        self.submit(Job::Call(Box::new(
-            move |state: Result<&mut P>| -> (Option<Error>, Box<dyn FnOnce()>) {
-                match state {
-                    Ok(p) => {
-                        let (result, panic) = guarded(p, f);
-                        let error = result.as_ref().err().cloned();
-                        (error, Box::new(move || done.finish(result, panic)))
+        let token = done.token();
+        self.submit(Job::Call(
+            Box::new(
+                move |state: Result<&mut P>| -> (Option<Error>, Box<dyn FnOnce()>) {
+                    match state {
+                        Ok(p) => {
+                            let (result, panic) = guarded(p, f);
+                            let error = result.as_ref().err().cloned();
+                            (error, Box::new(move || done.finish(result, panic)))
+                        }
+                        Err(error) => (None, Box::new(move || done.complete(Err(error)))),
                     }
-                    Err(error) => (None, Box::new(move || done.complete(Err(error)))),
-                }
-            },
-        )));
+                },
+            ),
+            token,
+        ));
         handle
     }
 
@@ -875,6 +880,8 @@ fn next_work<P: Protocol>(shared: &Shared<P>) -> Work<P> {
                 wake_at = Some(wake_at.map_or(entry.next, |w| w.min(entry.next)));
             }
         }
+        // a request cancelled while queued is complete already: it is not sent
+        q.jobs.retain(|queued| !queued.job.is_cancelled());
         let batch = take_batch(&mut q.jobs, |queued| queued.job.is_read());
         if !batch.is_empty() {
             // a request (not a poll) that waited past its deadline fails without being sent
@@ -884,7 +891,14 @@ fn next_work<P: Protocol>(shared: &Shared<P>) -> Work<P> {
                     && deadline.is_some_and(|d| now.saturating_duration_since(queued.at) > d)
             });
             if late.is_empty() {
-                return Work::Batch(batch.into_iter().map(|queued| queued.job).collect());
+                // started under the queue lock: from here on a cancel finds the request in flight
+                return Work::Batch(
+                    batch
+                        .into_iter()
+                        .map(|queued| queued.job)
+                        .filter(Job::start)
+                        .collect(),
+                );
             }
             // the rest goes back to the head of the queue, in order
             for queued in batch.into_iter().rev() {
@@ -1075,7 +1089,7 @@ fn run_one<P: Protocol>(shared: &Shared<P>, job: Job<P>) -> (Outcome, Finish) {
             outcome.connected = p.connected();
             vec![Box::new(move || done.finish(result, panic))]
         }
-        Job::Call(f) => {
+        Job::Call(f, _) => {
             // the closure catches its own panic; its completion waits for after_work like the others
             let (error, finish) = f(Ok(&mut *p));
             outcome.error = error;

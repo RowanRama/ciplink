@@ -127,8 +127,9 @@ with LogixDriver("10.20.30.100") as plc:
 - `read_async` and `write_async` take the arguments of `read` and `write` and give the same results. Cancelling
   the awaiting task does not cancel the request.
 - `subscribe` delivers only the tags that changed (the first delivery has every tag). A tag that fails is
-  delivered with its `error` set, and again once it reads fine. Keep the `Subscription`: dropping it
-  unsubscribes. Closing the driver ends every subscription.
+  delivered with its `error` set, and again once it reads fine. A slow consumer gets the latest value of each
+  changed tag, and `sub.dropped` counts the older changes the last delivery replaced. Keep the `Subscription`:
+  dropping it unsubscribes. Closing the driver ends every subscription.
 - Callbacks (`callback=`, `on_connection`) run on the driver's callback thread, never on the thread doing I/O, so
   they may call the driver. An exception in a callback is reported as unraisable and dropped.
 - `reconnect=True` (default): after an open connection is lost the driver reconnects in the background, waiting

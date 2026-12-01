@@ -9,6 +9,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+// The ABI version this header describes. It goes up by one with every breaking change of the C ABI (a function
+// removed or its signature, a struct layout, an enum value or an ownership rule changed); additions keep it. A
+// wrapper compares it with [`ciplink_abi_version`] once, before its first call.
+#define CIPLINK_ABI_VERSION 1
+
 // Status code returned by every function.
 typedef enum CiplinkStatus {
   // Success.
@@ -27,9 +32,27 @@ typedef enum CiplinkStatus {
   CIPLINK_STATUS_UNSUPPORTED = 6,
   // The library panicked (a bug); the handle stays usable.
   CIPLINK_STATUS_PANIC = 7,
-  // [`ciplink_request_wait`] timed out; the request carries on.
+  // [`ciplink_request_wait`] or [`ciplink_subscription_next`] timed out; the request carries on.
   CIPLINK_STATUS_TIMEOUT = 8,
+  // The request was cancelled by [`ciplink_request_cancel`] before it was sent (comm kind `cancelled`).
+  CIPLINK_STATUS_CANCELLED = 9,
 } CiplinkStatus;
+
+// A log level of [`ciplink_set_log_callback`], from least to most verbose.
+typedef enum CiplinkLogLevel {
+  // Nothing (as a setting); never passed to the callback.
+  CIPLINK_LOG_LEVEL_OFF = 0,
+  // Failures.
+  CIPLINK_LOG_LEVEL_ERROR = 1,
+  // Something went wrong and was handled: a lost link, a failed reconnect attempt, a full queue.
+  CIPLINK_LOG_LEVEL_WARN = 2,
+  // Connections opened and closed, connection state changes.
+  CIPLINK_LOG_LEVEL_INFO = 3,
+  // Details of each request; with the session option `hex_dump`, every frame as hex (target `ciplink::traffic`).
+  CIPLINK_LOG_LEVEL_DEBUG = 4,
+  // The most verbose: every packet.
+  CIPLINK_LOG_LEVEL_TRACE = 5,
+} CiplinkLogLevel;
 
 // Where a driver's link is ([`ciplink_connection_state`]).
 typedef enum CiplinkConnectionState {
@@ -50,7 +73,8 @@ typedef struct CiplinkAdapter CiplinkAdapter;
 typedef struct CiplinkDriver CiplinkDriver;
 
 // A read or write queued by [`ciplink_read_async`] or [`ciplink_write_async`]: poll it with
-// [`ciplink_request_done`], wait for it with [`ciplink_request_wait`], free it with [`ciplink_request_free`].
+// [`ciplink_request_done`], wait for it with [`ciplink_request_wait`], cancel it with [`ciplink_request_cancel`],
+// free it with [`ciplink_request_free`].
 typedef struct CiplinkRequest CiplinkRequest;
 
 // A tag server running in this process on threads of its own (see the `ciplink-server` crate), made by
@@ -92,6 +116,20 @@ typedef struct CiplinkMessage {
 // Called by [`ciplink_scan_port`] with each node as it answers, as a JSON object (valid only during the call);
 // return false to stop the scan.
 typedef bool (*CiplinkNodeCallback)(void *user, const char *node_json);
+
+// Called with each log record at or above the level set by [`ciplink_set_log_callback`]: its level, its target
+// (the Rust module, e.g. `ciplink::session`, or `ciplink::traffic` for the hex dump) and its message, both valid
+// only during the call.
+//
+// It runs on the library thread that logs (a session thread, the callback thread, the caller's thread), possibly
+// on several threads at once, sometimes while the library holds a driver's lock. It must not unwind and must not
+// call into the library: not [`ciplink_set_log_callback`] and no driver function (that can deadlock). Copy the
+// record and hand it to another thread for anything more. A record logged by the library while it runs on the
+// same thread is dropped.
+typedef void (*CiplinkLogCallback)(void *user,
+                                   enum CiplinkLogLevel level,
+                                   const char *target,
+                                   const char *message);
 
 // Called once with the outcome of a [`ciplink_read_async`] or [`ciplink_write_async`], on the driver's callback
 // thread. With [`CiplinkStatus::Ok`] `json` is the result array (as [`ciplink_read`] returns), otherwise it is the
@@ -592,6 +630,9 @@ void ciplink_bytes_free(uint8_t *data,
 // The library version, a static string (do not free).
 const char *ciplink_version(void);
 
+// The ABI version of the loaded library: the [`CIPLINK_ABI_VERSION`] of the header it was built with.
+uint32_t ciplink_abi_version(void);
+
 // Starts an adapter: binds its ports (TCP/UDP 44818 and UDP 2222 by default) and starts its I/O threads. A config
 // the adapter refuses (e.g. one instance used twice) is a [`CiplinkStatus::Request`] error, a port that is taken a
 // [`CiplinkStatus::Comm`] error.
@@ -809,6 +850,24 @@ enum CiplinkStatus ciplink_s7plus_refresh_tags(const struct CiplinkDriver *handl
 enum CiplinkStatus ciplink_s7plus_tags_version(const struct CiplinkDriver *handle,
                                                uint64_t *out_version);
 
+// Routes the library's log to `callback` (see [`CiplinkLogCallback`]): every record at `level` or more severe
+// (a [`CiplinkLogLevel`] value; [`CiplinkLogLevel::Off`] passes nothing). A NULL `callback` turns logging off.
+// Once this returns the old callback is not running and will not be called again, so its `user` can be freed.
+// The setting is for the whole process, every driver included.
+//
+// This is how C, C++ and C# see the log, the hex dump of the session option `hex_dump` included (level
+// [`CiplinkLogLevel::Debug`], target `ciplink::traffic`). The library installs itself as the process's Rust `log`
+// logger the first time a callback is set: [`CiplinkStatus::Unsupported`] if another one is installed already
+// (a Rust host program with its own logger). [`CiplinkStatus::InvalidArgument`] for a level outside 0 to 5, or
+// when called from the log callback.
+//
+// # Safety
+// `callback` is NULL or does not unwind; `user` is whatever it expects, usable from any thread until the callback
+// is replaced.
+enum CiplinkStatus ciplink_set_log_callback(CiplinkLogCallback callback,
+                                            void *user,
+                                            int32_t level);
+
 // Queues a read of `count` tags (as [`ciplink_read`]) and returns at once. Reads queued together, by any thread
 // or subscription, go out as one read.
 //
@@ -858,6 +917,15 @@ enum CiplinkStatus ciplink_request_wait(const struct CiplinkRequest *request,
                                         int64_t timeout_ms,
                                         char **out_json);
 
+// Cancels a request still waiting in the driver's queue: it is never sent, and it completes at once with
+// [`CiplinkStatus::Cancelled`] (comm kind `cancelled`): `done` gets that status, as does
+// [`ciplink_request_wait`]. True if it was cancelled. False for NULL, for a request the session thread already
+// took (it finishes normally: a write in flight may be written) and for one already done.
+//
+// # Safety
+// `request` is NULL or a live request.
+bool ciplink_request_cancel(const struct CiplinkRequest *request);
+
 // Frees a request handle; NULL is ignored. It can be freed at any time: a pending request still runs and its
 // `done` is still called.
 //
@@ -869,14 +937,17 @@ void ciplink_request_free(struct CiplinkRequest *request);
 // whose value or error changed are passed to `on_changes` on the driver's callback thread. The first call has
 // every tag. A failed read (or a lost link) is a change to a tag result with an error of kind `comm`.
 //
+// With a NULL `on_changes` nothing is called: take the changes with [`ciplink_subscription_next`] instead (for a
+// language without safe native callbacks).
+//
 // `options_json` may be NULL or `{}`; keys (all optional): `interval` (seconds, default 1), `deadband` (numeric
 // tags: a change smaller than this since the last value passed is not passed; null for none). Unsupported for a
 // plain CIP driver.
 //
 // # Safety
 // `handle` is NULL or a live handle; `tags` points to `count` NUL-terminated strings; `options_json` is NULL or
-// NUL-terminated; `on_changes` does not unwind and `user` is whatever it expects, usable from another thread
-// until [`ciplink_subscription_free`] returns; `out_subscription` is writable.
+// NUL-terminated; `on_changes` is NULL or does not unwind and `user` is whatever it expects, usable from another
+// thread until [`ciplink_subscription_free`] returns; `out_subscription` is writable.
 enum CiplinkStatus ciplink_subscribe(const struct CiplinkDriver *handle,
                                      const char *const *tags,
                                      size_t count,
@@ -884,6 +955,27 @@ enum CiplinkStatus ciplink_subscribe(const struct CiplinkDriver *handle,
                                      CiplinkChanges on_changes,
                                      void *user,
                                      struct CiplinkSubscription **out_subscription);
+
+// Takes the next batch of changes of a subscription made with a NULL `on_changes`, waiting up to `timeout_ms`
+// milliseconds for one (0 does not wait, a negative value waits forever). On success writes
+// `{"results": [tag result, ...], "dropped": n}` to `*out_json` (free it with [`ciplink_string_free`]):
+// `results` are the tags that changed since the previous batch, in subscription order (every tag the first time),
+// as [`ciplink_subscribe`] passes them to a callback.
+//
+// The buffer is bounded: it holds one pending result per tag, the latest. When a tag changes again before its
+// change was taken (the caller polls slower than the tags change), the older change is dropped, and the number
+// of changes dropped since the previous batch is the next batch's `dropped`. So a slow caller always gets the
+// latest state of every tag, and learns that it missed some changes.
+//
+// [`CiplinkStatus::Timeout`] when nothing changed in time; a [`CiplinkStatus::Comm`] error once the subscription
+// has ended (the driver was closed or freed) and nothing is pending; [`CiplinkStatus::InvalidArgument`] for a
+// subscription with a callback. Several threads may wait on one subscription; each batch goes to one of them.
+//
+// # Safety
+// `subscription` is NULL or a live subscription, not freed while this runs; `out_json` is writable.
+enum CiplinkStatus ciplink_subscription_next(const struct CiplinkSubscription *subscription,
+                                             int64_t timeout_ms,
+                                             char **out_json);
 
 // Unsubscribes and frees the subscription; NULL is ignored. Once it returns `on_changes` is not running and will
 // not be called again (unless it is called from the callback thread, e.g. from `on_changes` itself: then the

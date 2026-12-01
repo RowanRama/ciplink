@@ -138,6 +138,7 @@ public sealed class Adapter : IDisposable
     public Adapter(AdapterConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
+        Library.EnsureAbi();
         int status = Native.ciplink_adapter_start(config.ToJson(), out AdapterHandle handle);
         if (status != 0)
         {

@@ -213,6 +213,15 @@ fn version_is_the_crate_version() {
     assert_eq!(v.to_str().unwrap(), env!("CARGO_PKG_VERSION"));
 }
 
+#[test]
+fn abi_version_is_the_header_constant() {
+    assert_eq!(ciplink_abi_version(), CIPLINK_ABI_VERSION);
+    let header = include_str!("../include/ciplink.h");
+    assert!(header.contains(&format!(
+        "#define CIPLINK_ABI_VERSION {CIPLINK_ABI_VERSION}"
+    )));
+}
+
 // ------------------------------------------------------------------------------------------------ JSON
 
 #[test]

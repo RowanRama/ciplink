@@ -264,6 +264,7 @@ dependencies = [
  "ciplink-server",
  "ciplink-sim",
  "indexmap",
+ "log",
  "serde",
  "serde_json",
 ]

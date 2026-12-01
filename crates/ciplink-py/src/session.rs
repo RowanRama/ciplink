@@ -5,6 +5,8 @@
 //! thread or a subscription runs with the GIL released, so a callback waiting for the GIL never deadlocks a
 //! thread that holds it.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ciplink::cip::TagResult;
@@ -166,9 +168,13 @@ fn exception(py: Python<'_>, err: &Error) -> Py<PyAny> {
     }
 }
 
-/// A subscription callback: `f(tags)` with the changed tags as a Tag list.
-fn changes_callback(f: Py<PyAny>) -> impl Fn(Changes) + Send + Sync + 'static {
+/// A subscription callback: `f(tags)` with the changed tags as a Tag list; stores the batch's drop count.
+fn changes_callback(
+    f: Py<PyAny>,
+    dropped: Arc<AtomicU64>,
+) -> impl Fn(Changes) + Send + Sync + 'static {
     move |changes| {
+        dropped.store(changes.dropped, Ordering::Relaxed);
         Python::try_attach(|py| match tag_results(py, &changes.results) {
             Ok(list) => call_reporting(py, &f, (list,)),
             Err(err) => err.write_unraisable(py, Some(f.bind(py))),
@@ -212,11 +218,29 @@ pub(crate) fn connection_callback(f: Py<PyAny>) -> ConnectionCallback {
 #[pyclass(frozen, module = "ciplink._core", name = "Subscription")]
 pub(crate) struct PySubscription {
     inner: Subscription,
+    /// `Changes::dropped` of the last batch received.
+    dropped: Arc<AtomicU64>,
 }
 
 impl PySubscription {
     pub(crate) fn new(inner: Subscription) -> Self {
-        PySubscription { inner }
+        PySubscription {
+            inner,
+            dropped: Arc::default(),
+        }
+    }
+
+    fn changes_list<'py>(
+        &self,
+        py: Python<'py>,
+        changes: Option<Changes>,
+    ) -> PyResult<Option<Bound<'py, PyList>>> {
+        changes
+            .map(|c| {
+                self.dropped.store(c.dropped, Ordering::Relaxed);
+                tag_results(py, &c.results)
+            })
+            .transpose()
     }
 }
 
@@ -225,13 +249,6 @@ impl Drop for PySubscription {
     fn drop(&mut self) {
         Python::try_attach(|py| py.detach(|| self.inner.close()));
     }
-}
-
-fn changes_list<'py>(
-    py: Python<'py>,
-    changes: Option<Changes>,
-) -> PyResult<Option<Bound<'py, PyList>>> {
-    changes.map(|c| tag_results(py, &c.results)).transpose()
 }
 
 #[pymethods]
@@ -256,19 +273,26 @@ impl PySubscription {
                 .inner
                 .recv_timeout(Duration::from_secs_f64(s.clamp(0.0, 1e9))),
         });
-        changes_list(py, changes)
+        self.changes_list(py, changes)
     }
 
     /// The pending changed tags without waiting, None if there are none.
     fn try_recv<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyList>>> {
         let changes = py.detach(|| self.inner.try_recv());
-        changes_list(py, changes)
+        self.changes_list(py, changes)
     }
 
     /// Delivers pending and later changes to `f(tags)` on the driver's callback thread instead of `recv`.
     fn on_changes(&self, py: Python<'_>, f: Py<PyAny>) {
-        let callback = changes_callback(f);
+        let callback = changes_callback(f, Arc::clone(&self.dropped));
         py.detach(|| self.inner.on_changes(callback));
+    }
+
+    /// How many changes the last batch received replaced: a tag changed again before its change was taken, so
+    /// the batch has only its latest result.
+    #[getter]
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// True once unsubscribed, or the driver was closed.

@@ -39,6 +39,9 @@ pub struct Changes {
     /// The changed tags, in subscription order. Quality is the result's `error`: None is good, Some is failed
     /// with that error (kind Comm for a whole-read failure or a lost link).
     pub results: Vec<TagResult>,
+    /// Changes lost since the previous batch: the consumer was slow, so a tag changed again before its change was
+    /// taken and only the newer one is in `results` (each tag keeps one pending result, its latest).
+    pub dropped: u64,
 }
 
 type ChangesFn = Arc<dyn Fn(Changes) + Send + Sync>;
@@ -48,6 +51,8 @@ struct SubState {
     last: Vec<Option<TagResult>>,
     /// Tag index to its latest undelivered result: a slow consumer gets the latest state of each tag.
     pending: IndexMap<usize, TagResult>,
+    /// Pending results replaced by a newer one since the last batch.
+    dropped: u64,
     time: SystemTime,
     callback: Option<ChangesFn>,
     /// A delivery task is posted and has not taken `pending` yet.
@@ -144,6 +149,7 @@ impl SubShared {
             state: Mutex::new(SubState {
                 last: vec![None; count],
                 pending: IndexMap::new(),
+                dropped: 0,
                 time: SystemTime::now(),
                 callback: None,
                 posted: false,
@@ -194,7 +200,9 @@ impl SubShared {
         for (i, new) in results.into_iter().enumerate().take(self.tags.len()) {
             if changed(state.last[i].as_ref(), &new, self.options.deadband) {
                 state.last[i] = Some(new.clone());
-                state.pending.insert(i, new);
+                if state.pending.insert(i, new).is_some() {
+                    state.dropped += 1;
+                }
                 any = true;
             }
         }
@@ -254,6 +262,7 @@ fn take_changes(state: &mut SubState) -> Option<Changes> {
     Some(Changes {
         time: state.time,
         results: pending.into_values().collect(),
+        dropped: std::mem::take(&mut state.dropped),
     })
 }
 
@@ -457,10 +466,11 @@ mod tests {
         s.deliver(Ok(vec![result("a", 1), result("b", 1)]));
         s.deliver(Ok(vec![result("a", 2), result("b", 1)]));
         s.deliver(Ok(vec![result("a", 3), result("b", 1)]));
-        assert_eq!(
-            sub.try_recv().expect("changes").results,
-            [result("a", 3), result("b", 1)]
-        );
+        let changes = sub.try_recv().expect("changes");
+        assert_eq!(changes.results, [result("a", 3), result("b", 1)]);
+        assert_eq!(changes.dropped, 2, "a=1 and a=2 were replaced");
+        s.deliver(Ok(vec![result("a", 4), result("b", 1)]));
+        assert_eq!(sub.try_recv().expect("changes").dropped, 0, "counted once");
     }
 
     #[test]

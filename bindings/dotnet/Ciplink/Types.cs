@@ -24,6 +24,8 @@ public enum CiplinkStatus
     Panic = 7,
     /// <summary>A wait for a request timed out; the request carries on.</summary>
     Timeout = 8,
+    /// <summary>The request was cancelled while it was queued, and never sent.</summary>
+    Cancelled = 9,
 }
 
 /// <summary>A whole call failed. Per-tag failures are reported in <see cref="Tag.Error"/> instead.</summary>
@@ -54,7 +56,7 @@ public sealed class CiplinkException : Exception
 /// <param name="ExtendedStatus">The CIP extended status of the failure, when there is one.</param>
 /// <param name="CommKind">
 /// The kind of a communication failure (<paramref name="ErrorKind"/> comm) when it is known: connect, refused, dns,
-/// timeout, lost, not_connected, reconnecting, closed, tls, protocol, queue_full, deadline, internal or other.
+/// timeout, lost, not_connected, reconnecting, closed, tls, protocol, queue_full, deadline, cancelled, internal or other.
 /// </param>
 public sealed record Tag(
     string Name,

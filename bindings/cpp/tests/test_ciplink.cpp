@@ -115,6 +115,19 @@ int main(int argc, char** argv) {
         modbus_map = argv[6];
     }
 
+    run("abi_version_matches_and_a_mismatch_says_so", [] {
+        CHECK(ciplink::abi_version() == CIPLINK_ABI_VERSION);
+        ciplink::detail::ensure_abi();
+        try {
+            ciplink::detail::check_abi(CIPLINK_ABI_VERSION + 1);
+            CHECK(false);
+        } catch (const ciplink::Error& e) {
+            CHECK(e.status() == CIPLINK_STATUS_UNSUPPORTED);
+            CHECK(std::string(e.what()) == "ciplink.dll ABI " + std::to_string(CIPLINK_ABI_VERSION + 1) +
+                                               ", wrapper expects " + std::to_string(CIPLINK_ABI_VERSION));
+        }
+    });
+
     run("json_roundtrip", [] {
         Value v = Struct{{"a", int64_t(-5)},
                          {"b", Array{Value(true), Value(1.5), Value("x\"\n")}},
@@ -609,6 +622,68 @@ int main(int argc, char** argv) {
         expect_error(CIPLINK_STATUS_INVALID_ARGUMENT, [&] { plc.subscribe({"dint1"}, [](auto&) {}, 0); });
     });
 
+    run("pull_subscription_gives_batches_until_the_driver_closes", [] {
+        ciplink::Logix plc(logix_path);
+        plc.open();
+        ciplink::Subscription sub = plc.subscribe_pull({"dint_ary[4]", "int1"}, 0.02);
+        auto first = sub.next(5000);
+        CHECK(first && first->tags.size() == 2 && first->tags[0].value.as_int() == 400 && first->dropped == 0);
+        CHECK(!sub.next(0));  // nothing changed
+        plc.write_tag("dint_ary[4]", 441);
+        bool seen = false;
+        for (int i = 0; i < 100 && !seen; ++i) {
+            auto batch = sub.next(5000);
+            if (batch)
+                for (auto& t : batch->tags) seen = seen || (t.tag == "dint_ary[4]" && t.value.as_int() == 441);
+        }
+        CHECK(seen);
+        plc.write_tag("dint_ary[4]", 400);
+        plc.close();
+        expect_error(CIPLINK_STATUS_COMM, [&] {
+            while (sub.next(-1)) {
+            }
+        });
+        ciplink::Logix other(logix_path);
+        ciplink::Subscription callback_sub = other.subscribe({"dint1"}, [](auto&) {});
+        expect_error(CIPLINK_STATUS_INVALID_ARGUMENT, [&] { callback_sub.next(0); });
+    });
+
+    run("log_callback_gets_the_hex_dump_until_removed", [] {
+        std::mutex m;
+        std::condition_variable cv;
+        std::vector<std::string> lines;
+        ciplink::set_log_callback(
+            [&](CiplinkLogLevel level, const std::string& target, const std::string& message) {
+                std::lock_guard<std::mutex> lock(m);
+                if (level == CIPLINK_LOG_LEVEL_DEBUG && target == "ciplink::traffic") lines.push_back(message);
+                cv.notify_all();
+            },
+            CIPLINK_LOG_LEVEL_DEBUG);
+        {
+            ciplink::Logix plc(logix_path, "{\"hex_dump\": true}");
+            plc.open();
+            plc.read_tag("dint1");
+            std::unique_lock<std::mutex> lock(m);
+            CHECK(cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                for (auto& l : lines)
+                    if (l.find(">>>") != std::string::npos && l.find(logix_path) != std::string::npos) return true;
+                return false;
+            }));
+        }
+        ciplink::set_log_callback(nullptr);
+        size_t count = 0;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            count = lines.size();
+        }
+        ciplink::Logix plc(logix_path, "{\"hex_dump\": true}");
+        plc.open();
+        plc.read_tag("dint1");
+        std::lock_guard<std::mutex> lock(m);
+        CHECK(lines.size() == count);
+        expect_error(CIPLINK_STATUS_INVALID_ARGUMENT, [] { ciplink::set_log_callback([](auto, auto&, auto&) {}, CiplinkLogLevel(9)); });
+    });
+
     run("comm_kinds_parse_from_the_c_json", [] {
         auto t = ciplink::Tag::from(ciplink::parse_json(
             R"({"tag":"a","value":null,"type":null,"error":{"message":"m","kind":"comm","status":null,"ext":null,"comm":"timeout"}})"));
@@ -723,6 +798,38 @@ int main(int argc, char** argv) {
             "{\"state\":\"reconnecting\",\"crc_errors\":2,\"rtt_last\":null,\"last_error\":\"x\"}");
         CHECK(parsed.state == ciplink::ConnectionState::Reconnecting && parsed.crc_errors == 2);
         CHECK(!parsed.rtt_last && parsed.last_error == std::string("x"));
+    });
+
+    run("a_queued_request_is_cancelled_and_one_in_flight_finishes", [] {
+        const char* commands = std::getenv("CIPLINK_TEST_LOGIX_COMMANDS");
+        if (!commands) {
+            std::cerr << "CIPLINK_TEST_LOGIX_COMMANDS not set: skipped\n";
+            return;
+        }
+        ciplink::Logix plc(logix_path);
+        plc.open();
+        int64_t before_value = plc.read_tag("dint_ary[9]").value.as_int();
+        // a long hold, so queueing and cancelling the write fits in it even on a slow machine
+        std::ofstream(commands, std::ios::app) << "{\"cmd\": \"fault\", \"fault\": {\"delay_ms\": 2000}}\n";
+        // the simulator takes the command when it gets to it: wait until replies come back delayed
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            plc.read_tag("dint1");
+            auto rtt = plc.stats().rtt_last;
+            if (rtt && *rtt >= 1.5) break;
+        }
+        uint64_t sent = plc.stats().requests;
+        ciplink::Request r = plc.read_request({"dint1"});
+        while (plc.stats().requests == sent && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        // the read is in flight (held by the delay), so the write waits in the queue behind it
+        ciplink::Request w = plc.write_request({{"dint_ary[9]", before_value + 1}});
+        CHECK(!r.cancel());
+        CHECK(w.cancel());
+        CHECK(!w.cancel());
+        expect_error(CIPLINK_STATUS_CANCELLED, [&] { w.get(); });
+        CHECK(r.get().at(0));
+        std::ofstream(commands, std::ios::app) << "{\"cmd\": \"clear_faults\"}\n";
+        CHECK(plc.read_tag("dint_ary[9]").value.as_int() == before_value);
     });
 
     run("close_and_destroy_settle_pending_futures", [] {
