@@ -39,6 +39,15 @@
   C `ciplink_s7_new` / `ciplink_s7_pdu_size`, C++ `ciplink::S7`, C# `S7Driver`, tag server `protocol = "s7"` with
   `[plc.X.s7.tags]`, and a classic S7 simulator (`"s7"` configs). Tested against the simulator only. See
   [Siemens S7 (classic S7comm)](s7.md).
+- :sparkles: an OPC UA client: `OpcUaDriver` reads, writes, browses and subscribes to any OPC UA server over
+  `opc.tcp` (security None, Basic256Sha256, Aes128_Sha256_RsaOaep or Aes256_Sha256_RsaPss with Sign or
+  SignAndEncrypt; anonymous or username/password; NodeId strings such as `ns=2;s=Line1.Speed` or
+  `nsu=urn:example;s=Line1.Speed`). Subscriptions are OPC UA monitored items, and a lost connection reconnects by
+  reactivating the session (subscriptions the server lost, after a restart say, are made again). Requests are split
+  at the server's MaxNodesPerRead / MaxNodesPerWrite, and the client certificate lives in a per-user PKI directory.
+  Python `ciplink.OpcUaDriver`, Rust `ciplink::opcua` (cargo feature `opcua`, built on
+  async-opcua), C `ciplink_opcua_new` and `ciplink_opcua_browse`, C++ `ciplink::OpcUa`, C# `OpcUaDriver`. The
+  simulator serves an OPC UA server for a config with an `"opcua"` key. See [OPC UA client](opcua-client.md).
 - :boom: Rust: the core no longer builds Python objects. `PyObj` and `LogixDriver::tags_py`, `data_types_py`,
   `tag_list_py`, `get_tag_info_py` and `info_py` are gone: the tag model (`TagDef`, `DataType`, `MemberInfo`,
   `TagDefinition`) implements serde, and `WithProbes::new(&defs.tags, &defs.probes)` (with

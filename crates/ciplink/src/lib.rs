@@ -14,6 +14,8 @@ pub mod identity;
 mod json;
 pub mod logix;
 pub mod modbus;
+#[cfg(feature = "opcua")]
+pub mod opcua;
 pub mod packets;
 pub mod reader;
 pub mod s7;

@@ -116,6 +116,25 @@ with S7Driver("192.0.2.50", rack=0, slot=2) as plc:
 
 ::: ciplink.S7Driver
 
+## OPC UA
+
+`OpcUaDriver` is a client for any OPC UA server; see [OPC UA client](opcua-client.md) for security, the NodeId
+syntax and the type mapping. It runs on the same session as `LogixDriver`; its subscriptions are OPC UA monitored
+items.
+
+```python
+from ciplink import OpcUaDriver
+
+with OpcUaDriver("opc.tcp://192.0.2.50:4840", security_policy="Basic256Sha256", security_mode="SignAndEncrypt",
+                 username="operator", password="...", pki_dir="C:/ProgramData/myapp/pki") as ua:
+    print(ua.read("ns=2;s=Line1.Speed", "nsu=urn:example:plc;s=Line1.Count"))
+    ua.write("ns=2;s=Line1.Speed", 2.5)
+    for node in ua.browse("ns=2;s=Line1"):
+        print(node["node_id"], node["data_type"])
+```
+
+::: ciplink.OpcUaDriver
+
 ## Async, subscriptions and connection events
 
 `LogixDriver` and `SLCDriver` do all their I/O on one session thread per driver. The sync methods (`read`,

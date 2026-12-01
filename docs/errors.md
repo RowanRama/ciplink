@@ -51,7 +51,7 @@ A communication failure also says what failed, so code can react without parsing
 | `not_connected` | there is no connection: never opened, or the session is gone |
 | `reconnecting` | the link is down and reconnecting in the background |
 | `closed` | the driver was closed before the request ran |
-| `tls` | TLS setup, handshake or certificate fingerprint failure (S7comm-plus) |
+| `tls` | TLS setup, handshake or certificate fingerprint failure (S7comm-plus), or an OPC UA secure-channel, security or certificate failure |
 | `protocol` | a malformed, truncated or unexpected frame |
 | `queue_full` | the request queue was full (`max_queue`) |
 | `deadline` | the request waited longer than `request_deadline` in the queue |

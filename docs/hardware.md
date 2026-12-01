@@ -33,6 +33,7 @@ Supported by the drivers, but not yet run on a real device. *Simulator only*: ev
 | Siemens S7 (classic) | S7-300 / S7-400 | S7comm (ISO-on-TCP) | simulator only |
 | Siemens S7 (classic) | S7-1200 / S7-1500 with PUT/GET | S7comm (ISO-on-TCP) | simulator only |
 | CIP | Other EtherNet/IP devices (generic messages, identity, browsing) | EtherNet/IP (CIP) | simulator only |
+| OPC UA | OPC UA servers (PLCs, gateways) | OPC UA (opc.tcp) | simulator only |
 
 ## Adding a run
 

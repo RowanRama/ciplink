@@ -833,6 +833,39 @@ enum CiplinkStatus ciplink_s7_new(const char *path,
 // `handle` is NULL or a live handle; `out_size` is writable.
 enum CiplinkStatus ciplink_s7_pdu_size(const struct CiplinkDriver *handle, uint16_t *out_size);
 
+// Creates an OPC UA client for the endpoint `url` (`opc.tcp://host:port/path`, default port 4840). Not connected
+// until [`ciplink_open`]; a refused connection, certificate or identity is a [`CiplinkStatus::Comm`] error there.
+//
+// `options_json` may be NULL or `{}`; keys (all optional): `security_policy` (`"None"`, `"Basic256Sha256"`,
+// `"Aes128_Sha256_RsaOaep"` or `"Aes256_Sha256_RsaPss"`, default `"None"`), `security_mode` (`"None"`, `"Sign"`
+// or `"SignAndEncrypt"`, default `"None"`), `username` and `password` (a username identity; anonymous without),
+// `certificate_path` and `private_key_path` (the client certificate, absolute or relative to `pki_dir`, both or
+// neither; default a self-signed one made on first use), `pki_dir` (default per user: `ciplink/opcua-pki` in
+// `%LOCALAPPDATA%` on Windows, else in `$XDG_DATA_HOME` or `~/.local/share`), `trust_server_certs` (accept any
+// server certificate, true), `timeout` (seconds per request, 10), and `reconnect`, `reconnect_min`,
+// `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline` as [`ciplink_logix_new`] (`hex_dump` is accepted
+// and has no effect: the library does not expose its frames). A malformed URL or option is a [`CiplinkStatus::Request`] or
+// [`CiplinkStatus::InvalidArgument`] error.
+//
+// Tags are NodeId strings: `ns=2;s=Line1.Speed`, `i=2258`, `nsu=urn:example;s=Line1.Speed`. A result's `type` is
+// the OPC UA built-in type name (`"Double"`, `"Int32[3]"`).
+//
+// # Safety
+// As [`ciplink_logix_new`].
+enum CiplinkStatus ciplink_opcua_new(const char *url,
+                                     const char *options_json,
+                                     struct CiplinkDriver **out);
+
+// The children of `node` (`"i=85"`, the Objects folder, to start) as a JSON array of
+// `{"node_id", "browse_name", "display_name", "node_class", "data_type"}` (`data_type` a variable's type name, else
+// null).
+//
+// # Safety
+// `handle` is NULL or a live handle; `node` is a NUL-terminated string; `out_json` is writable.
+enum CiplinkStatus ciplink_opcua_browse(const struct CiplinkDriver *handle,
+                                        const char *node,
+                                        char **out_json);
+
 // Creates an S7comm-plus driver for a Siemens S7-1500 / S7-1200 CPU with secure PG/HMI communication (TLS,
 // firmware 2.9 and later) at `path` (`host` or `host:port`, default port 102). Not connected until
 // [`ciplink_open`]; a refused COTP connection is a [`CiplinkStatus::Comm`] error there.

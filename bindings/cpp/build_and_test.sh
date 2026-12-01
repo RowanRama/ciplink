@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the ciplink library (crates/ciplink-ffi), regenerates ciplink.h if cbindgen is installed, compiles the C++
-# tests and example, and runs the tests against six ciplink-sim servers over TCP: Logix, SLC, Modbus served as
-# Modbus TCP and as RTU over TCP, S7comm-plus and classic S7.
+# tests and example, and runs the tests against seven ciplink-sim servers over TCP: Logix, SLC, Modbus served as
+# Modbus TCP and as RTU over TCP, S7comm-plus, classic S7 and OPC UA.
 #   bindings/cpp/build_and_test.sh                  debug build, compiled with $CXX (default g++)
 #   PROFILE=release bindings/cpp/build_and_test.sh
 #   BUILD=cmake bindings/cpp/build_and_test.sh      compiled through CMakeLists.txt (e.g. MSVC on Windows)
@@ -85,6 +85,8 @@ port_of() {
 pids+=($!)
 "$target/ciplink-sim$exe" --config "$repo/tools/sim/example_s7.json" --port 0 >"$out/sim_s7.log" 2>&1 &
 pids+=($!)
+"$target/ciplink-sim$exe" --config "$repo/tools/sim/example_opcua.json" --port 0 >"$out/sim_opcua.log" 2>&1 &
+pids+=($!)
 logix_port="$(port_of logix)"
 slc_port="$(port_of slc)"
 mbap_port="$(port_of modbus_mbap)"
@@ -95,5 +97,7 @@ export CIPLINK_TEST_S7PLUS="127.0.0.1:$(port_of s7plus)"
 export CIPLINK_TEST_S7="127.0.0.1:$(port_of s7)"
 for _ in $(seq 100); do grep -q "^fingerprint" "$out/sim_s7plus.log" && break; sleep 0.1; done
 export CIPLINK_TEST_S7PLUS_FINGERPRINT="$(sed -n 's/^fingerprint \([0-9A-F:]*\).*/\1/p' "$out/sim_s7plus.log")"
+# the OPC UA tests (tests/opcua_tests.inc) take their endpoint from the environment
+export CIPLINK_TEST_OPCUA="opc.tcp://127.0.0.1:$(port_of opcua)/"
 "$test_exe" "$logix_port" "$slc_port" "$repo/crates/ciplink/tests/fixtures/logix_descriptions.json" \
     "$mbap_port" "$rtu_port" "$repo/tools/sim/example_modbus_map.csv"

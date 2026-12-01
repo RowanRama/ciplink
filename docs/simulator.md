@@ -115,6 +115,52 @@ Connect with `ModbusDriver("tcp://127.0.0.1:5020", "tools/sim/example_modbus_map
 | `{"cmd": "clear_faults"}` | clears them |
 | `{"cmd": "requests"}` | the requests received so far |
 
+## OPC UA
+
+A config whose top-level key is `"opcua"` makes the simulator an OPC UA server (port 4840 unless `--port` is given),
+with endpoints for security None and Basic256Sha256 (Sign and SignAndEncrypt); it trusts any client certificate.
+After `listening on` it prints `endpoint opc.tcp://HOST:PORT/` and `namespace N`, the namespace index of its
+variables.
+
+```sh
+cargo run -p ciplink-sim -- --config tools/sim/example_opcua.json --port 4841
+```
+
+Connect with `OpcUaDriver("opc.tcp://127.0.0.1:4841/")`. See [OPC UA client](opcua-client.md). The config:
+
+```json
+{"opcua": {
+  "namespace": "urn:ciplink:sim",
+  "users": {"operator": "secret"},
+  "anonymous": true,
+  "variables": [
+    {"name": "Line1.Speed", "type": "Double", "value": 1.5},
+    {"name": "Line1.Recipe", "type": "Int16", "value": [1, 2, 3]},
+    {"name": "Line1.Locked", "type": "UInt16", "value": 7, "writable": false},
+    {"name": "Line1.Any", "type": "Int32", "value": 5, "untyped": true}
+  ],
+  "max_nodes_per_read": 100,
+  "max_nodes_per_write": 100
+}}
+```
+
+A variable `Line1.Speed` is the node `ns=N;s=Line1.Speed`, organized by the folder `ns=N;s=Line1` under the Objects
+folder. Types are the OPC UA built-in names (Boolean, the integer types, Float, Double, String, DateTime as RFC 3339
+text, ByteString as hex text); a JSON array makes an array variable; an `untyped` variable declares the DataType
+BaseDataType. `max_nodes_per_read` and `max_nodes_per_write` (optional) set the server's operation limits. Clients connect through a relay, so the
+simulator can cut every connection while keeping the sessions (to test reconnecting with session reactivation). Its
+standard input commands:
+
+| Command | Does |
+|---|---|
+| `{"cmd": "value", "name": "Line1.Speed"}` | returns a variable's value |
+| `{"cmd": "set", "name": "Line1.Speed", "value": 2.5}` | sets it; monitored items report the change |
+| `{"cmd": "fault", "fault": {"close_connections": true}}` | injects a fault: `close_connections`, `refuse_connections` |
+| `{"cmd": "clear_faults"}` | clears them |
+
+In Rust, `ciplink_sim::opcua::OpcUaSim::serve` runs the same server in the test process; its `restart` restarts the
+server as a power cycle would (every session and subscription gone, the configured values back).
+
 ## S7comm-plus
 
 A config whose top-level key is `"s7plus"` makes the simulator a Siemens S7-1500 over S7comm-plus with TLS (port 102

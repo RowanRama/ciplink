@@ -37,6 +37,7 @@ from .slc_driver import *
 from .modbus_driver import *
 from .s7plus_driver import *
 from .s7_driver import *
+from .opcua_driver import *
 from .subscription import Subscription, ConnectionEvent
 from .adapter import Adapter
 

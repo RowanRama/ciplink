@@ -1,0 +1,15 @@
+{
+  "opcua": {
+    "namespace": "urn:ciplink:sim",
+    "users": {"operator": "secret"},
+    "variables": [
+      {"name": "Line1.Speed", "type": "Double", "value": 1.5},
+      {"name": "Line1.Count", "type": "Int32", "value": -300},
+      {"name": "Line1.Running", "type": "Boolean", "value": true},
+      {"name": "Line1.Name", "type": "String", "value": "Mix1"},
+      {"name": "Line1.Recipe", "type": "Int16", "value": [1, 2, 3]},
+      {"name": "Line1.Locked", "type": "UInt16", "value": 7, "writable": false},
+      {"name": "Line1.Stamp", "type": "DateTime", "value": "2026-11-18T16:34:46Z"}
+    ]
+  }
+}
