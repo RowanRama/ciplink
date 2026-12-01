@@ -18,6 +18,7 @@
 //! [`Simulator::on_request`] edits the controller between two requests.
 //!
 //! [`s7plus::S7PlusSimulator`] is a separate device: an S7-1500 style CPU speaking S7comm-plus over TLS.
+//! [`opcua::OpcUaSim`] is an OPC UA server with a small address space.
 //!
 //! ```
 //! use ciplink_sim::{LogixConfig, Simulator, TagConfig};
@@ -39,6 +40,7 @@ mod logix;
 mod metadata;
 mod modbus;
 mod model;
+pub mod opcua;
 mod path;
 pub mod s7plus;
 mod scanner;

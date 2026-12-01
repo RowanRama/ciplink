@@ -1,0 +1,515 @@
+//! An OPC UA server with a small address space, for testing the OPC UA client in every language: built on the
+//! async-opcua server, behind a TCP relay that can cut every connection (to test reconnects).
+//!
+//! Configured from JSON (a top-level `"opcua"` key, or the object alone):
+//!
+//! ```json
+//! {"opcua": {
+//!   "namespace": "urn:ciplink:sim",
+//!   "users": {"operator": "secret"},
+//!   "anonymous": true,
+//!   "variables": [
+//!     {"name": "Line1.Speed", "type": "Double", "value": 1.5},
+//!     {"name": "Line1.Count", "type": "Int32", "value": 3, "writable": false},
+//!     {"name": "Line1.Recipe", "type": "Int16", "value": [1, 2, 3]}
+//!   ]
+//! }}
+//! ```
+//!
+//! A variable `Line1.Speed` is the node `ns=<namespace>;s=Line1.Speed`, organized by the folder
+//! `ns=<namespace>;s=Line1` under the Objects folder; the namespace index is [`OpcUaSim::namespace`] (2).
+//! Types are the OPC UA built-in names: Boolean, SByte, Byte, Int16, UInt16, Int32, UInt32, Int64, UInt64, Float,
+//! Double, String, DateTime (RFC 3339 text), ByteString (hex text); a JSON array value makes an array variable.
+//! Endpoints: security None, and Basic256Sha256 with Sign and SignAndEncrypt; any client certificate is trusted.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use indexmap::IndexMap;
+use opcua::crypto::SecurityPolicy;
+use opcua::server::address_space::{AccessLevel, VariableBuilder};
+use opcua::server::diagnostics::NamespaceMetadata;
+use opcua::server::node_manager::memory::{SimpleNodeManager, simple_node_manager};
+use opcua::server::{ANONYMOUS_USER_TOKEN_ID, ServerBuilder, ServerHandle, ServerUserToken};
+use opcua::types::{
+    Array, ByteString, DataValue, DateTime, MessageSecurityMode, NodeId, ObjectId, StatusCode,
+    TimestampsToReturn, Variant, VariantScalarTypeId,
+};
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Runtime;
+use tokio::task::AbortHandle;
+
+/// One variable of the address space.
+#[derive(Clone, Debug, Deserialize)]
+pub struct OpcUaVariable {
+    /// Dotted name: the parts before the last dot are folders.
+    pub name: String,
+    /// Built-in type name (`"Double"`).
+    #[serde(rename = "type")]
+    pub data_type: String,
+    /// Initial value; an array makes an array variable. Default: zero, false or empty.
+    #[serde(default)]
+    pub value: Json,
+    /// Clients may write it. Default true.
+    #[serde(default = "yes")]
+    pub writable: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_namespace() -> String {
+    "urn:ciplink:sim".into()
+}
+
+/// The configuration of an [`OpcUaSim`].
+#[derive(Clone, Debug, Deserialize)]
+pub struct OpcUaSimConfig {
+    /// The namespace URI of the variables. Default `urn:ciplink:sim`.
+    #[serde(default = "default_namespace")]
+    pub namespace: String,
+    /// Username / password identities.
+    #[serde(default)]
+    pub users: IndexMap<String, String>,
+    /// Anonymous sessions are allowed. Default true.
+    #[serde(default = "yes")]
+    pub anonymous: bool,
+    /// The variables.
+    #[serde(default)]
+    pub variables: Vec<OpcUaVariable>,
+}
+
+impl OpcUaSimConfig {
+    /// The configuration in `text`: an object with an `"opcua"` key, or the object itself.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let json: Json = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+        let inner = json.get("opcua").cloned().unwrap_or(json);
+        serde_json::from_value(inner).map_err(|e| format!("invalid OPC UA config: {e}"))
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The TCP relay in front of the server.
+#[derive(Default)]
+struct Relay {
+    refuse: AtomicBool,
+    connections: Mutex<Vec<AbortHandle>>,
+}
+
+impl Relay {
+    async fn run(self: Arc<Self>, listener: TcpListener, target: SocketAddr) {
+        loop {
+            let Ok((mut inbound, _)) = listener.accept().await else {
+                continue;
+            };
+            if self.refuse.load(Ordering::SeqCst) {
+                continue; // dropped: closed at once
+            }
+            let task = tokio::spawn(async move {
+                if let Ok(mut outbound) = TcpStream::connect(target).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+            let mut connections = lock(&self.connections);
+            connections.retain(|c| !c.is_finished());
+            connections.push(task.abort_handle());
+        }
+    }
+
+    fn close_all(&self) {
+        for c in lock(&self.connections).drain(..) {
+            c.abort();
+        }
+    }
+}
+
+/// Keypair creation in the shared PKI directory is not safe in parallel.
+static BUILD_LOCK: Mutex<()> = Mutex::new(());
+
+/// A running OPC UA server. Dropping it stops the server.
+pub struct OpcUaSim {
+    /// Runs the server and the relay; dropped last.
+    _rt: Runtime,
+    handle: ServerHandle,
+    manager: Arc<SimpleNodeManager>,
+    nodes: IndexMap<String, (NodeId, VariantScalarTypeId)>,
+    namespace: u16,
+    addr: SocketAddr,
+    relay: Arc<Relay>,
+}
+
+fn scalar_type(name: &str) -> Result<VariantScalarTypeId, String> {
+    use VariantScalarTypeId as T;
+    Ok(match name {
+        "Boolean" => T::Boolean,
+        "SByte" => T::SByte,
+        "Byte" => T::Byte,
+        "Int16" => T::Int16,
+        "UInt16" => T::UInt16,
+        "Int32" => T::Int32,
+        "UInt32" => T::UInt32,
+        "Int64" => T::Int64,
+        "UInt64" => T::UInt64,
+        "Float" => T::Float,
+        "Double" => T::Double,
+        "String" => T::String,
+        "DateTime" => T::DateTime,
+        "ByteString" => T::ByteString,
+        other => return Err(format!("unknown OPC UA type {other:?}")),
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// A JSON value as a variant of type `t` (an array for a JSON array).
+fn variant(t: VariantScalarTypeId, j: &Json) -> Result<Variant, String> {
+    use VariantScalarTypeId as T;
+    if let Json::Array(items) = j {
+        let values = items
+            .iter()
+            .map(|item| variant(t, item))
+            .collect::<Result<Vec<_>, _>>()?;
+        let array = Array::new(t, values).map_err(|e| format!("{e:?}"))?;
+        return Ok(Variant::Array(Box::new(array)));
+    }
+    let bad = || format!("{j} is not a {t:?}");
+    let int = || -> Result<i128, String> {
+        match j {
+            Json::Null => Ok(0),
+            _ => j
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| j.as_u64().map(i128::from))
+                .ok_or_else(bad),
+        }
+    };
+    let float = || match j {
+        Json::Null => Ok(0.0),
+        _ => j.as_f64().ok_or_else(bad),
+    };
+    let text = || match j {
+        Json::Null => Ok(String::new()),
+        _ => j.as_str().map(str::to_owned).ok_or_else(bad),
+    };
+    let fit = |e| format!("{j} does not fit {t:?}: {e}");
+    Ok(match t {
+        T::Boolean => Variant::Boolean(match j {
+            Json::Null => false,
+            _ => j.as_bool().ok_or_else(bad)?,
+        }),
+        T::SByte => Variant::SByte(int()?.try_into().map_err(fit)?),
+        T::Byte => Variant::Byte(int()?.try_into().map_err(fit)?),
+        T::Int16 => Variant::Int16(int()?.try_into().map_err(fit)?),
+        T::UInt16 => Variant::UInt16(int()?.try_into().map_err(fit)?),
+        T::Int32 => Variant::Int32(int()?.try_into().map_err(fit)?),
+        T::UInt32 => Variant::UInt32(int()?.try_into().map_err(fit)?),
+        T::Int64 => Variant::Int64(int()?.try_into().map_err(fit)?),
+        T::UInt64 => Variant::UInt64(int()?.try_into().map_err(fit)?),
+        T::Float => Variant::Float(float()? as f32),
+        T::Double => Variant::Double(float()?),
+        T::String => Variant::from(text()?),
+        T::DateTime => {
+            let s = text()?;
+            Variant::from(if s.is_empty() {
+                DateTime::epoch()
+            } else {
+                DateTime::parse_from_rfc3339(&s).map_err(|e| format!("{s:?}: {e}"))?
+            })
+        }
+        T::ByteString => Variant::ByteString(ByteString::from(unhex(&text()?).ok_or_else(bad)?)),
+        other => return Err(format!("{other:?} variables are not supported")),
+    })
+}
+
+/// A variant as JSON: numbers, booleans, strings (DateTime as RFC 3339, ByteString as hex), arrays.
+fn json_of(v: &Variant) -> Json {
+    match v {
+        Variant::Boolean(b) => json!(b),
+        Variant::SByte(x) => json!(x),
+        Variant::Byte(x) => json!(x),
+        Variant::Int16(x) => json!(x),
+        Variant::UInt16(x) => json!(x),
+        Variant::Int32(x) => json!(x),
+        Variant::UInt32(x) => json!(x),
+        Variant::Int64(x) => json!(x),
+        Variant::UInt64(x) => json!(x),
+        Variant::Float(x) => json!(x),
+        Variant::Double(x) => json!(x),
+        Variant::String(s) => json!(s.as_ref()),
+        Variant::DateTime(d) => json!(d.to_rfc3339()),
+        Variant::ByteString(b) => json!(hex(b.value.as_deref().unwrap_or_default())),
+        Variant::Array(a) => Json::Array(a.values.iter().map(json_of).collect()),
+        _ => Json::Null,
+    }
+}
+
+impl OpcUaSim {
+    /// Starts the server on `addr` (`127.0.0.1:0` for a free port).
+    pub fn serve(config: &OpcUaSimConfig, addr: &str) -> Result<Self, String> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("ciplink-sim-opcua")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("cannot start the runtime: {e}"))?;
+        // the server starts tasks as it is built
+        let _context = rt.enter();
+        let (public, internal) = rt
+            .block_on(async {
+                let public = TcpListener::bind(addr).await?;
+                let internal = TcpListener::bind("127.0.0.1:0").await?;
+                Ok::<_, std::io::Error>((public, internal))
+            })
+            .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+        let public_addr = public.local_addr().map_err(|e| e.to_string())?;
+        let internal_addr = internal.local_addr().map_err(|e| e.to_string())?;
+
+        let mut tokens: Vec<String> = Vec::new();
+        if config.anonymous {
+            tokens.push(ANONYMOUS_USER_TOKEN_ID.to_string());
+        }
+        let mut builder = ServerBuilder::new()
+            .application_name("ciplink-sim")
+            .application_uri("urn:ciplink:sim:server")
+            .product_uri("urn:ciplink:sim")
+            .create_sample_keypair(true)
+            .pki_dir(std::env::temp_dir().join("ciplink-sim-opcua-pki"))
+            .trust_client_certs(true)
+            .host(public_addr.ip().to_string())
+            .port(public_addr.port())
+            .discovery_urls(vec![format!("opc.tcp://{public_addr}/")])
+            .with_node_manager(simple_node_manager(
+                NamespaceMetadata {
+                    namespace_uri: config.namespace.clone(),
+                    ..Default::default()
+                },
+                "ciplink-sim",
+            ));
+        for (user, pass) in &config.users {
+            let id = format!("user_{user}");
+            builder = builder.add_user_token(&id, ServerUserToken::user_pass(user.as_str(), pass));
+            tokens.push(id);
+        }
+        let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        for (id, policy, mode) in [
+            ("none", SecurityPolicy::None, MessageSecurityMode::None),
+            (
+                "basic256sha256_sign",
+                SecurityPolicy::Basic256Sha256,
+                MessageSecurityMode::Sign,
+            ),
+            (
+                "basic256sha256_sign_encrypt",
+                SecurityPolicy::Basic256Sha256,
+                MessageSecurityMode::SignAndEncrypt,
+            ),
+        ] {
+            builder = builder.add_endpoint(id, ("/", policy, mode, tokens.as_slice()));
+        }
+        let (server, handle) = {
+            let _lock = lock(&BUILD_LOCK);
+            builder.build()?
+        };
+        rt.spawn(server.run_with(internal));
+        // run_with advertises the port it listens on: once it has, advertise the relay's instead, so clients
+        // connect through the relay
+        let info = Arc::clone(handle.info());
+        let started = std::time::Instant::now();
+        while info.port.load(Ordering::SeqCst) != internal_addr.port() {
+            if started.elapsed() > std::time::Duration::from_secs(10) {
+                return Err("the server did not start".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        info.port.store(public_addr.port(), Ordering::SeqCst);
+        let relay = Arc::new(Relay::default());
+        rt.spawn(Arc::clone(&relay).run(public, internal_addr));
+
+        let manager = handle
+            .node_managers()
+            .get_of_type::<SimpleNodeManager>()
+            .ok_or("no node manager")?;
+        let namespace = handle
+            .get_namespace_index(&config.namespace)
+            .ok_or("namespace not registered")?;
+        let mut nodes = IndexMap::new();
+        {
+            let mut space = manager.address_space().write();
+            let mut folders: IndexMap<String, NodeId> = IndexMap::new();
+            for v in &config.variables {
+                let t = scalar_type(&v.data_type)?;
+                let value = variant(t, &v.value)?;
+                let parts: Vec<&str> = v.name.split('.').collect();
+                let mut parent: NodeId = ObjectId::ObjectsFolder.into();
+                for depth in 1..parts.len() {
+                    let path = parts[..depth].join(".");
+                    if let Some(id) = folders.get(&path) {
+                        parent = id.clone();
+                        continue;
+                    }
+                    let id = NodeId::new(namespace, path.clone());
+                    space.add_folder(&id, parts[depth - 1], parts[depth - 1], &parent);
+                    folders.insert(path, id.clone());
+                    parent = id;
+                }
+                let id = NodeId::new(namespace, v.name.clone());
+                let leaf = parts.last().copied().unwrap_or_default();
+                let access = if v.writable {
+                    AccessLevel::CURRENT_READ | AccessLevel::CURRENT_WRITE
+                } else {
+                    AccessLevel::CURRENT_READ
+                };
+                let mut b = VariableBuilder::new(&id, leaf, leaf)
+                    .data_type(NodeId::new(0, t as u32))
+                    .access_level(access)
+                    .user_access_level(access)
+                    .organized_by(parent);
+                if let Variant::Array(a) = &value {
+                    b = b.value_rank(1).array_dimensions(&[a.values.len() as u32]);
+                } else {
+                    b = b.value_rank(-1);
+                }
+                b.value(value).insert(&mut *space);
+                nodes.insert(v.name.clone(), (id, t));
+            }
+        }
+        drop(_context);
+        Ok(OpcUaSim {
+            _rt: rt,
+            handle,
+            manager,
+            nodes,
+            namespace,
+            addr: public_addr,
+            relay,
+        })
+    }
+
+    /// Where clients connect.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// The endpoint URL, `opc.tcp://127.0.0.1:PORT/`.
+    pub fn url(&self) -> String {
+        format!("opc.tcp://{}/", self.addr)
+    }
+
+    /// The namespace index of the variables.
+    pub fn namespace(&self) -> u16 {
+        self.namespace
+    }
+
+    /// The NodeId string of a variable: `ns=2;s=Line1.Speed`.
+    pub fn node_id(&self, name: &str) -> String {
+        format!("ns={};s={name}", self.namespace)
+    }
+
+    fn node(&self, name: &str) -> Result<&(NodeId, VariantScalarTypeId), String> {
+        self.nodes
+            .get(name)
+            .ok_or_else(|| format!("no variable {name:?}"))
+    }
+
+    /// The value of a variable as JSON.
+    pub fn value(&self, name: &str) -> Result<Json, String> {
+        let (id, _) = self.node(name)?;
+        let space = self.manager.address_space().read();
+        let Some(opcua::server::address_space::NodeType::Variable(v)) = space.find(id) else {
+            return Err(format!("no variable {name:?}"));
+        };
+        let dv = v.value(
+            TimestampsToReturn::Neither,
+            &Default::default(),
+            &Default::default(),
+            0.0,
+        );
+        Ok(dv.value.as_ref().map(json_of).unwrap_or(Json::Null))
+    }
+
+    /// Sets a variable, notifying its monitored items.
+    pub fn set(&self, name: &str, value: &Json) -> Result<(), String> {
+        let (id, t) = self.node(name)?;
+        let value = variant(*t, value)?;
+        self.manager
+            .set_value(
+                self.handle.subscriptions(),
+                id,
+                None,
+                DataValue::new_now(value),
+            )
+            .map_err(|e: StatusCode| e.to_string())
+    }
+
+    /// Closes every client connection now (the server keeps the sessions, so clients can reactivate them).
+    pub fn close_connections(&self) {
+        self.relay.close_all();
+    }
+
+    /// While true, new connections are closed at once.
+    pub fn refuse_connections(&self, refuse: bool) {
+        self.relay.refuse.store(refuse, Ordering::SeqCst);
+    }
+
+    /// One command of the binary's standard input (see `ciplink-sim --help`).
+    pub fn command(&self, request: &Json) -> Result<Json, String> {
+        let name = || {
+            request
+                .get("name")
+                .and_then(Json::as_str)
+                .ok_or("name is missing")
+        };
+        match request
+            .get("cmd")
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+        {
+            "value" => self.value(name()?),
+            "set" => {
+                self.set(name()?, request.get("value").unwrap_or(&Json::Null))?;
+                Ok(Json::Null)
+            }
+            "fault" => {
+                let fault = request.get("fault").cloned().unwrap_or(Json::Null);
+                if fault.get("close_connections").and_then(Json::as_bool) == Some(true) {
+                    self.close_connections();
+                }
+                if let Some(refuse) = fault.get("refuse_connections").and_then(Json::as_bool) {
+                    self.refuse_connections(refuse);
+                }
+                Ok(Json::Null)
+            }
+            "clear_faults" => {
+                self.refuse_connections(false);
+                Ok(Json::Null)
+            }
+            other => Err(format!("unknown command {other:?}")),
+        }
+    }
+}
+
+impl Drop for OpcUaSim {
+    fn drop(&mut self) {
+        self.handle.cancel();
+        self.relay.close_all();
+    }
+}
