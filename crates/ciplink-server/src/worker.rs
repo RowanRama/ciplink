@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value as Json, json};
 
 use crate::config::PlcConfig;
-use crate::kinds::{Kind, PlcState, Quality};
+use crate::kinds::{PlcState, Quality, WriteErrorKind};
 use crate::planner::{self, Read};
 use crate::plc::{Catalog, Factory, Plc};
 use crate::rules::{Group, Rules, truthy};
@@ -84,14 +84,14 @@ pub struct WriteResult {
     /// Why it failed.
     pub error: Option<String>,
     /// The error kind (`refused`, `comm`, ciplink's kinds, or the service's checks).
-    pub kind: Option<Kind>,
+    pub kind: Option<WriteErrorKind>,
     /// The value read back after the write, null if it could not be read.
     pub value: Json,
 }
 
 impl WriteResult {
     /// A failed write.
-    pub fn failed(error: impl Into<String>, kind: impl Into<Kind>) -> Self {
+    pub fn failed(error: impl Into<String>, kind: impl Into<WriteErrorKind>) -> Self {
         WriteResult {
             ok: false,
             error: Some(error.into()),

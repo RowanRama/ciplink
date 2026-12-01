@@ -47,8 +47,8 @@ are inside the service, so every protocol gets them.
 - `QName { plc, tag }` (`tagpath.rs`): a qualified name. `QName::split` is the one place a `plc/tag` string is
   split (the config's `qualify` and the pages file use it).
 - `tagpath::segments` is the one tag-path parser: the planner's strict tokenizer, the tag settings and the test
-  driver all build on it. The `--mock` driver keeps its own parser because it emulates ciplink's error kinds.
-- `kinds.rs`: `PlcState`, `Quality` and `Kind` (a write's error kind: ciplink's kinds plus `not_allowed`,
+  driver all build on it. The `--mock` driver keeps its own parser because it emulates ciplink's error kinds (it shares `program_split`).
+- `kinds.rs`: `PlcState`, `Quality` and `WriteErrorKind` (a write's error kind: ciplink's kinds plus `not_allowed`,
   `not_writable`, `out_of_range`, `busy`). They serialize to the same lowercase strings as before.
 - `Update`: a changed cache entry serialized at most once (`OnceLock`), however many clients get it.
 - `TagInfo`: the info record; `to_json` is the WebSocket protocol's `info` entry.

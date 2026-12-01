@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::audit::{Audit, iso_now};
 use crate::config::{Config, TokenConfig};
-use crate::kinds::{Kind, PlcState};
+use crate::kinds::{PlcState, WriteErrorKind};
 use crate::pages::Pages;
 use crate::rules::{Rules, glob_match, truthy};
 use crate::tagpath::{QName, canonical, split_bit};
@@ -711,13 +711,14 @@ impl TagService {
         let mut tags: IndexMap<String, QName> = IndexMap::new();
         match names {
             None => {
-                let page = page.ok_or("missing field 'tags'")?;
+                let page = page.ok_or("a subscription needs names or a page")?;
                 follow = Some(page.to_owned());
                 for qname in self.pages.of(page) {
                     tags.insert(self.client_name(&qname), self.resolved(&qname));
                 }
             }
             Some(names) => {
+                // the service's own limit, for every protocol (the WebSocket sink checks it first, before qualifying)
                 let max = self.shared.config.max_tags_per_sub;
                 if names.len() > max {
                     return Err(format!("at most {max} tags per subscription"));
@@ -936,7 +937,7 @@ impl TagService {
 
     // -------------------------------------------------------------------------------------------- writes
 
-    fn reject(&self, error: &str, kind: impl Into<Kind>) -> WriteResult {
+    fn reject(&self, error: &str, kind: impl Into<WriteErrorKind>) -> WriteResult {
         self.shared.write_rejects.fetch_add(1, Ordering::Relaxed);
         WriteResult::failed(error, kind)
     }
@@ -1002,7 +1003,7 @@ impl TagService {
         let release = momentary.is_some_and(Momentary::is_release);
         let max = self.shared.config.max_writes_per_session;
         if checked.is_ok() && !release && self.clients.get(&id).is_some_and(|c| c.writes >= max) {
-            checked = Err(self.reject("too many writes queued", Kind::Busy));
+            checked = Err(self.reject("too many writes queued", WriteErrorKind::Busy));
         }
         let queued = checked.is_ok();
         if queued && let Some(c) = self.clients.get_mut(&id) {
@@ -1026,7 +1027,7 @@ impl TagService {
             name: name.to_owned(),
             momentary,
             queued,
-            result: WriteResult::failed("", Kind::Busy),
+            result: WriteResult::failed("", WriteErrorKind::Busy),
         };
         let done = move |result: WriteResult| {
             if let Some((audit_tx, mut line)) = audit {
@@ -1070,7 +1071,7 @@ impl TagService {
             Ok(q) => q,
             Err(err) => return (None, Json::Null, Err(self.reject(&err, BAD_REQUEST))),
         };
-        let fail = |old: Json, error: &str, kind: Kind| {
+        let fail = |old: Json, error: &str, kind: WriteErrorKind| {
             (Some(qname.clone()), old, Err(self.reject(error, kind)))
         };
         if value.is_null() {
@@ -1107,15 +1108,15 @@ impl TagService {
                 &qname.to_string(),
             ],
         ) {
-            return fail(old, "not allowed", Kind::NotAllowed);
+            return fail(old, "not allowed", WriteErrorKind::NotAllowed);
         }
         let rule = self.shared.rules.effective(&qname.plc, &qname.tag);
         if !truthy(rule.get("writable")) {
-            return fail(old, "not writable", Kind::NotWritable);
+            return fail(old, "not writable", WriteErrorKind::NotWritable);
         }
         let bound = |key: &str| rule.get(key).and_then(Json::as_f64);
         if !in_range(value, bound("min"), bound("max")) {
-            return fail(old, "out of range", Kind::OutOfRange);
+            return fail(old, "out of range", WriteErrorKind::OutOfRange);
         }
         match from_json(value) {
             Some(converted) => (Some(qname), old, Ok(converted)),
@@ -1146,7 +1147,7 @@ impl TagService {
             && let Some(qname) = qname
         {
             // a release the PLC never got is sent again
-            if result.ok || result.kind.is_some_and(Kind::is_final) {
+            if result.ok || result.kind.is_some_and(WriteErrorKind::is_final) {
                 self.owed.remove(&qname);
             } else {
                 let connected = self

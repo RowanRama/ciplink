@@ -86,7 +86,7 @@ named!(Quality);
 
 /// Why a write failed: a kind of the driver, or one of the server's own checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
+pub enum WriteErrorKind {
     /// The driver's (or the controller's) error kind; `comm` for a lost connection, `refused` while not connected,
     /// `bad_request` for a bad name.
     Core(ciplink::ErrorKind),
@@ -100,15 +100,15 @@ pub enum Kind {
     Busy,
 }
 
-impl Kind {
+impl WriteErrorKind {
     /// The kind's name: ciplink's names and `not_allowed`, `not_writable`, `out_of_range`, `busy`.
     pub fn as_str(self) -> &'static str {
         match self {
-            Kind::Core(kind) => kind.as_str(),
-            Kind::NotAllowed => "not_allowed",
-            Kind::NotWritable => "not_writable",
-            Kind::OutOfRange => "out_of_range",
-            Kind::Busy => "busy",
+            WriteErrorKind::Core(kind) => kind.as_str(),
+            WriteErrorKind::NotAllowed => "not_allowed",
+            WriteErrorKind::NotWritable => "not_writable",
+            WriteErrorKind::OutOfRange => "out_of_range",
+            WriteErrorKind::Busy => "busy",
         }
     }
 
@@ -117,21 +117,21 @@ impl Kind {
         use ciplink::ErrorKind as E;
         matches!(
             self,
-            Kind::NotAllowed
-                | Kind::NotWritable
-                | Kind::OutOfRange
-                | Kind::Core(E::BadRequest | E::NotFound | E::Access | E::BadValue)
+            WriteErrorKind::NotAllowed
+                | WriteErrorKind::NotWritable
+                | WriteErrorKind::OutOfRange
+                | WriteErrorKind::Core(E::BadRequest | E::NotFound | E::Access | E::BadValue)
         )
     }
 }
 
-impl From<ciplink::ErrorKind> for Kind {
+impl From<ciplink::ErrorKind> for WriteErrorKind {
     fn from(kind: ciplink::ErrorKind) -> Self {
-        Kind::Core(kind)
+        WriteErrorKind::Core(kind)
     }
 }
 
-named!(Kind);
+named!(WriteErrorKind);
 
 #[cfg(test)]
 mod tests {
@@ -142,12 +142,12 @@ mod tests {
     fn wire_names() {
         assert_eq!(json!(PlcState::Disconnected), json!("disconnected"));
         assert_eq!(json!(Quality::Stale), json!("stale"));
-        assert_eq!(json!(Kind::OutOfRange), json!("out_of_range"));
+        assert_eq!(json!(WriteErrorKind::OutOfRange), json!("out_of_range"));
         assert_eq!(
-            json!(Kind::from(ciplink::ErrorKind::TableChanged)),
+            json!(WriteErrorKind::from(ciplink::ErrorKind::TableChanged)),
             json!("table_changed")
         );
-        assert!(Kind::NotWritable.is_final() && !Kind::Busy.is_final());
-        assert!(!Kind::Core(ciplink::ErrorKind::Refused).is_final());
+        assert!(WriteErrorKind::NotWritable.is_final() && !WriteErrorKind::Busy.is_final());
+        assert!(!WriteErrorKind::Core(ciplink::ErrorKind::Refused).is_final());
     }
 }

@@ -1181,3 +1181,45 @@ async fn ask_runs_a_call_on_the_service_task() {
     });
     assert_eq!(states, Some(vec![("P".to_owned(), PlcState::Connected)]));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_write_or_press_of_a_name_that_is_no_string_is_refused() {
+    let mut h = hub();
+    let (id, outbox) = h.session("op");
+    let refused = json!([false, "tag names must be strings", "bad_request", null]);
+    assert_eq!(h.write((id, &outbox), json!(5), json!(1)).await, refused);
+    h.handle(
+        (id, &outbox),
+        &json!({"op": "momentary", "id": 1, "tag": null, "action": "press"}),
+    );
+    assert_eq!(result(&h.ack(&outbox, 1).await), refused);
+    assert!(h.fake.lock().attempts.is_empty());
+    assert_eq!(h.counters().1, 2);
+    let got: Vec<Json> = h
+        .audit(2)
+        .iter()
+        .map(|l| json!([l["tag"], l["old"], l["kind"], l["momentary"]]))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            json!(["5", null, "bad_request", null]),
+            json!(["None", null, "bad_request", "press"])
+        ]
+    );
+}
+
+#[test]
+fn a_request_queued_before_its_client_closed_is_dropped() {
+    let mut h = hub();
+    let (id, outbox) = h.session("op");
+    control(&outbox); // the session's hello
+    h.hub.dispatch(Msg::Close(id));
+    h.handle(
+        (id, &outbox),
+        &json!({"op": "sub", "id": 1, "tags": ["Speed"]}),
+    );
+    ws::handle(&mut h.hub, id, &outbox, "not json");
+    assert!(control(&outbox).is_empty());
+    assert!(h.refs("P/Speed").is_empty());
+}
