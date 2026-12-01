@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- :sparkles: the tag server publishes to MQTT: an optional `[mqtt]` table makes it an Eclipse Sparkplug B edge
+  node with a device per PLC (NBIRTH/NDEATH with `bdSeq` and the NDEATH as the MQTT will, DBIRTH with every metric,
+  DDATA by exception with `seq` wrapping at 255, DDEATH when a PLC disconnects, rebirth on NCMD
+  `Node Control/Rebirth`), or plain JSON (a retained topic per tag). DCMD writes are off unless `write_token` names a
+  token, whose write patterns and the usual write checks and audit log then apply. Broker URL `mqtt://` or
+  `mqtts://` (TLS with a CA file or the system's roots), client id, credentials, keep-alive and the QoS of data.
+  See [The tag server](server.md#mqtt-and-sparkplug-b).
 - :sparkles: tag server diagnostics: `GET /metrics` serves the server's and each PLC's counters in the Prometheus
   text format (labelled by PLC name, never the address), and `GET /status` is a self-refreshing status page for
   technicians (connection state and how long it has been up or down, last error, reconnects, cycle times, missing tags, clients,

@@ -177,9 +177,10 @@ name), and the read planner is not used for it (reads
 are batched by the PLC's item limit).
 
 The config is checked at startup, and a mistake stops the server with a message naming it: an unknown key in
-`[server]`, `[plc.X]` or `[token.X]` or an unknown top-level table such as `[plcs.X]` (a typo would otherwise be
+`[server]`, `[plc.X]`, `[token.X]` or `[mqtt]` or an unknown top-level table such as `[plcs.X]` (a typo would otherwise be
 silently ignored), an empty token secret, two tokens with the same secret, a zero `cycle_ms`,
-`momentary_timeout_ms` or limit, or a negative `grace_s`.
+`momentary_timeout_ms` or limit, a negative `grace_s`, or an `[mqtt]` tag of an unknown PLC or a
+`write_token` that is not a token.
 
 Relative file paths are relative to the config file. A complete example is
 the Test Bench example of [ciplink-tagserver](https://github.com/RowanRama/ciplink-tagserver/tree/main/examples/bench).
@@ -470,6 +471,92 @@ Both are needed, and a file that cannot be read stops the server at startup. Cli
 `wss://host:port/ws` and fetch `https://host:port/tags`; the certificate must be one the browser trusts for that
 host name (your CA's, or a public one behind a DNS name). The key file is read at startup only: restart the
 server after renewing the certificate. A client gets `hello_timeout_ms` for its TLS handshake too.
+
+## MQTT and Sparkplug B
+
+The server can also publish tags to an MQTT broker, as an [Eclipse Sparkplug B](https://sparkplug.eclipse.org/)
+3.0 edge node (the default) or as plain JSON. It is off unless the config has an `[mqtt]` table:
+
+```toml
+[mqtt]
+broker = "mqtt://192.0.2.10:1883"    # mqtts:// for TLS; default ports 1883 and 8883
+group_id = "Plant1"                  # Sparkplug group id
+edge_node_id = "Line1Server"         # Sparkplug edge node id: this server
+tags = ["PLC1/Line1.Speed", "PLC1/Line1.Count", "Line2/Tank.Level"]
+# client_id = "Line1Server"          # default: the edge node id
+# ca_file = "certs/broker-ca.pem"    # mqtts://: the broker's CA (default: the system's trusted roots)
+# username = "ciplink"
+# password = "change-me"
+# keep_alive_s = 30
+# qos = 0                            # QoS of DDATA, 0 or 1
+# write_token = "scada"              # turns DCMD writes on, with this token's write patterns
+# mode = "sparkplug"                 # or "json" (see below)
+```
+
+`tags` are named as clients name them (qualified, or unqualified with one PLC) and are read at tier 1 all the time,
+like a screen that never closes, at their poll group's rate. A broker that cannot be reached does not stop the
+server: it tries again every 2 seconds and logs why it failed.
+
+**Topics.** The server is the edge node `<group_id>/<edge_node_id>`; each PLC with tags in the list is a device
+named as the PLC.
+
+| Message | Topic | When |
+|---|---|---|
+| NBIRTH | `spBv1.0/<group>/NBIRTH/<node>` | connected to the broker; a rebirth request |
+| DBIRTH | `spBv1.0/<group>/DBIRTH/<node>/<plc>` | the PLC's first values after it connects (or after the NBIRTH, for a PLC already up); again when a tag's type changes (a download) |
+| DDATA | `spBv1.0/<group>/DDATA/<node>/<plc>` | the tags whose value changed (report by exception: each poll, with the tag's `deadband`) |
+| DDEATH | `spBv1.0/<group>/DDEATH/<node>/<plc>` | the PLC disconnects |
+| NDEATH | `spBv1.0/<group>/NDEATH/<node>` | the MQTT will: the broker publishes it when the server dies or its network drops; also published on a clean stop |
+| NCMD | `spBv1.0/<group>/NCMD/<node>` (subscribed) | `Node Control/Rebirth` = true: NBIRTH and every DBIRTH again |
+| DCMD | `spBv1.0/<group>/DCMD/<node>/+` (subscribed only with `write_token`) | writes, see below |
+
+Births and DDEATH use QoS 0, the NDEATH QoS 1 and DDATA the configured `qos`; nothing is retained. While the
+broker is away nothing is queued: the reconnect publishes a new NBIRTH and DBIRTHs with the current values.
+
+**Metrics.** A metric is named as the tag in `tags` without its PLC (`Line1.Speed`, `Program:Main.Count`), with an
+alias numbered from 1 in `tags` order (unique in the node). DBIRTH carries every metric of the PLC with its name,
+alias, data type, value and the time it was read; DDATA carries only the changed metrics, by alias, with their
+read time. A tag that is missing or whose read fails is published with `is_null` set; a value that only went
+stale (the PLC is disconnecting) is left to the DDEATH.
+
+| PLC type | Sparkplug data type |
+|---|---|
+| BOOL, a bit (`Word.3`) | Boolean (11) |
+| SINT, INT, DINT, LINT | Int8 (1), Int16 (2), Int32 (3), Int64 (4) |
+| USINT, UINT, UDINT, ULINT | UInt8 (5), UInt16 (6), UInt32 (7), UInt64 (8) |
+| REAL, LREAL | Float (9), Double (10) |
+| STRING | String (12) |
+| structures, arrays, BYTE/WORD/DWORD/LWORD (lists of bools), anything else | String (12) holding the value as JSON text |
+
+Int8 to Int32 values are sent in `int_value` as 32-bit two's complement and Int64 in `long_value`. A tag whose
+type is not known at its birth (no such tag) is a String; if its type becomes known later, the PLC's DBIRTH is
+sent again.
+
+**Sequence numbers.** NBIRTH carries `bdSeq` (Int64) and `Node Control/Rebirth` (Boolean, false). `bdSeq` is 0
+when the server starts and one more on each new connection to the broker (255 wraps to 0); the will registered with
+that connection is an NDEATH with the same `bdSeq`, so a host can pair them. `seq` is 0 in NBIRTH and one more in
+each DBIRTH, DDATA and DDEATH, wrapping from 255 to 0; NDEATH has none.
+
+**DCMD writes** are off unless `write_token` names a `[token.X]`. Then a DCMD metric (by alias or by name) of a
+published tag is written as a WebSocket client with that token would write it: the token's write patterns, the
+`writable` rule, `min`/`max`, the limit of queued writes and the audit log (with the token's name) all apply.
+Values are taken by the metric's data type (JSON text for a String metric of a structure or array). Sparkplug has
+no reply to a command: the new value comes back as DDATA, and a refused or failed write is logged and audited.
+
+Not supported: the primary host `STATE` topic, templates, datasets, metric properties and historical values.
+
+**Plain JSON.** With `mode = "json"` each tag is a retained topic `<topic_prefix>/<plc>/<tag>` holding
+`{"value": 12.5, "quality": "good", "t": 1767225600000, "error": null}`, published at `qos` whenever the value or
+its quality changes (including `stale` when the PLC disconnects). `<topic_prefix>/status` is a retained `online`,
+and `offline` (the will, and on a clean stop). JSON mode does not take writes.
+
+```toml
+[mqtt]
+broker = "mqtt://192.0.2.10"
+mode = "json"
+topic_prefix = "site1"               # default "ciplink"
+tags = ["PLC1/Line1.Speed"]
+```
 
 ## Limits
 
