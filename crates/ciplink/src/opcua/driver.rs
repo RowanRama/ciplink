@@ -415,6 +415,8 @@ struct PushSub {
     id: Mutex<Option<u32>>,
     /// Per tag, the sequence number of the notification message its value last came from.
     applied: Mutex<Vec<u32>>,
+    /// Created on the current session (or being created).
+    created: AtomicBool,
 }
 
 /// Delivers the data changes of `msg`: a tag takes a value only from a message at least as new as the one it
@@ -515,6 +517,13 @@ fn fail_subs(subs: &Subs, error: &Error) {
 async fn refresh(session: Arc<Session>, subs: Subs) {
     session.trigger_publish_now();
     for sub in live(&subs) {
+        if !sub.created.load(Ordering::SeqCst) {
+            // made while the link was down: create it now (the server sends its values)
+            if let Err(e) = create_on(Arc::clone(&session), Arc::clone(&sub)).await {
+                sub.shared.deliver(Err(e));
+            }
+            continue;
+        }
         let before = lock(&sub.applied).clone();
         let tags = sub.shared.tags();
         let mut ids = Vec::new();
@@ -540,6 +549,85 @@ async fn refresh(session: Arc<Session>, subs: Subs) {
         drop(applied);
         sub.shared.deliver_items(items);
     }
+}
+
+/// Creates `sub` on the server: an OPC UA subscription at its interval with a monitored item per tag. Does nothing
+/// if it was created on this session already.
+async fn create_on(session: Arc<Session>, sub: Arc<PushSub>) -> Result<()> {
+    if sub.created.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let result = create_now(&session, &sub).await;
+    if result.is_err() {
+        sub.created.store(false, Ordering::SeqCst);
+    }
+    result
+}
+
+async fn create_now(session: &Arc<Session>, sub: &Arc<PushSub>) -> Result<()> {
+    let tags = sub.shared.tags().to_vec();
+    let mut nodes = Vec::new();
+    let mut errors = Vec::new();
+    for (i, tag) in tags.iter().enumerate() {
+        match resolve(session, tag).await {
+            Ok(node) => nodes.push((i, node)),
+            Err(e) => errors.push((i, failed(tag, e))),
+        }
+    }
+    sub.shared.deliver_items(errors);
+    lock(&sub.applied).fill(0);
+    let callback = Notifier {
+        sub: Arc::clone(sub),
+        session: Arc::downgrade(session),
+        last: 0,
+    };
+    // a keep-alive message about every second (or every interval, if longer): it also shows messages
+    // lost with a connection; the subscription is kept for 3 of them without a client
+    let millis = sub.interval.as_millis().max(1);
+    let keep_alive = u32::try_from(1000_u128.div_ceil(millis))
+        .unwrap_or(1)
+        .clamp(1, 1000);
+    let id = session
+        .create_subscription(
+            sub.interval,
+            keep_alive * 3,
+            keep_alive,
+            0,
+            0,
+            true,
+            callback,
+        )
+        .await
+        .map_err(|e| comm_error(&e))?;
+    *lock(&sub.id) = Some(id);
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let items = nodes
+        .iter()
+        .map(|(i, node)| MonitoredItemCreateRequest {
+            item_to_monitor: read_id(node, AttributeId::Value),
+            monitoring_mode: MonitoringMode::Reporting,
+            requested_parameters: MonitoringParameters {
+                client_handle: *i as u32 + 1,
+                sampling_interval: sub.interval.as_secs_f64() * 1000.0,
+                filter: ExtensionObject::null(),
+                queue_size: 1,
+                discard_oldest: true,
+            },
+        })
+        .collect();
+    let created = session
+        .create_monitored_items(id, TimestampsToReturn::Neither, items)
+        .await
+        .map_err(|e| comm_error(&e))?;
+    let refused = nodes
+        .iter()
+        .zip(created)
+        .filter(|(_, c)| c.result.status_code.is_bad())
+        .map(|((i, _), c)| (*i, failed(&tags[*i], status_error(c.result.status_code))));
+    sub.shared.deliver_items(refused.collect::<Vec<_>>());
+    Ok(())
 }
 
 /// Drives the library's session event loop and turns its events into the link state.
@@ -818,78 +906,13 @@ impl OpcUa {
         }
     }
 
-    /// Creates `sub` on the server: an OPC UA subscription at its interval with a monitored item per tag.
+    /// Creates `sub` on the server (see [`create_on`]).
     fn create(&self, sub: &Arc<PushSub>) -> Result<()> {
         let session = self.session()?;
-        let sub = Arc::clone(sub);
-        self.run(async move {
-            let tags = sub.shared.tags().to_vec();
-            let mut nodes = Vec::new();
-            let mut errors = Vec::new();
-            for (i, tag) in tags.iter().enumerate() {
-                match resolve(&session, tag).await {
-                    Ok(node) => nodes.push((i, node)),
-                    Err(e) => errors.push((i, failed(tag, e))),
-                }
-            }
-            sub.shared.deliver_items(errors);
-            lock(&sub.applied).fill(0);
-            let callback = Notifier {
-                sub: Arc::clone(&sub),
-                session: Arc::downgrade(&session),
-                last: 0,
-            };
-            // a keep-alive message about every second (or every interval, if longer): it also shows messages
-            // lost with a connection; the subscription is kept for 3 of them without a client
-            let millis = sub.interval.as_millis().max(1);
-            let keep_alive = u32::try_from(1000_u128.div_ceil(millis))
-                .unwrap_or(1)
-                .clamp(1, 1000);
-            let id = session
-                .create_subscription(
-                    sub.interval,
-                    keep_alive * 3,
-                    keep_alive,
-                    0,
-                    0,
-                    true,
-                    callback,
-                )
-                .await
-                .map_err(|e| comm_error(&e))?;
-            *lock(&sub.id) = Some(id);
-            if nodes.is_empty() {
-                return Ok(());
-            }
-            let items = nodes
-                .iter()
-                .map(|(i, node)| MonitoredItemCreateRequest {
-                    item_to_monitor: read_id(node, AttributeId::Value),
-                    monitoring_mode: MonitoringMode::Reporting,
-                    requested_parameters: MonitoringParameters {
-                        client_handle: *i as u32 + 1,
-                        sampling_interval: sub.interval.as_secs_f64() * 1000.0,
-                        filter: ExtensionObject::null(),
-                        queue_size: 1,
-                        discard_oldest: true,
-                    },
-                })
-                .collect();
-            let created = session
-                .create_monitored_items(id, TimestampsToReturn::Neither, items)
-                .await
-                .map_err(|e| comm_error(&e))?;
-            let refused = nodes
-                .iter()
-                .zip(created)
-                .filter(|(_, c)| c.result.status_code.is_bad())
-                .map(|((i, _), c)| (*i, failed(&tags[*i], status_error(c.result.status_code))));
-            sub.shared.deliver_items(refused.collect::<Vec<_>>());
-            Ok(())
-        })
+        self.run(create_on(session, Arc::clone(sub)))
     }
 
-    /// Registers a pushed subscription and creates it on the server if connected (else at the next open).
+    /// Registers a pushed subscription and creates it on the server if connected (else when the link is up again).
     fn add_subscription(&mut self, sub: Arc<PushSub>) -> Result<()> {
         self.prune();
         lock(&self.subs).push(Arc::clone(&sub));
@@ -1268,6 +1291,7 @@ impl Protocol for OpcUa {
         // a new session: create the subscriptions made before it
         self.prune();
         for sub in live(&self.subs) {
+            sub.created.store(false, Ordering::SeqCst);
             if let Err(e) = self.create(&sub) {
                 sub.shared.deliver(Err(e));
             }
@@ -1506,6 +1530,7 @@ impl OpcUaDriver {
             shared,
             interval,
             id: Mutex::new(None),
+            created: AtomicBool::new(false),
         });
         self.run(move |p| p.add_subscription(sub))?;
         Ok(subscription)

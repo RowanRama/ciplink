@@ -405,6 +405,40 @@ fn a_lost_connection_reconnects_and_subscriptions_resume() {
 }
 
 #[test]
+fn a_subscription_made_while_the_link_is_down_starts_when_it_is_up() {
+    let sim = sim();
+    let d = OpcUaDriver::with_session(&sim.url(), options(), fast_reconnect()).expect("driver");
+    assert!(d.open().expect("open"));
+    sim.refuse_connections(true);
+    sim.close_connections();
+    wait_for("the loss", || !d.connected());
+    let count = sim.node_id("Line1.Count");
+    let sub = d
+        .subscribe(
+            &[count.as_str()],
+            SubscribeOptions {
+                interval: Duration::from_millis(50),
+                deadband: None,
+            },
+        )
+        .expect("subscribe");
+    let first = sub
+        .recv_timeout(Duration::from_secs(5))
+        .expect("not connected");
+    assert!(first.results[0].error.is_some());
+    sim.refuse_connections(false);
+    wait_for("the value once reconnected", || {
+        sub.recv_timeout(Duration::from_millis(100))
+            .is_some_and(|c| c.results[0].value == Some(Value::DInt(-300)))
+    });
+    sim.set("Line1.Count", &json!(21)).expect("set");
+    wait_for("a change", || {
+        sub.recv_timeout(Duration::from_millis(100))
+            .is_some_and(|c| c.results[0].value == Some(Value::DInt(21)))
+    });
+}
+
+#[test]
 fn without_reconnect_a_lost_connection_stays_closed() {
     let sim = sim();
     let d = open(&sim);
