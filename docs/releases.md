@@ -6,7 +6,9 @@
   `opc.tcp` (security None, Basic256Sha256, Aes128_Sha256_RsaOaep or Aes256_Sha256_RsaPss with Sign or
   SignAndEncrypt; anonymous or username/password; NodeId strings such as `ns=2;s=Line1.Speed` or
   `nsu=urn:example;s=Line1.Speed`). Subscriptions are OPC UA monitored items, and a lost connection reconnects by
-  reactivating the session. Python `ciplink.OpcUaDriver`, Rust `ciplink::opcua` (cargo feature `opcua`, built on
+  reactivating the session (subscriptions the server lost, after a restart say, are made again). Requests are split
+  at the server's MaxNodesPerRead / MaxNodesPerWrite, and the client certificate lives in a per-user PKI directory.
+  Python `ciplink.OpcUaDriver`, Rust `ciplink::opcua` (cargo feature `opcua`, built on
   async-opcua), C `ciplink_opcua_new` and `ciplink_opcua_browse`, C++ `ciplink::OpcUa`, C# `OpcUaDriver`. The
   simulator serves an OPC UA server for a config with an `"opcua"` key. See [OPC UA client](opcua-client.md).
 - :boom: Rust: the core no longer builds Python objects. `PyObj` and `LogixDriver::tags_py`, `data_types_py`,

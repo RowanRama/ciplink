@@ -156,3 +156,10 @@ The C, C++ and C# examples in this wiki are fragments: put them inside `main` (C
 - Source: [github.com/RowanRama/ciplink](https://github.com/RowanRama/ciplink)
 - Packages: [PyPI](https://pypi.org/project/ciplink/), [crates.io](https://crates.io/crates/ciplink),
   [NuGet](https://www.nuget.org/packages/Ciplink), [GitHub releases](https://github.com/RowanRama/ciplink/releases)
+
+## Third-party licences
+
+ciplink is MIT licensed. The OPC UA client in the Python package and the C library (and so the C++ and C#
+bindings) includes [async-opcua](https://github.com/freeopcua/async-opcua), licensed under the
+[Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); its source is available from that repository and from
+[crates.io](https://crates.io/crates/async-opcua).

@@ -113,18 +113,22 @@ a session.
 | Security mode | `security_mode` | `security_mode` | `SecurityMode` | `"None"` |
 | User name and password | `username`, `password` | `username`, `password` | `Username`, `Password` | anonymous |
 | Client certificate and key | `certificate_path`, `private_key_path` | `certificate_path`, `private_key_path` | `CertificatePath`, `PrivateKeyPath` | a self-signed one in `pki_dir` |
-| PKI directory | `pki_dir` | `pki_dir` | `PkiDir` | `ciplink-opcua-pki` in the temporary directory |
+| PKI directory | `pki_dir` | `pki_dir` | `PkiDir` | per user (below) |
 | Accept any server certificate | `trust_server_certs` | `trust_server_certs` | `TrustServerCerts` | true |
-| Request timeout (seconds) | `timeout` | `timeout` | `SocketTimeout` | 10 |
+| Request timeout (seconds) | `timeout` | `timeout` | `Timeout` | 10 |
 
 - **Policies**: `None`, `Basic256Sha256`, `Aes128_Sha256_RsaOaep` and `Aes256_Sha256_RsaPss`; **modes**: `None`
   (with policy `None` only), `Sign` and `SignAndEncrypt`. The server must offer the combination (the error of
   `open` says which one was asked for). The deprecated `Basic128Rsa15` and `Basic256` are not offered.
 - **Client certificate**: a signed or encrypted channel needs an application instance certificate. Without
   `certificate_path` the driver makes a self-signed one (application URI `urn:ciplink:client`) in `pki_dir/own`
-  and `pki_dir/private` the first time and reuses it. Most servers reject an unknown client certificate until an
-  administrator trusts it: set `pki_dir` to a lasting folder so the certificate the server was told to trust stays
+  and `pki_dir/private` the first time and reuses it. `certificate_path` and `private_key_path` go together (one
+  without the other is an error of `open`). Most servers reject an unknown client certificate until an
+  administrator trusts it, so keep `pki_dir` the same so that the certificate the server was told to trust stays
   the same.
+- **PKI directory**: by default per user, so no other user of the computer can read the client key or plant a
+  trusted server certificate: `%LOCALAPPDATA%\ciplink\opcua-pki` on Windows, `$XDG_DATA_HOME/ciplink/opcua-pki`
+  (else `~/.local/share/ciplink/opcua-pki`) elsewhere.
 - **Server certificate**: by default any server certificate is accepted (and copied to `pki_dir/trusted`). With
   `trust_server_certs=False` the server certificate must already be in `pki_dir/trusted` and pass the time, host
   name and application URI checks; a new one lands in `pki_dir/rejected` and `open` fails.
@@ -174,8 +178,8 @@ the status name and code in the message (`BadNodeIdUnknown (0x80340000)`).
 Structures (ExtensionObject), DataValue and DiagnosticInfo values are not decoded: the tag's error says so
 (`bad_request`). A node whose value is null is an error of kind `other`.
 
-A write converts the value to the node's type, which the driver reads once per node (its DataType attribute, else
-the type of its current value) and remembers: integers are range checked (`bad_value` if out of range), any number
+A write converts the value to the node's type, which the driver reads once per node (its DataType attribute, else,
+for a node declared BaseDataType or another abstract type, the type of its current value) and remembers: integers are range checked (`bad_value` if out of range), any number
 writes to Float and Double, `True`/`False` or 0/1 to Boolean, a string in RFC 3339 form to DateTime, `bytes` to
 ByteString, a list to an array. A node the server refuses to write is `access` (`BadNotWritable`,
 `BadUserAccessDenied`) or `bad_value` (`BadTypeMismatch`, `BadOutOfRange`).
@@ -198,7 +202,9 @@ absolute change of a numeric value) is applied by the driver, so it works on eve
 (unknown, not readable) is that tag's error. A subscription made before `open`, or while reconnecting, is created
 on the server when the session is up.
 
-The server sends a keep-alive about every second when nothing changes, so a lost connection shows quickly.
+The server sends a keep-alive about every second when nothing changes, so a lost connection shows quickly. It keeps
+a subscription for at least 60 seconds without a client (or less, if that is its limit), so a shorter outage loses
+nothing.
 
 ## Reconnect
 
@@ -207,30 +213,36 @@ periodically) and reconnects on its own after a lost connection, with the backof
 `reconnect_max`:
 
 1. A new secure channel, then **ActivateSession on the existing session** (session reactivation): the server keeps
-   the session and its subscriptions for the session timeout, so nothing is lost. If the session is gone, a new one
-   is created and the subscriptions are moved over (TransferSubscriptions) or created again.
-2. Every subscribed node is read once, so the subscriptions report good values again (they report the loss as a
-   `comm` error on every tag while the link is down).
-3. Notification messages the server sent on the lost connection are asked for again (Republish), found from the
+   the session for the session timeout and each subscription for its lifetime (60 seconds, see above). If the
+   session is gone (the server restarted, say), a new one is created.
+2. The driver moves the subscriptions to the session (TransferSubscriptions). One the server no longer has (its
+   lifetime ran out, or the server restarted) is created again, with a new id the driver keeps track of, and sends
+   its current values.
+3. Every other subscribed node is read once, so the subscriptions report good values again (they report the loss as
+   a `comm` error on every tag while the link is down).
+4. Notification messages the server sent on the lost connection are asked for again (Republish), found from the
    gap in the sequence numbers.
 
-The driver's connection state and events follow: a request that finds the link down fails with a `CommError` and the
-driver reports `disconnected` and `reconnecting` until the library is connected again. With `reconnect=False` a lost
+The driver's connection state and events follow the library's link, also when no request is made: the driver
+reports `disconnected` and `reconnecting` as soon as the library sees the loss, a request meanwhile fails with a
+`CommError`, and `connected` follows once the library is connected again. With `reconnect=False` a lost
 connection stays closed until `open` is called again.
 
 ## Stats
 
 `stats()` counts one request and one reply per OPC UA service call the driver makes (Read, Write, Browse,
 CreateSubscription, ...), with their round trips; the library's own keep-alive and publish requests are not
-counted, and the byte counters stay 0 (the library does not show its frames).
+counted, and the byte counters stay 0 (the library does not show its frames). For the same reason `hex_dump` has no
+effect.
 
 ## Limits
 
 - No method calls, events, alarms, history or node management; no structure (ExtensionObject) values.
-- A read or write is one request: a server with a low `MaxNodesPerRead` / `MaxNodesPerWrite` refuses a larger list
-  as a whole (`BadTooManyOperations`); split it.
+- A read or write longer than the server's `MaxNodesPerRead` / `MaxNodesPerWrite` (read once per connection) is
+  sent as several requests.
 - The Rust driver is behind the `opcua` cargo feature of the `ciplink` crate (it pulls in the async-opcua library,
-  MPL-2.0, and tokio); the Python package, the C library and the C++ and C# bindings ship it.
+  MPL-2.0, and tokio); the Python package, the C library and the C++ and C# bindings ship it. Its source is at
+  <https://github.com/freeopcua/async-opcua> (see [Third-party licences](index.md#third-party-licences)).
 - The [hardware compatibility](hardware.md) page lists OPC UA as simulator only until a dated run on a real server.
 
 ## Testing

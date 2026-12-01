@@ -136,14 +136,18 @@ Connect with `OpcUaDriver("opc.tcp://127.0.0.1:4841/")`. See [OPC UA client](opc
   "variables": [
     {"name": "Line1.Speed", "type": "Double", "value": 1.5},
     {"name": "Line1.Recipe", "type": "Int16", "value": [1, 2, 3]},
-    {"name": "Line1.Locked", "type": "UInt16", "value": 7, "writable": false}
-  ]
+    {"name": "Line1.Locked", "type": "UInt16", "value": 7, "writable": false},
+    {"name": "Line1.Any", "type": "Int32", "value": 5, "untyped": true}
+  ],
+  "max_nodes_per_read": 100,
+  "max_nodes_per_write": 100
 }}
 ```
 
 A variable `Line1.Speed` is the node `ns=N;s=Line1.Speed`, organized by the folder `ns=N;s=Line1` under the Objects
 folder. Types are the OPC UA built-in names (Boolean, the integer types, Float, Double, String, DateTime as RFC 3339
-text, ByteString as hex text); a JSON array makes an array variable. Clients connect through a relay, so the
+text, ByteString as hex text); a JSON array makes an array variable; an `untyped` variable declares the DataType
+BaseDataType. `max_nodes_per_read` and `max_nodes_per_write` (optional) set the server's operation limits. Clients connect through a relay, so the
 simulator can cut every connection while keeping the sessions (to test reconnecting with session reactivation). Its
 standard input commands:
 
@@ -154,7 +158,8 @@ standard input commands:
 | `{"cmd": "fault", "fault": {"close_connections": true}}` | injects a fault: `close_connections`, `refuse_connections` |
 | `{"cmd": "clear_faults"}` | clears them |
 
-In Rust, `ciplink_sim::opcua::OpcUaSim::serve` runs the same server in the test process.
+In Rust, `ciplink_sim::opcua::OpcUaSim::serve` runs the same server in the test process; its `restart` restarts the
+server as a power cycle would (every session and subscription gone, the configured values back).
 
 ## S7comm-plus
 

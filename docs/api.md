@@ -379,10 +379,10 @@ Options (C keys; C# properties of `OpcUaOptions` in brackets):
 | `security_policy` (`SecurityPolicy`) | `"None"` | `"None"`, `"Basic256Sha256"`, `"Aes128_Sha256_RsaOaep"` or `"Aes256_Sha256_RsaPss"` |
 | `security_mode` (`SecurityMode`) | `"None"` | `"None"`, `"Sign"` or `"SignAndEncrypt"` |
 | `username`, `password` (`Username`, `Password`) | `null` | a username identity; anonymous without |
-| `certificate_path`, `private_key_path` (`CertificatePath`, `PrivateKeyPath`) | `null` | the client certificate and key, absolute or relative to `pki_dir`; a self-signed one is made there without |
-| `pki_dir` (`PkiDir`) | temp `ciplink-opcua-pki` | own certificate, trusted and rejected server certificates |
+| `certificate_path`, `private_key_path` (`CertificatePath`, `PrivateKeyPath`) | `null` | the client certificate and key (both or neither), absolute or relative to `pki_dir`; a self-signed one is made there without |
+| `pki_dir` (`PkiDir`) | per user ([OPC UA client](opcua-client.md#security-and-identity)) | own certificate, trusted and rejected server certificates |
 | `trust_server_certs` (`TrustServerCerts`) | `true` | accept any server certificate; `false` requires it in `pki_dir/trusted` |
-| `timeout` (`SocketTimeout`) | `10` | seconds per request |
+| `timeout` (`Timeout`) | `10` | seconds per request |
 | `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline` | as Logix | see the table above |
 
 | C | C++ | C# | What it does |
@@ -390,7 +390,7 @@ Options (C keys; C# properties of `OpcUaOptions` in brackets):
 | `ciplink_opcua_browse(h, node, &json)` | `browse(node)` | `Browse(node)` | the children of a node (`"i=85"` to start): `node_id`, `browse_name`, `display_name`, `node_class`, `data_type` |
 
 ```cpp
-ciplink::OpcUa ua("opc.tcp://192.168.0.20:4840",
+ciplink::OpcUa ua("opc.tcp://192.0.2.20:4840",
                   "{\"security_policy\": \"Basic256Sha256\", \"security_mode\": \"SignAndEncrypt\"}");
 ua.open();
 auto r = ua.read({"ns=2;s=Line1.Speed", "ns=2;s=Line1.Count"});
@@ -401,7 +401,7 @@ auto sub = ua.subscribe({"ns=2;s=Line1.Count"}, [](const std::vector<ciplink::Ta
 ```
 
 ```csharp
-using var ua = new OpcUaDriver("opc.tcp://192.168.0.20:4840",
+using var ua = new OpcUaDriver("opc.tcp://192.0.2.20:4840",
     new OpcUaOptions { Username = "operator", Password = "...", SecurityPolicy = "Basic256Sha256", SecurityMode = "Sign" });
 ua.Open();
 IReadOnlyList<Tag> r = await ua.ReadAsync("ns=2;s=Line1.Speed", "ns=2;s=Line1.Count");

@@ -109,7 +109,7 @@ items.
 ```python
 from ciplink import OpcUaDriver
 
-with OpcUaDriver("opc.tcp://10.20.30.50:4840", security_policy="Basic256Sha256", security_mode="SignAndEncrypt",
+with OpcUaDriver("opc.tcp://192.0.2.50:4840", security_policy="Basic256Sha256", security_mode="SignAndEncrypt",
                  username="operator", password="...", pki_dir="C:/ProgramData/myapp/pki") as ua:
     print(ua.read("ns=2;s=Line1.Speed", "nsu=urn:example:plc;s=Line1.Count"))
     ua.write("ns=2;s=Line1.Speed", 2.5)

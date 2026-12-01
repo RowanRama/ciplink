@@ -1,6 +1,6 @@
 # Connection diagnostics
 
-Every driver with a session (Logix, SLC, Modbus and S7comm-plus) keeps counters of its connection: what it sent and
+Every driver with a session (Logix, SLC, Modbus, S7comm-plus and OPC UA) keeps counters of its connection: what it sent and
 received, how long replies took, what failed, how often it reconnected and what is waiting in its queue. Ask for
 them with `stats()`. It never waits for I/O, so you can call it from a health check or a status page while a request
 or a reconnect is in flight. The plain CIP driver has no session and no stats.
@@ -31,7 +31,7 @@ read count once.
 | `rtt_last`, `rtt_avg`, `rtt_max` | round trip of one request frame, from sending it to receiving its reply, in seconds: the last one, the mean and the longest. None before the first reply. A read split into several packets has one round trip per packet |
 | `queue_depth` | requests waiting in the queue now, subscription polls included, not counting the one in flight |
 | `oldest_queued` | how long the oldest of them has waited, in seconds; none with an empty queue |
-| `bytes_sent`, `bytes_received` | bytes of the frames sent and received. S7comm-plus counts the PDUs inside TLS |
+| `bytes_sent`, `bytes_received` | bytes of the frames sent and received. S7comm-plus counts the PDUs inside TLS. OPC UA: 0, the library does not expose its frames |
 | `crc_errors` | Modbus RTU replies with a bad CRC. 0 for other drivers |
 | `bad_frames` | Modbus replies that were malformed or short (part of a reply, then silence: also a timeout), came from the wrong unit or function, or did not answer the request (a Modbus TCP reply with another transaction id; it is not counted in `replies`). 0 for other drivers |
 
