@@ -888,14 +888,17 @@ void ciplink_request_free(struct CiplinkRequest *request);
 // whose value or error changed are passed to `on_changes` on the driver's callback thread. The first call has
 // every tag. A failed read (or a lost link) is a change to a tag result with an error of kind `comm`.
 //
+// With a NULL `on_changes` nothing is called: take the changes with [`ciplink_subscription_next`] instead (for a
+// language without safe native callbacks).
+//
 // `options_json` may be NULL or `{}`; keys (all optional): `interval` (seconds, default 1), `deadband` (numeric
 // tags: a change smaller than this since the last value passed is not passed; null for none). Unsupported for a
 // plain CIP driver.
 //
 // # Safety
 // `handle` is NULL or a live handle; `tags` points to `count` NUL-terminated strings; `options_json` is NULL or
-// NUL-terminated; `on_changes` does not unwind and `user` is whatever it expects, usable from another thread
-// until [`ciplink_subscription_free`] returns; `out_subscription` is writable.
+// NUL-terminated; `on_changes` is NULL or does not unwind and `user` is whatever it expects, usable from another
+// thread until [`ciplink_subscription_free`] returns; `out_subscription` is writable.
 enum CiplinkStatus ciplink_subscribe(const struct CiplinkDriver *handle,
                                      const char *const *tags,
                                      size_t count,
@@ -903,6 +906,27 @@ enum CiplinkStatus ciplink_subscribe(const struct CiplinkDriver *handle,
                                      CiplinkChanges on_changes,
                                      void *user,
                                      struct CiplinkSubscription **out_subscription);
+
+// Takes the next batch of changes of a subscription made with a NULL `on_changes`, waiting up to `timeout_ms`
+// milliseconds for one (0 does not wait, a negative value waits forever). On success writes
+// `{"results": [tag result, ...], "dropped": n}` to `*out_json` (free it with [`ciplink_string_free`]):
+// `results` are the tags that changed since the previous batch, in subscription order (every tag the first time),
+// as [`ciplink_subscribe`] passes them to a callback.
+//
+// The buffer is bounded: it holds one pending result per tag, the latest. When a tag changes again before its
+// change was taken (the caller polls slower than the tags change), the older change is dropped, and the number
+// of changes dropped since the previous batch is the next batch's `dropped`. So a slow caller always gets the
+// latest state of every tag, and learns that it missed some changes.
+//
+// [`CiplinkStatus::Timeout`] when nothing changed in time; a [`CiplinkStatus::Comm`] error once the subscription
+// has ended (the driver was closed or freed) and nothing is pending; [`CiplinkStatus::InvalidArgument`] for a
+// subscription with a callback. Several threads may wait on one subscription; each batch goes to one of them.
+//
+// # Safety
+// `subscription` is NULL or a live subscription, not freed while this runs; `out_json` is writable.
+enum CiplinkStatus ciplink_subscription_next(const struct CiplinkSubscription *subscription,
+                                             int64_t timeout_ms,
+                                             char **out_json);
 
 // Unsubscribes and frees the subscription; NULL is ignored. Once it returns `on_changes` is not running and will
 // not be called again (unless it is called from the callback thread, e.g. from `on_changes` itself: then the

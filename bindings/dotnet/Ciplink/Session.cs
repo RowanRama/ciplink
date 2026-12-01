@@ -336,6 +336,59 @@ public sealed class Subscription : IDisposable, IAsyncEnumerable<IReadOnlyList<T
     }
 }
 
+/// <summary>One batch of a <see cref="PullSubscription"/>.</summary>
+/// <param name="Tags">The tags that changed since the previous batch, in subscription order (every tag the first time).</param>
+/// <param name="Dropped">
+/// Changes dropped since the previous batch: a tag changed again before its change was taken, so only its latest
+/// result is in <paramref name="Tags"/>.
+/// </param>
+public sealed record SubscriptionBatch(IReadOnlyList<Tag> Tags, long Dropped);
+
+/// <summary>
+/// A subscription without callbacks, from <see cref="Driver.SubscribePull"/>: take its changes with
+/// <see cref="Next"/>. It holds one pending result per tag, the latest, so a slow caller always gets the current state
+/// of every tag and learns from <see cref="SubscriptionBatch.Dropped"/> how many changes it missed. Thread-safe.
+/// </summary>
+public sealed class PullSubscription : IDisposable
+{
+    private readonly SubscriptionHandle _handle;
+
+    internal PullSubscription(SubscriptionHandle handle, IReadOnlyList<string> tags)
+    {
+        _handle = handle;
+        Tags = tags;
+    }
+
+    /// <summary>The subscribed tags, in order.</summary>
+    public IReadOnlyList<string> Tags { get; }
+
+    /// <summary>
+    /// The next batch of changes, waiting up to <paramref name="timeout"/> for one (<see cref="TimeSpan.Zero"/> does
+    /// not wait, <see cref="Timeout.InfiniteTimeSpan"/> waits until a change or the end); null if nothing changed in
+    /// time.
+    /// </summary>
+    /// <exception cref="CiplinkException">The subscription has ended: its driver was closed or disposed
+    /// (<see cref="CiplinkStatus.Comm"/>).</exception>
+    /// <exception cref="ObjectDisposedException">The subscription was disposed.</exception>
+    public SubscriptionBatch? Next(TimeSpan timeout)
+    {
+        long ms = timeout == Timeout.InfiniteTimeSpan ? -1 : (long)Math.Max(0, timeout.TotalMilliseconds);
+        // the SafeHandle keeps the native subscription alive while this waits, even if Dispose runs meanwhile
+        int status = Native.ciplink_subscription_next(_handle, ms, out IntPtr json);
+        string? text = Native.TakeString(json);
+        if (status == (int)CiplinkStatus.Timeout)
+        {
+            return null;
+        }
+        Native.Check(status);
+        JsonNode node = JsonNode.Parse(text!)!;
+        return new SubscriptionBatch(Values.ParseTags(node["results"]!.ToJsonString()), (long)node["dropped"]!);
+    }
+
+    /// <summary>Unsubscribes. Idempotent. A <see cref="Next"/> in progress finishes first.</summary>
+    public void Dispose() => _handle.Dispose();
+}
+
 /// <summary>
 /// A read or write queued with the native library: its task, completed from the native callback, and its native
 /// request handle, which a cancelled token uses to take the request back while it is still queued.

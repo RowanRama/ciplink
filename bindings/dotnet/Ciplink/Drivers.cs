@@ -208,6 +208,34 @@ public abstract class Driver : IDisposable
         return subscription;
     }
 
+    /// <summary>
+    /// Subscribes to <paramref name="tags"/> as <see cref="Subscribe"/> does, without callbacks: take the changes with
+    /// <see cref="PullSubscription.Next"/>. Dispose it to unsubscribe.
+    /// </summary>
+    /// <exception cref="CiplinkException">As <see cref="Subscribe"/>.</exception>
+    public PullSubscription SubscribePull(IEnumerable<string> tags, TimeSpan interval, double? deadband = null)
+    {
+        ArgumentNullException.ThrowIfNull(tags);
+        string[] names = tags.ToArray();
+        string options = Values.ToJson(new Dictionary<string, object?>
+        {
+            ["interval"] = interval.TotalSeconds,
+            ["deadband"] = deadband,
+        });
+        SubscriptionHandle handle = WithNames(names, ptrs =>
+        {
+            int status = Native.ciplink_subscribe_pull(_handle, ptrs, (nuint)ptrs.Length, options, IntPtr.Zero,
+                IntPtr.Zero, out SubscriptionHandle raw);
+            if (status != 0)
+            {
+                raw.Dispose();
+                Native.Check(status);
+            }
+            return raw;
+        });
+        return new PullSubscription(handle, names);
+    }
+
     internal void Forget(Subscription subscription)
     {
         lock (_sessionLock)

@@ -622,6 +622,32 @@ int main(int argc, char** argv) {
         expect_error(CIPLINK_STATUS_INVALID_ARGUMENT, [&] { plc.subscribe({"dint1"}, [](auto&) {}, 0); });
     });
 
+    run("pull_subscription_gives_batches_until_the_driver_closes", [] {
+        ciplink::Logix plc(logix_path);
+        plc.open();
+        ciplink::Subscription sub = plc.subscribe_pull({"dint_ary[4]", "int1"}, 0.02);
+        auto first = sub.next(5000);
+        CHECK(first && first->tags.size() == 2 && first->tags[0].value.as_int() == 400 && first->dropped == 0);
+        CHECK(!sub.next(0));  // nothing changed
+        plc.write_tag("dint_ary[4]", 441);
+        bool seen = false;
+        for (int i = 0; i < 100 && !seen; ++i) {
+            auto batch = sub.next(5000);
+            if (batch)
+                for (auto& t : batch->tags) seen = seen || (t.tag == "dint_ary[4]" && t.value.as_int() == 441);
+        }
+        CHECK(seen);
+        plc.write_tag("dint_ary[4]", 400);
+        plc.close();
+        expect_error(CIPLINK_STATUS_COMM, [&] {
+            while (sub.next(-1)) {
+            }
+        });
+        ciplink::Logix other(logix_path);
+        ciplink::Subscription callback_sub = other.subscribe({"dint1"}, [](auto&) {});
+        expect_error(CIPLINK_STATUS_INVALID_ARGUMENT, [&] { callback_sub.next(0); });
+    });
+
     run("comm_kinds_parse_from_the_c_json", [] {
         auto t = ciplink::Tag::from(ciplink::parse_json(
             R"({"tag":"a","value":null,"type":null,"error":{"message":"m","kind":"comm","status":null,"ext":null,"comm":"timeout"}})"));

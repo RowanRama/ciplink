@@ -378,12 +378,17 @@ pub unsafe extern "C" fn ciplink_request_free(request: *mut CiplinkRequest) {
 
 /// A running subscription, made by [`ciplink_subscribe`] and ended by [`ciplink_subscription_free`].
 pub struct CiplinkSubscription {
-    _subscription: Subscription,
+    subscription: Subscription,
+    /// Made without a callback: [`ciplink_subscription_next`] takes its changes.
+    pull: bool,
 }
 
 /// Subscribes to `count` tags: they are read every interval (packed with the driver's other reads) and the tags
 /// whose value or error changed are passed to `on_changes` on the driver's callback thread. The first call has
 /// every tag. A failed read (or a lost link) is a change to a tag result with an error of kind `comm`.
+///
+/// With a NULL `on_changes` nothing is called: take the changes with [`ciplink_subscription_next`] instead (for a
+/// language without safe native callbacks).
 ///
 /// `options_json` may be NULL or `{}`; keys (all optional): `interval` (seconds, default 1), `deadband` (numeric
 /// tags: a change smaller than this since the last value passed is not passed; null for none). Unsupported for a
@@ -391,8 +396,8 @@ pub struct CiplinkSubscription {
 ///
 /// # Safety
 /// `handle` is NULL or a live handle; `tags` points to `count` NUL-terminated strings; `options_json` is NULL or
-/// NUL-terminated; `on_changes` does not unwind and `user` is whatever it expects, usable from another thread
-/// until [`ciplink_subscription_free`] returns; `out_subscription` is writable.
+/// NUL-terminated; `on_changes` is NULL or does not unwind and `user` is whatever it expects, usable from another
+/// thread until [`ciplink_subscription_free`] returns; `out_subscription` is writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ciplink_subscribe(
     handle: *const CiplinkDriver,
@@ -406,8 +411,6 @@ pub unsafe extern "C" fn ciplink_subscribe(
     with_handle(handle, |h| {
         check_out(out_subscription)?;
         let names = arg_names(tags, count)?;
-        let on_changes =
-            on_changes.ok_or_else(|| FfiError::Invalid("on_changes is NULL".into()))?;
         let options = subscribe_options(&options_map(options_json)?)?;
         let subscription = match &h.driver {
             Driver::Logix(d) => d.subscribe(&names, options)?,
@@ -416,18 +419,81 @@ pub unsafe extern "C" fn ciplink_subscribe(
             Driver::Modbus(d) => d.subscribe(&names, options)?,
             Driver::S7Plus(d) => d.subscribe(&names, options)?,
         };
-        let user = User(user);
-        subscription.on_changes(move |changes| {
-            let c = c_text(&results_json(&changes.results));
-            // SAFETY: the caller passes a callback taking `user` and a string valid during the call.
-            unsafe { on_changes(user.ptr(), c.as_ptr()) };
-        });
+        if let Some(on_changes) = on_changes {
+            let user = User(user);
+            subscription.on_changes(move |changes| {
+                let c = c_text(&results_json(&changes.results));
+                // SAFETY: the caller passes a callback taking `user` and a string valid during the call.
+                unsafe { on_changes(user.ptr(), c.as_ptr()) };
+            });
+        }
         let boxed = Box::new(CiplinkSubscription {
-            _subscription: subscription,
+            subscription,
+            pull: on_changes.is_none(),
         });
         // SAFETY: `out_subscription` was checked not NULL by check_out.
         unsafe { *out_subscription = Box::into_raw(boxed) };
         Ok(())
+    })
+}
+
+/// Takes the next batch of changes of a subscription made with a NULL `on_changes`, waiting up to `timeout_ms`
+/// milliseconds for one (0 does not wait, a negative value waits forever). On success writes
+/// `{"results": [tag result, ...], "dropped": n}` to `*out_json` (free it with [`ciplink_string_free`]):
+/// `results` are the tags that changed since the previous batch, in subscription order (every tag the first time),
+/// as [`ciplink_subscribe`] passes them to a callback.
+///
+/// The buffer is bounded: it holds one pending result per tag, the latest. When a tag changes again before its
+/// change was taken (the caller polls slower than the tags change), the older change is dropped, and the number
+/// of changes dropped since the previous batch is the next batch's `dropped`. So a slow caller always gets the
+/// latest state of every tag, and learns that it missed some changes.
+///
+/// [`CiplinkStatus::Timeout`] when nothing changed in time; a [`CiplinkStatus::Comm`] error once the subscription
+/// has ended (the driver was closed or freed) and nothing is pending; [`CiplinkStatus::InvalidArgument`] for a
+/// subscription with a callback. Several threads may wait on one subscription; each batch goes to one of them.
+///
+/// # Safety
+/// `subscription` is NULL or a live subscription, not freed while this runs; `out_json` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ciplink_subscription_next(
+    subscription: *const CiplinkSubscription,
+    timeout_ms: i64,
+    out_json: *mut *mut c_char,
+) -> CiplinkStatus {
+    guard(None, || {
+        check_out(out_json)?;
+        // SAFETY: NULL or a live subscription (caller contract).
+        let s = unsafe { subscription.as_ref() }
+            .ok_or_else(|| FfiError::Invalid("subscription is NULL".into()))?;
+        if !s.pull {
+            return Err(FfiError::Invalid(
+                "this subscription passes its changes to its callback".into(),
+            ));
+        }
+        let sub = &s.subscription;
+        let changes = match u64::try_from(timeout_ms) {
+            Err(_) => sub.recv(),
+            Ok(0) => sub.try_recv(),
+            Ok(ms) => sub.recv_timeout(Duration::from_millis(ms)),
+        };
+        match changes {
+            Some(c) => put_string(
+                out_json,
+                format!(
+                    "{{\"results\":{},\"dropped\":{}}}",
+                    results_json(&c.results),
+                    c.dropped
+                ),
+            ),
+            None if sub.is_closed() => Err(FfiError::Core(Error::comm(
+                CommKind::Closed,
+                "the subscription has ended",
+            ))),
+            None => Err(FfiError::Status(
+                CiplinkStatus::Timeout,
+                "no change yet".into(),
+            )),
+        }
     })
 }
 

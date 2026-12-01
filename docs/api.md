@@ -91,6 +91,7 @@ this up:
 | `ciplink_request_done`, `ciplink_request_wait`, `ciplink_request_free` | `std::future` | poll, wait (with a timeout in ms, negative for none; `CIPLINK_STATUS_TIMEOUT` leaves it pending) and free a request |
 | `ciplink_request_cancel` | `read_request({tags})`, `write_request({{tag, value}})` returning a `ciplink::Request` with `cancel()`, `get()` and `future()` | take back a request still waiting in the queue (see below) |
 | `ciplink_subscribe`, `ciplink_subscription_free` | `subscribe({tags}, on_changes, interval_s, deadband)` returning a `ciplink::Subscription` | read tags every interval and pass the ones that changed |
+| `ciplink_subscribe` with a NULL callback, `ciplink_subscription_next` | `subscribe_pull({tags}, interval_s, deadband)`, then `Subscription::next(timeout_ms)` | the same subscription without callbacks: take each batch of changes when you want it (see below) |
 | `ciplink_set_connection_callback` | `on_connection(f)` | be told `connected`, `disconnected` (with the error) and `reconnecting` (attempt, delay, and the error keeping the link down) |
 | `ciplink_connection_state` | `connection_state()` | closed, connected or reconnecting; never blocks |
 | `ciplink_stats`, `ciplink_reset_stats` | `stats()` returning a `ciplink::SessionStats`, `reset_stats()` | the [connection diagnostics](diagnostics.md) (JSON in C); never blocks |
@@ -135,6 +136,34 @@ a lost link, shows up as each tag's error with kind `comm`. Subscriptions are re
 else, so their reads are packed with other callers' reads. Once `ciplink_subscription_free` returns (or a C++
 `Subscription` is destroyed or closed), the callback is not running and will not run again, so `user` can be freed.
 
+**Pull subscriptions.** A language that can't take native callbacks safely (Go, Java through JNA) passes a NULL
+`on_changes` to `ciplink_subscribe` and calls `ciplink_subscription_next(sub, timeout_ms, &json)` in its own loop.
+It waits up to `timeout_ms` for a batch (0 doesn't wait, negative waits forever) and returns
+`CIPLINK_STATUS_TIMEOUT` when nothing changed in time. A batch is `{"results": [tag result, ...], "dropped": n}`.
+The first batch has every tag, and later ones have the tags that changed since the previous batch. Once the driver is
+closed or freed and nothing is pending, it fails with `CIPLINK_STATUS_COMM` "the subscription has ended". Don't free
+the subscription while another thread waits in it.
+
+The buffer is bounded: each subscription keeps one pending result per tag, its latest. When a tag changes again
+before its change was taken, the older change is dropped, and the next batch's `dropped` counts the changes dropped
+since the previous batch. A slow caller therefore always gets the current state of every tag, and can see that it
+missed changes in between.
+
+```c
+CiplinkSubscription *sub = NULL;
+const char *tags[] = {"Counter", "Level"};
+ciplink_subscribe(plc, tags, 2, "{\"interval\": 0.5}", NULL, NULL, &sub);
+for (;;) {
+    char *batch = NULL;
+    CiplinkStatus st = ciplink_subscription_next(sub, 1000, &batch);
+    if (st == CIPLINK_STATUS_TIMEOUT) continue;
+    if (st != CIPLINK_STATUS_OK) break;          /* the driver was closed */
+    /* {"results": [...], "dropped": 0} */
+    ciplink_string_free(batch);
+}
+ciplink_subscription_free(sub);
+```
+
 ```cpp
 ciplink::Logix plc("192.168.1.10/0");
 plc.on_connection([](const ciplink::ConnectionEvent& e) { std::cerr << e.event << " " << e.error << "\n"; });
@@ -170,6 +199,7 @@ The C# driver works the same way as the C one. Reconnecting and the keep-alive a
 | `ReadAsync(params tags)`, `ReadAsync(tags, CancellationToken)` | queue a read; reads queued together, from any thread or subscription, go out as one read |
 | `WriteAsync(params (tag, value))`, `WriteAsync(items, CancellationToken)` | queue a write; writes run in the order queued and are never sent twice |
 | `Subscribe(tags, interval, deadband, changed)` | returns a `Subscription`: the `Changed` event and `await foreach` give the tags that changed |
+| `SubscribePull(tags, interval, deadband)` | returns a `PullSubscription`: `Next(timeout)` gives a `SubscriptionBatch` (`Tags`, `Dropped`) or null on timeout, as [`ciplink_subscription_next`](#async-calls-subscriptions-and-connection-events-c-and-c) |
 | `ConnectionChanged` event | `ConnectionEventArgs` with `Event` ("connected", "disconnected", "reconnecting"), `Error`, `CommKind`, `Attempt`, `Delay` |
 | `ConnectionState` | `Closed`, `Connected` or `Reconnecting`; never blocks |
 | `Stats()`, `ResetStats()` | the [connection diagnostics](diagnostics.md) as a `SessionStats` record; never blocks |

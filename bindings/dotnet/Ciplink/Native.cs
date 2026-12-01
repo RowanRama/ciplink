@@ -27,6 +27,18 @@ internal sealed class DriverHandle : SafeHandleZeroOrMinusOneIsInvalid
     }
 }
 
+/// <summary>Owns a pull <c>CiplinkSubscription*</c>; releasing it unsubscribes and frees it.</summary>
+internal sealed class SubscriptionHandle : SafeHandleZeroOrMinusOneIsInvalid
+{
+    public SubscriptionHandle() : base(ownsHandle: true) { }
+
+    protected override bool ReleaseHandle()
+    {
+        Native.ciplink_subscription_free(handle);
+        return true;
+    }
+}
+
 /// <summary>Owns a <c>CiplinkTrend*</c>; releasing it stops the trend (without waiting) and frees it.</summary>
 internal sealed class TrendHandle : SafeHandleZeroOrMinusOneIsInvalid
 {
@@ -132,6 +144,13 @@ internal static partial class Native
 
     [LibraryImport(Lib)]
     internal static partial void ciplink_subscription_free(IntPtr subscription);
+
+    /// <summary><c>ciplink_subscribe</c> with a NULL callback: a pull subscription.</summary>
+    [LibraryImport(Lib, EntryPoint = "ciplink_subscribe", StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int ciplink_subscribe_pull(DriverHandle handle, IntPtr[] tags, nuint count, string? optionsJson, IntPtr onChanges, IntPtr user, out SubscriptionHandle subscription);
+
+    [LibraryImport(Lib)]
+    internal static partial int ciplink_subscription_next(SubscriptionHandle subscription, long timeoutMs, out IntPtr json);
 
     [LibraryImport(Lib)]
     internal static unsafe partial int ciplink_set_connection_callback(DriverHandle handle, delegate* unmanaged<IntPtr, IntPtr, void> callback, IntPtr user);

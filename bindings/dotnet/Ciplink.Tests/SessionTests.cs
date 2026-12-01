@@ -156,6 +156,32 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public void A_pull_subscription_gives_batches_until_the_driver_closes()
+    {
+        var plc = OpenPlc();
+        using PullSubscription sub = plc.SubscribePull(new[] { "dint_ary[4]", "int1" }, TimeSpan.FromMilliseconds(20));
+        SubscriptionBatch first = sub.Next(Long)!;
+        Assert.Equal(new[] { "dint_ary[4]", "int1" }, first.Tags.Select(t => t.Name));
+        Assert.Equal(0, first.Dropped);
+        long before = (long)first.Tags[0].Value!;
+        Assert.Null(sub.Next(TimeSpan.Zero));
+        plc.Write("dint_ary[4]", before + 1);
+        WaitFor(() => sub.Next(Long) is { } b && b.Tags.Any(t => t.Name == "dint_ary[4]" && (long)t.Value! == before + 1),
+            "the written value");
+        plc.Write("dint_ary[4]", before);
+        plc.Dispose();
+        var e = Assert.Throws<CiplinkException>(() =>
+        {
+            while (sub.Next(Timeout.InfiniteTimeSpan) is not null)
+            {
+            }
+        });
+        Assert.Equal(CiplinkStatus.Comm, e.Status);
+        sub.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => sub.Next(TimeSpan.Zero));
+    }
+
+    [Fact]
     public void Sync_callers_on_many_threads_share_one_driver()
     {
         using var plc = OpenPlc();

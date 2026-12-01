@@ -540,12 +540,37 @@ struct SessionStats {
     }
 };
 
-/// A running subscription from Logix::subscribe or Slc::subscribe (movable, not copyable). Destroying it or close()
+/// One batch of a pull subscription (Subscription::next).
+struct Changes {
+    /// The tags that changed since the previous batch, in subscription order (every tag the first time).
+    std::vector<Tag> tags;
+    /// Changes dropped since the previous batch: a tag changed again before its change was taken, so only its
+    /// latest result is in `tags`.
+    uint64_t dropped = 0;
+};
+
+/// A running subscription from subscribe or subscribe_pull (movable, not copyable). Destroying it or close()
 /// unsubscribes; once that returns its function is not running and will not run again (unless it is done from the
 /// subscription's own callback).
 class Subscription {
 public:
     using Fn = std::function<void(const std::vector<Tag>&)>;
+
+    /// A subscription from subscribe_pull: the next batch of changes, waiting up to `timeout_ms` milliseconds (0
+    /// does not wait, a negative value waits forever); nullopt if nothing changed in time. Throws ciplink::Error
+    /// (Comm) once the subscription has ended (the driver was closed), and (InvalidArgument) for one with a
+    /// function. Holds one pending result per tag, the latest: see Changes::dropped.
+    std::optional<Changes> next(int64_t timeout_ms = -1) {
+        char* out = nullptr;
+        CiplinkStatus st = ciplink_subscription_next(handle_.get(), timeout_ms, &out);
+        if (st == CIPLINK_STATUS_TIMEOUT) return std::nullopt;
+        detail::check(st);
+        Value parsed = parse_json(detail::take(out));
+        Changes c;
+        for (auto& j : parsed["results"].as_array()) c.tags.push_back(Tag::from(j));
+        c.dropped = parsed["dropped"].as_uint();
+        return c;
+    }
 
     Subscription(Subscription&&) noexcept = default;
     Subscription& operator=(Subscription&& o) noexcept {
@@ -874,6 +899,7 @@ protected:
         return Request(std::move(future), raw);
     }
 
+    /// An empty `f` makes a pull subscription (Subscription::next).
     Subscription subscribe_(const std::vector<std::string>& tags, Subscription::Fn f, double interval_s,
                             std::optional<double> deadband) {
         std::vector<const char*> ptrs;
@@ -881,13 +907,17 @@ protected:
         for (auto& t : tags) ptrs.push_back(t.c_str());
         std::string options = to_json(Value(Struct{{"interval", Value(interval_s)},
                                                    {"deadband", deadband ? Value(*deadband) : Value()}}));
-        auto fn = std::make_unique<Subscription::Fn>(std::move(f));
-        auto trampoline = [](void* user, const char* json) {
-            try {
-                (*static_cast<Subscription::Fn*>(user))(results(json));
-            } catch (...) {
-            }
-        };
+        std::unique_ptr<Subscription::Fn> fn;
+        CiplinkChanges trampoline = nullptr;
+        if (f) {
+            fn = std::make_unique<Subscription::Fn>(std::move(f));
+            trampoline = [](void* user, const char* json) {
+                try {
+                    (*static_cast<Subscription::Fn*>(user))(results(json));
+                } catch (...) {
+                }
+            };
+        }
         CiplinkSubscription* raw = nullptr;
         detail::check(ciplink_subscribe(h(), ptrs.data(), ptrs.size(), options.c_str(), trampoline, fn.get(), &raw));
         return Subscription(std::move(fn), raw);
@@ -1048,6 +1078,11 @@ public:
                            std::optional<double> deadband = std::nullopt) {
         return subscribe_(tags, std::move(on_changes), interval_s, deadband);
     }
+    /// subscribe without a function: take the changes with Subscription::next.
+    Subscription subscribe_pull(const std::vector<std::string>& tags, double interval_s = 1.0,
+                                std::optional<double> deadband = std::nullopt) {
+        return subscribe_(tags, nullptr, interval_s, deadband);
+    }
 
     /// Starts a controller-side trend: the controller samples `tags` (atomic tags, members or elements of up to
     /// 32 bits, or bits such as "Tag.3") every `period_ms` and the trend uploads them on a connection of its own.
@@ -1165,6 +1200,10 @@ public:
                            double interval_s = 1.0, std::optional<double> deadband = std::nullopt) {
         return subscribe_(addresses, std::move(on_changes), interval_s, deadband);
     }
+    Subscription subscribe_pull(const std::vector<std::string>& addresses, double interval_s = 1.0,
+                                std::optional<double> deadband = std::nullopt) {
+        return subscribe_(addresses, nullptr, interval_s, deadband);
+    }
 
     /// The processor type, e.g. "1747-L552", or null if unknown.
     Value get_processor_type() {
@@ -1213,6 +1252,11 @@ public:
     Subscription subscribe(const std::vector<std::string>& tags, Subscription::Fn on_changes, double interval_s = 1.0,
                            std::optional<double> deadband = std::nullopt) {
         return subscribe_(tags, std::move(on_changes), interval_s, deadband);
+    }
+    /// subscribe without a function: take the changes with Subscription::next.
+    Subscription subscribe_pull(const std::vector<std::string>& tags, double interval_s = 1.0,
+                                std::optional<double> deadband = std::nullopt) {
+        return subscribe_(tags, nullptr, interval_s, deadband);
     }
 
     /// Read Device Identification (FC43 / MEI 14) of `unit` (nullopt: the path's unit): {"vendor_name",
@@ -1264,6 +1308,11 @@ public:
     Subscription subscribe(const std::vector<std::string>& tags, Subscription::Fn on_changes, double interval_s = 1.0,
                            std::optional<double> deadband = std::nullopt) {
         return subscribe_(tags, std::move(on_changes), interval_s, deadband);
+    }
+    /// subscribe without a function: take the changes with Subscription::next.
+    Subscription subscribe_pull(const std::vector<std::string>& tags, double interval_s = 1.0,
+                                std::optional<double> deadband = std::nullopt) {
+        return subscribe_(tags, nullptr, interval_s, deadband);
     }
 
     /// Top-level tags (data blocks and I/Q/M PLC tags) by name: {name, type, kind, softdatatype, dims,
