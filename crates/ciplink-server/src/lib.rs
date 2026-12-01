@@ -13,6 +13,7 @@ pub mod kinds;
 pub mod logging;
 pub mod mock;
 pub mod modbus;
+pub mod opcua;
 pub mod pages;
 pub mod planner;
 pub mod plc;

@@ -15,6 +15,8 @@ repository.workspace = true
 [dependencies]
 ciplink = { path = "../ciplink", version = "0.3.7" }
 axum = { version = "0.8", features = ["ws"] }
+async-opcua = { version = "0.19", features = ["server"] }
+async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 indexmap = "2"
@@ -29,6 +31,7 @@ toml = { version = "0.9", features = ["preserve_order"] }
 tower-http = { version = "0.6", features = ["cors"] }
 
 [dev-dependencies]
+async-opcua = { version = "0.19", features = ["client"] }
 ciplink-sim = { path = "../ciplink-sim" }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tokio = { version = "1", features = ["test-util"] }
