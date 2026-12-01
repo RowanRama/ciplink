@@ -60,6 +60,24 @@ flooded or whose callers would rather fail than wait:
 
 Every driver with a session takes them: Logix, SLC, Modbus and S7comm-plus.
 
+## Socket timeout
+
+Every driver bounds a request it has sent the same way: the reply has `socket_timeout` **in all**, counted from
+when the driver starts waiting for it, however many pieces it arrives in. A reply that trickles in slower than
+that times out like a missing one. The same timeout bounds connecting and each send. A call that takes several
+requests (a tag list upload, a fragmented or multi-packet read) gives each request its own timeout; to bound how
+long a call may wait in the queue before it is sent, see `request_deadline` above.
+
+| Driver | Default `socket_timeout` | None |
+|---|---|---|
+| Logix, SLC, `CIPDriver` | 5 s | waits forever |
+| S7comm-plus | 10 s | waits forever |
+| Modbus | 1 s | not allowed |
+
+A timeout fails the request with a connection error (kind `timeout`), counts in `stats().timeouts` and drops the
+link: the session reconnects. Modbus RTU keeps the link and fails only that request's tags (see
+[Modbus](modbus.md)).
+
 ## Accessors never wait
 
 Properties that do no I/O (`tags`, `data_types`, `name`, `info`, `socket_timeout`, `connection_size`, an S7

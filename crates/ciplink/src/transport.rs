@@ -4,7 +4,7 @@ use crate::CommKind;
 use crate::{Error, Result};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Encapsulation header size; its bytes 2..4 hold the length of the data that follows.
 pub const HEADER_SIZE: usize = 24;
@@ -21,7 +21,8 @@ pub trait Transport: Send {
     fn send(&mut self, frame: &[u8]) -> Result<()>;
     /// Receives one whole reply frame (header and data).
     fn receive(&mut self) -> Result<Vec<u8>>;
-    /// Sets the timeout of later sends and receives, None to block forever.
+    /// Sets the timeout of later sends and receives, None to block forever. A receive has the timeout for the
+    /// whole frame, however many pieces it arrives in.
     fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<()>;
 }
 
@@ -38,14 +39,14 @@ pub fn tcp_connector() -> Connector {
 
 /// EtherNet/IP over TCP, keeping bytes received past a frame for the next one.
 pub struct TcpTransport {
-    stream: TcpStream,
+    stream: DeadlineStream,
     buffer: Vec<u8>,
 }
 
 impl TcpTransport {
     /// Connects to `host:port` within `timeout`.
     pub fn connect(host: &str, port: u16, timeout: Option<Duration>) -> Result<Self> {
-        let stream = tcp_stream(host, port, timeout)?;
+        let stream = DeadlineStream::new(tcp_stream(host, port, timeout)?);
         let mut transport = TcpTransport {
             stream,
             buffer: Vec::with_capacity(4096),
@@ -93,6 +94,7 @@ impl Transport for TcpTransport {
 
     fn receive(&mut self) -> Result<Vec<u8>> {
         let mut chunk = [0u8; 4096];
+        self.stream.start_reply();
         loop {
             if self.buffer.len() >= HEADER_SIZE {
                 let size =
@@ -130,9 +132,76 @@ impl Transport for TcpTransport {
     }
 
     fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<()> {
-        let fail = |_| Error::comm(CommKind::Lost, "socket connection broken");
-        self.stream.set_read_timeout(timeout).map_err(fail)?;
-        self.stream.set_write_timeout(timeout).map_err(fail)
+        self.stream
+            .set_timeout(timeout)
+            .map_err(|_| Error::comm(CommKind::Lost, "socket connection broken"))
+    }
+}
+
+/// A TCP stream whose reads share one deadline per reply: a reply has the timeout in all, however many reads it
+/// takes, as a Modbus reply has. The deadline starts at the first read after a write (or after
+/// [`start_reply`](Self::start_reply)); each read waits only for what is left of it. None blocks forever.
+pub(crate) struct DeadlineStream {
+    stream: TcpStream,
+    timeout: Option<Duration>,
+    /// When the reply being read must be in; None until its first read.
+    deadline: Option<Instant>,
+}
+
+impl DeadlineStream {
+    /// Wraps `stream` with no timeout; [`set_timeout`](Self::set_timeout) sets it.
+    pub(crate) fn new(stream: TcpStream) -> Self {
+        DeadlineStream {
+            stream,
+            timeout: None,
+            deadline: None,
+        }
+    }
+
+    /// Sets the timeout of each reply and of each write.
+    pub(crate) fn set_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.stream.set_read_timeout(timeout)?;
+        self.stream.set_write_timeout(timeout)?;
+        self.timeout = timeout;
+        self.deadline = None;
+        Ok(())
+    }
+
+    /// The next read starts a new reply.
+    pub(crate) fn start_reply(&mut self) {
+        self.deadline = None;
+    }
+
+    pub(crate) fn get_ref(&self) -> &TcpStream {
+        &self.stream
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(timeout) = self.timeout {
+            let now = Instant::now();
+            let deadline = *self
+                .deadline
+                .get_or_insert_with(|| now.checked_add(timeout).unwrap_or(now));
+            let left = deadline.saturating_duration_since(now);
+            if left.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.deadline = None;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
     }
 }
 
@@ -185,12 +254,36 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_trickling_in_past_the_timeout_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let mut t = TcpTransport::connect("127.0.0.1", port, Some(Duration::from_millis(200)))
+            .expect("connect");
+        let (mut s, _) = listener.accept().expect("accept");
+        // each piece well within the timeout of the one before, the whole frame far past it
+        let server = std::thread::spawn(move || {
+            for byte in frame(40, 1) {
+                if s.write_all(&[byte]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        assert_eq!(
+            t.receive(),
+            Err(Error::comm(CommKind::Timeout, "socket timed out"))
+        );
+        drop(t);
+        server.join().expect("join");
+    }
+
+    #[test]
     fn tcp_connections_have_keep_alive() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let t = TcpTransport::connect("127.0.0.1", port, Some(Duration::from_secs(5)))
             .expect("connect");
-        let socket = socket2::SockRef::from(&t.stream);
+        let socket = socket2::SockRef::from(t.stream.get_ref());
         assert!(socket.keepalive().expect("keepalive"));
     }
 }

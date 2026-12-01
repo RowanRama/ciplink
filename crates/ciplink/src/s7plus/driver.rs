@@ -1074,7 +1074,7 @@ impl S7PlusDriver {
     pub fn set_socket_timeout(&self, timeout: Option<Duration>) -> Result<()> {
         self.run(move |p| {
             p.options.socket_timeout = timeout;
-            match &p.link {
+            match &mut p.link {
                 Some(link) => link.set_timeout(timeout),
                 None => Ok(()),
             }

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- :bug: Logix, SLC, `CIPDriver` and S7comm-plus: `socket_timeout` bounds each reply in all, as Modbus already did; a
+  reply that trickled in, each piece within the timeout, could wait far longer. Defaults are unchanged, and None
+  still waits forever. See [Socket timeout](sessions.md#socket-timeout).
 - :recycle: Rust: the methods the drivers share are written once, in two traits: `ciplink::Driver` (open, close,
   stop, read, write, their `_async` forms, subscribe, connected, connection state, stats, the connection callback;
   Logix, SLC, Modbus and S7comm-plus) and `ciplink::Cip` (connection size, socket timeout, generic and raw

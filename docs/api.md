@@ -323,7 +323,7 @@ Options (C keys; C# properties of `S7PlusOptions` in brackets):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `socket_timeout` (`SocketTimeout`) | `10` | seconds per connect, read and write; `null` blocks forever |
+| `socket_timeout` (`SocketTimeout`) | `10` | seconds per connect, send and reply (a reply in all); `null` blocks forever |
 | `init_tags` (`InitTags`) | `true` | browse the symbol table on open; else on the first request that needs it |
 | `tls_fingerprint` (`TlsFingerprint`) | `null` | SHA-256 of the PLC certificate to require, hex with or without `:`; a mismatch fails open with `CIPLINK_STATUS_COMM` |
 | `keep_alive` (`KeepAlive`) | `15` | seconds without traffic before a keep-alive request; `null` for never |

@@ -1089,6 +1089,19 @@ path:
 `ciplink::traffic`, formatting only when that level is enabled. The plain `CipDriver` has no session: its connection
 counts into a `Traffic` nobody reads.
 
+## Socket timeouts (added later)
+
+All three link layers bound a sent request the same way: the reply has `socket_timeout` in all, from the first read
+after the request was written, however many reads it takes. Modbus had this (`read_full` with a deadline); CIP
+(`TcpTransport`) and S7comm-plus (`Link`) had a per-read socket timeout, so a reply trickling in, each piece within
+the timeout, could take much longer. Both now read through `transport::DeadlineStream`, a `TcpStream` wrapper: a
+write (or `start_reply`, which `TcpTransport::receive` calls, since a CIP receive need not follow a send) clears the
+deadline, the next read sets it to now + timeout, and every read sets the socket's read timeout to what is left
+(`TimedOut` once nothing is). With None nothing changes: reads block. Defaults are unchanged (CIP 5 s, S7 10 s,
+Modbus 1 s); None stays allowed for CIP and S7 only, since changing Modbus's `Duration` or the others' `Option` is an
+API change for no gain. Connect and send timeouts stay per call. The simulator's in-memory CIP transport hands over
+whole frames, so its timeout already was per reply.
+
 ## Out of scope for phase 1
 
 Several requests in flight at once, parallel connections, the Siemens, Modbus and OPC UA codecs, moving
