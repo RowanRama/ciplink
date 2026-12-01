@@ -29,6 +29,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "s7_pdu"
+path = "fuzz_targets/s7_pdu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "modbus_frame"
 path = "fuzz_targets/modbus_frame.rs"
 test = false
