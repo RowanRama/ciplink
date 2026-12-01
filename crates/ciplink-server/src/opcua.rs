@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use opcua::crypto::SecurityPolicy;
+use opcua::crypto::{CertificateStore, SecurityPolicy};
 use opcua::server::address_space::{
     AccessLevel, AddressSpace, NodeType, ObjectBuilder, ReferenceDirection, VariableBuilder,
 };
@@ -31,10 +31,10 @@ use opcua::server::node_manager::{
 };
 use opcua::server::{CreateMonitoredItem, MonitoredItemHandle, ServerBuilder, ServerEndpoint};
 use opcua::types::{
-    Array, AttributeId, DataTypeId, DataValue, DateTime, Error, MessageSecurityMode, NodeId,
-    NumericRange, ObjectId, ObjectTypeId, QualifiedName, ReferenceTypeId, StatusCode,
-    TimestampsToReturn, UAString, UserTokenPolicy, UserTokenType, VariableTypeId, Variant,
-    VariantScalarTypeId,
+    Array, AttributeId, DataTypeId, DataValue, DateTime, Error, MessageSecurityMode,
+    MonitoringMode, NodeId, NumericRange, ObjectId, ObjectTypeId, QualifiedName, ReferenceTypeId,
+    StatusCode, TimestampsToReturn, UAString, UserTokenPolicy, UserTokenType, VariableTypeId,
+    Variant, VariantScalarTypeId,
 };
 use serde_json::{Value as Json, json};
 use tokio::net::TcpListener;
@@ -43,7 +43,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use crate::config::{OpcuaConfig, TokenConfig};
 use crate::kinds::{PlcState, Quality};
 use crate::plc::{Catalog, Kind, Node};
-use crate::rules::{glob_match, truthy};
+use crate::rules::truthy;
 use crate::tagpath::QName;
 use crate::tagservice::{ClientId, Msg, Shared, Sink, TagInfo, Update, constant_time_eq};
 use crate::values::Entry;
@@ -62,8 +62,11 @@ pub const READ_WAIT: Duration = Duration::from_secs(5);
 pub const MAX_NODES: usize = 100_000;
 /// Deepest structure nesting shown.
 const MAX_DEPTH: usize = 32;
-/// The token of anonymous sessions: it writes nothing.
+/// The token name audited for anonymous sessions: they write nothing.
 const ANONYMOUS: &str = "anonymous";
+/// The prefix of a logged in session's user token (`token:<name>`): no config token can pass as an anonymous
+/// session (async-opcua's `ANONYMOUS`) or the other way round.
+const TOKEN_PREFIX: &str = "token:";
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -159,6 +162,9 @@ pub struct TagVar {
     pub scalar: Scalar,
     /// The dims of an array, None for a scalar.
     pub dims: Option<Vec<u32>>,
+    /// The bits of a bit string (BYTE, WORD, DWORD, LWORD) whose driver reads and writes it as a list of BOOLs
+    /// (Logix; an array as one flat list); 0 for any other tag.
+    pub bits: u32,
 }
 
 fn non_finite(s: &str) -> Option<f64> {
@@ -171,8 +177,8 @@ fn non_finite(s: &str) -> Option<f64> {
 }
 
 /// A word sent as a list of BOOLs (bit 0 first).
-fn word(bits: &[Json]) -> Option<u64> {
-    bits.iter()
+fn word<'a>(bits: impl IntoIterator<Item = &'a Json>) -> Option<u64> {
+    bits.into_iter()
         .enumerate()
         .try_fold(0u64, |w, (i, b)| match (b.as_bool()?, i < 64) {
             (true, true) => Some(w | 1 << i),
@@ -247,18 +253,23 @@ pub fn variant(value: &Json, var: &TagVar) -> Option<Variant> {
         return None;
     };
     let mut items = Vec::new();
-    if var.scalar.bits() {
-        // a word array's elements may be lists of BOOLs: flatten only one level
-        if let Json::Array(top) = value {
-            items.extend(top.iter());
+    flatten(value, &mut items);
+    let values: Vec<Variant> = if var.bits > 0 {
+        // a bit string array comes as one flat list of BOOLs: each word's bits one after another
+        let n = var.bits as usize;
+        if !items.len().is_multiple_of(n) {
+            return None;
         }
+        items
+            .chunks(n)
+            .map(|bits| scalar_variant(&json!(word(bits.iter().copied())?), var.scalar))
+            .collect::<Option<_>>()?
     } else {
-        flatten(value, &mut items);
-    }
-    let values: Vec<Variant> = items
-        .into_iter()
-        .map(|v| scalar_variant(v, var.scalar))
-        .collect::<Option<_>>()?;
+        items
+            .into_iter()
+            .map(|v| scalar_variant(v, var.scalar))
+            .collect::<Option<_>>()?
+    };
     let type_id = match var.scalar {
         Scalar::Any => values
             .first()
@@ -313,6 +324,19 @@ pub fn json_of(value: &Variant) -> Option<Json> {
     })
 }
 
+/// A written bit string (an unsigned integer, or an array of them) as the flat list of BOOLs its driver takes,
+/// bit 0 first; None if a word does not fit in `bits`.
+fn bit_list(value: &Json, bits: u32) -> Option<Json> {
+    let mut words = Vec::new();
+    flatten(value, &mut words);
+    let mut out = Vec::with_capacity(words.len() * bits as usize);
+    for w in words {
+        let w = w.as_u64().filter(|w| bits >= 64 || w >> bits == 0)?;
+        out.extend((0..bits).map(|i| Json::Bool((w >> i) & 1 == 1)));
+    }
+    Some(Json::Array(out))
+}
+
 /// The status of a cache entry: good is Good, stale (connection lost, last value kept) is Uncertain, the rest Bad.
 pub fn status_of(entry: &Entry) -> StatusCode {
     let kind = entry.error.as_ref().map(|e| e.kind);
@@ -359,11 +383,18 @@ fn time(ms: i64) -> DateTime {
     DateTime::from((ms + 11_644_473_600_000).saturating_mul(10_000))
 }
 
-/// A cache entry as the data value of a tag variable.
+/// A cache entry as the data value of a tag variable; a value that does not fit the variable's type is
+/// `BadTypeMismatch`.
 pub fn data_value(entry: &Entry, var: &TagVar) -> DataValue {
+    let value = variant(&entry.value, var);
+    let status = if value.is_none() && !entry.value.is_null() {
+        StatusCode::BadTypeMismatch
+    } else {
+        status_of(entry)
+    };
     DataValue {
-        value: variant(&entry.value, var),
-        status: Some(status_of(entry)),
+        value,
+        status: Some(status),
         source_timestamp: Some(time(entry.t)),
         server_timestamp: Some(DateTime::now()),
         ..Default::default()
@@ -384,9 +415,9 @@ fn no_value(status: StatusCode) -> DataValue {
 /// Which tags the OPC UA clients use, and what the service was last told.
 #[derive(Default)]
 struct Demand {
-    /// monitored item -> its tag
-    monitored: HashMap<MonitoredItemHandle, String>,
-    /// tag -> monitored items of it
+    /// monitored item -> its tag, and whether it samples (its monitoring mode is not Disabled)
+    monitored: HashMap<MonitoredItemHandle, (String, bool)>,
+    /// tag -> sampling monitored items of it
     counts: HashMap<String, usize>,
     /// tag -> until when a read keeps it polled
     leases: HashMap<String, Instant>,
@@ -395,6 +426,20 @@ struct Demand {
     subscribed: BTreeSet<String>,
     /// subscribed tags that have had a value since they were subscribed
     have: HashSet<String>,
+}
+
+impl Demand {
+    /// A monitored item starts or stops sampling its tag.
+    fn count(&mut self, name: &str, sampling: bool) {
+        if sampling {
+            *self.counts.entry(name.to_owned()).or_default() += 1;
+        } else if let Some(n) = self.counts.get_mut(name) {
+            *n -= 1;
+            if *n == 0 {
+                self.counts.remove(name);
+            }
+        }
+    }
 }
 
 /// What the node manager, the authenticator and the sink share.
@@ -411,8 +456,8 @@ pub(crate) struct State {
     vars: RwLock<HashMap<NodeId, TagVar>>,
     demand: Mutex<Demand>,
     arrived: Notify,
-    /// token name -> the client that writes with it
-    writers: Mutex<HashMap<String, ClientId>>,
+    /// token name (None for anonymous sessions) -> the client that writes with it
+    writers: Mutex<HashMap<Option<String>, ClientId>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<WriteResult>>>>,
     next_write: AtomicU64,
 }
@@ -520,32 +565,27 @@ impl State {
         }
     }
 
-    fn token(&self, user: &UserToken) -> TokenConfig {
-        let anonymous = TokenConfig {
-            name: ANONYMOUS.into(),
-            ..Default::default()
-        };
-        if user.is_anonymous() {
-            return anonymous;
-        }
-        self.shared
-            .config
-            .tokens
-            .get(&user.0)
-            .cloned()
-            .unwrap_or(anonymous)
+    /// The config token a session logged in with; None for an anonymous session.
+    fn token(&self, user: &UserToken) -> Option<&TokenConfig> {
+        let name = user.0.strip_prefix(TOKEN_PREFIX)?;
+        self.shared.config.tokens.get(name)
     }
 
-    /// The token's client, opened on its first write.
-    fn writer(&self, token: &TokenConfig) -> ClientId {
+    /// The token's client (an anonymous session's has no write patterns), opened on its first write.
+    fn writer(&self, token: Option<&TokenConfig>) -> ClientId {
+        let key = token.map(|t| t.name.clone());
         let mut writers = lock(&self.writers);
-        if let Some(id) = writers.get(&token.name) {
+        if let Some(id) = writers.get(&key) {
             return *id;
         }
+        let config = token.cloned().unwrap_or_else(|| TokenConfig {
+            name: ANONYMOUS.into(),
+            ..Default::default()
+        });
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let sink: Arc<dyn Sink> = Arc::clone(&self.sink) as Arc<dyn Sink>;
-        let _ = self.tx.send(Msg::Open(id, token.clone(), sink));
-        writers.insert(token.name.clone(), id);
+        let _ = self.tx.send(Msg::Open(id, config, sink));
+        writers.insert(key, id);
         id
     }
 
@@ -593,18 +633,19 @@ impl State {
             }
             _ => return Err(StatusCode::BadWriteNotSupported),
         };
-        let json = json_of(value).ok_or(StatusCode::BadTypeMismatch)?;
+        let mut json = json_of(value).ok_or(StatusCode::BadTypeMismatch)?;
+        if var.bits > 0 {
+            json = bit_list(&json, var.bits).ok_or(StatusCode::BadTypeMismatch)?;
+        }
         Ok((name, json))
     }
 
-    /// The token may write the tag: the tag settings make it writable and a write pattern matches.
+    /// The session's token may write the tag: the tag settings make it writable and a write pattern matches.
     fn may_write(&self, user: &UserToken, name: &str) -> bool {
-        let token = self.token(user);
-        let Some((plc, tag)) = QName::split(name) else {
-            return false;
-        };
-        truthy(self.shared.rules.effective(plc, tag).get("writable"))
-            && token.write.iter().any(|p| glob_match(p, name))
+        match (self.token(user), QName::split(name)) {
+            (Some(token), Some((plc, tag))) => self.shared.writable_by(token, plc, tag, &[name]),
+            _ => false,
+        }
     }
 }
 
@@ -783,6 +824,20 @@ impl Build<'_> {
         reference: ReferenceTypeId,
     ) {
         let scalar = Scalar::of(node.client_type());
+        // S7comm-plus reads a WORD as an integer; Logix as a list of BOOLs (Modbus has no bit strings)
+        let bools = self
+            .shared
+            .config
+            .plcs
+            .get(self.plc)
+            .is_some_and(|p| p.protocol != "s7plus");
+        let bits = match node.client_type() {
+            "BYTE" if bools => 8,
+            "WORD" if bools => 16,
+            "DWORD" if bools => 32,
+            "LWORD" if bools => 64,
+            _ => 0,
+        };
         let dims: Option<Vec<u32>> = (!node.dims.is_empty()).then(|| {
             node.client_dims()
                 .iter()
@@ -816,6 +871,7 @@ impl Build<'_> {
                 name: format!("{}/{path}", self.plc),
                 scalar,
                 dims,
+                bits,
             },
         );
     }
@@ -916,17 +972,23 @@ impl InMemoryNodeManagerImpl for TagNodes {
             .iter()
             .map(|i| self.state.var(&i.item_to_monitor().node_id).map(|v| v.name))
             .collect();
+        let mut wanted: Vec<&str> = Vec::new();
         {
             let mut demand = lock(&self.state.demand);
             for (item, name) in items.iter().zip(&names) {
                 if let Some(name) = name {
-                    demand.monitored.insert(item.handle(), name.clone());
-                    *demand.counts.entry(name.clone()).or_default() += 1;
+                    let sampling = item.monitoring_mode() != MonitoringMode::Disabled;
+                    demand
+                        .monitored
+                        .insert(item.handle(), (name.clone(), sampling));
+                    demand.count(name, sampling);
+                    if sampling {
+                        wanted.push(name);
+                    }
                 }
             }
             self.state.sync(&mut demand);
         }
-        let wanted: Vec<&str> = names.iter().flatten().map(String::as_str).collect();
         let missing = self.state.want(&wanted, false).await;
         let space = address_space.read();
         for (item, name) in items.iter_mut().zip(&names) {
@@ -946,16 +1008,32 @@ impl InMemoryNodeManagerImpl for TagNodes {
         }
     }
 
+    async fn set_monitoring_mode(
+        &self,
+        _context: &RequestContext,
+        mode: MonitoringMode,
+        items: &[&MonitoredItemRef],
+    ) {
+        let sampling = mode != MonitoringMode::Disabled;
+        let mut demand = lock(&self.state.demand);
+        for item in items {
+            let Some((name, was)) = demand.monitored.get_mut(&item.handle()) else {
+                continue;
+            };
+            if *was != sampling {
+                *was = sampling;
+                let name = name.clone();
+                demand.count(&name, sampling);
+            }
+        }
+        self.state.sync(&mut demand);
+    }
+
     async fn delete_monitored_items(&self, _context: &RequestContext, items: &[&MonitoredItemRef]) {
         let mut demand = lock(&self.state.demand);
         for item in items {
-            if let Some(name) = demand.monitored.remove(&item.handle())
-                && let Some(n) = demand.counts.get_mut(&name)
-            {
-                *n -= 1;
-                if *n == 0 {
-                    demand.counts.remove(&name);
-                }
+            if let Some((name, true)) = demand.monitored.remove(&item.handle()) {
+                demand.count(&name, false);
             }
         }
         self.state.sync(&mut demand);
@@ -972,7 +1050,7 @@ impl InMemoryNodeManagerImpl for TagNodes {
         for (i, node) in nodes_to_write.iter_mut().enumerate() {
             match self.state.prepare(node.value()) {
                 Ok((name, value)) => {
-                    let client = self.state.writer(&token);
+                    let client = self.state.writer(token);
                     waits.push((i, self.state.submit(client, name, value)));
                 }
                 Err(StatusCode::BadNotWritable)
@@ -1023,7 +1101,7 @@ impl AuthManager for Auth {
     ) -> Result<UserToken, Error> {
         match self.state.shared.config.tokens.get(username) {
             Some(token) if constant_time_eq(token.secret.as_bytes(), password.get().as_bytes()) => {
-                Ok(UserToken(token.name.clone()))
+                Ok(UserToken(format!("{TOKEN_PREFIX}{}", token.name)))
             }
             _ => Err(Error::new(
                 StatusCode::BadUserAccessDenied,
@@ -1076,6 +1154,15 @@ pub async fn bind(config: &crate::Config) -> Result<Option<TcpListener>, String>
     let Some(opcua) = &config.opcua else {
         return Ok(None);
     };
+    // async-opcua starts without a certificate it cannot read (only a log line): stop here instead
+    let (cert, key) = (
+        opcua.pki_dir.join(&opcua.cert),
+        opcua.pki_dir.join(&opcua.key),
+    );
+    if cert.exists() || key.exists() {
+        CertificateStore::read_cert(&cert).map_err(|e| format!("OPC UA certificate: {e}"))?;
+        CertificateStore::read_pkey(&key).map_err(|e| format!("OPC UA private key: {e}"))?;
+    }
     TcpListener::bind((opcua.host.as_str(), opcua.port))
         .await
         .map(Some)
@@ -1241,19 +1328,20 @@ async fn apply(
         match event {
             Event::Values(entries) => {
                 let mut values = Vec::new();
+                let mut names = Vec::new();
                 {
-                    let mut demand = lock(&state.demand);
+                    let demand = lock(&state.demand);
                     latest.retain(|name, _| demand.subscribed.contains(name));
                     let vars = state.vars.read().unwrap_or_else(PoisonError::into_inner);
                     for (name, entry) in entries {
                         if !demand.subscribed.contains(&name) {
                             continue;
                         }
-                        demand.have.insert(name.clone());
                         let id = NodeId::new(state.ns(), name.clone());
                         if let Some(var) = vars.get(&id) {
                             values.push((id, data_value(&entry, var)));
                         }
+                        names.push(name.clone());
                         latest.insert(name, entry);
                     }
                 }
@@ -1261,6 +1349,15 @@ async fn apply(
                     &subscriptions,
                     values.iter().map(|(id, v)| (id, None, v.clone())),
                 );
+                // only now: a read that finds the tag in `have` must find its value in the address space
+                {
+                    let mut demand = lock(&state.demand);
+                    for name in names {
+                        if demand.subscribed.contains(&name) {
+                            demand.have.insert(name);
+                        }
+                    }
+                }
                 state.arrived.notify_waiters();
             }
             Event::Rebuild => rebuild(&state, &manager, &mut built, &latest),

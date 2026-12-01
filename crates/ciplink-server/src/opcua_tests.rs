@@ -18,7 +18,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::testing::{Make, TestServer, audit_lines};
+use crate::testing::{Make, TempDir, TestServer, atomic, audit_lines};
 
 const WRITABLE: &str = "[[plc.PLC1.rule]]\nmatch = \"Speed*\"\nwritable = true\n";
 
@@ -144,17 +144,27 @@ impl Ua {
     }
 
     async fn write(&self, name: &str, value: impl Into<Variant>) -> StatusCode {
+        self.write_range(name, NumericRange::None, value).await
+    }
+
+    /// Writes with an index range.
+    async fn write_range(
+        &self,
+        name: &str,
+        range: NumericRange,
+        value: impl Into<Variant>,
+    ) -> StatusCode {
         let write = WriteValue {
             node_id: self.id(name),
             attribute_id: AttributeId::Value as u32,
+            index_range: range,
             value: DataValue::value_only(value.into()),
-            ..Default::default()
         };
         self.session.write(&[write]).await.unwrap()[0]
     }
 
-    /// Monitors a tag; its data changes go to the receiver.
-    async fn monitor(&self, name: &str) -> (u32, mpsc::UnboundedReceiver<DataValue>) {
+    /// Monitors a tag; its data changes go to the receiver. Returns the subscription and the item IDs.
+    async fn monitor(&self, name: &str) -> (u32, u32, mpsc::UnboundedReceiver<DataValue>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let subscription = self
             .session
@@ -200,7 +210,7 @@ impl Ua {
             .await
             .unwrap();
         assert_eq!(results[0].result.status_code, StatusCode::Good);
-        (subscription, rx)
+        (subscription, results[0].result.monitored_item_id, rx)
     }
 }
 
@@ -429,7 +439,7 @@ async fn monitored_items_get_changes_and_quality() {
     server.connected("PLC1").await;
     let ua = connect(&server, SecurityPolicy::None, IdentityToken::Anonymous).await;
     browsable(&ua).await;
-    let (subscription, mut changes) = ua.monitor("PLC1/Count").await;
+    let (subscription, item, mut changes) = ua.monitor("PLC1/Count").await;
     let first = until(&mut changes, |v| v.value.is_some()).await;
     assert_eq!(
         (first.value.clone(), first.status()),
@@ -447,9 +457,23 @@ async fn monitored_items_get_changes_and_quality() {
     server.fake().fail = false;
     until(&mut changes, |v| v.status() == StatusCode::Good).await;
 
-    // the subscription goes: so does the polling
+    // a disabled item polls nothing; enabled again, it polls again
     let worker = server.worker("PLC1");
     assert!(worker.tiers().contains_key("Count"));
+    let items = [item];
+    let mode = |mode| ua.session.set_monitoring_mode(subscription, mode, &items);
+    assert_eq!(
+        mode(MonitoringMode::Disabled).await.unwrap(),
+        [StatusCode::Good]
+    );
+    eventually(async || worker.tiers().is_empty().then_some(())).await;
+    assert_eq!(
+        mode(MonitoringMode::Reporting).await.unwrap(),
+        [StatusCode::Good]
+    );
+    eventually(async || worker.tiers().contains_key("Count").then_some(())).await;
+
+    // the subscription goes: so does the polling
     ua.session.delete_subscription(subscription).await.unwrap();
     eventually(async || worker.tiers().is_empty().then_some(())).await;
 }
@@ -470,6 +494,101 @@ async fn encrypted_endpoint_with_a_token() {
     assert!(server.dir.path().join("opcua-pki/own/cert.der").exists());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn bit_strings_are_unsigned_integers() {
+    // Logix reads a DWORD as 32 BOOLs and a WORD[2] as one list of 32 BOOLs, and writes them so
+    let lines = "grace_s = 0\n\n[opcua]\nport = 0\nsecurity = [\"None\"]\n";
+    let server = Make {
+        server: lines,
+        extra: WRITABLE,
+        ..Make::default()
+    }
+    .start(|f| {
+        let mut fake = f["PLC1"].lock();
+        crate::testing::plant(&mut fake);
+        let bits = |word: u32| (0..16).map(move |i| Value::Bool((word >> i) & 1 == 1));
+        fake.tags.insert("SpeedMask".into(), atomic("DWORD", &[]));
+        fake.tags.insert("SpeedWords".into(), atomic("WORD", &[2]));
+        let mask = bits(5).chain(bits(0x8000)).collect();
+        fake.set("SpeedMask", Value::Array(mask));
+        let words = bits(1).chain(bits(0x8001)).collect();
+        fake.set("SpeedWords", Value::Array(words));
+    });
+    server.connected("PLC1").await;
+    let ua = connect(&server, SecurityPolicy::None, user("hmi1", "s3cret")).await;
+    browsable(&ua).await;
+    let mask = ua.read("PLC1/SpeedMask").await;
+    assert_eq!(mask.value, Some(Variant::UInt32(0x8000_0005)));
+    let words = ua.read("PLC1/SpeedWords").await;
+    let Some(Variant::Array(words)) = words.value else {
+        panic!("{words:?}");
+    };
+    assert_eq!(words.values, [Variant::UInt16(1), Variant::UInt16(0x8001)]);
+
+    let bools = |word: u64, n: u32| json!((0..n).map(|i| (word >> i) & 1 == 1).collect::<Vec<_>>());
+    assert_eq!(ua.write("PLC1/SpeedMask", 6u32).await, StatusCode::Good);
+    assert_eq!(
+        ua.write_range("PLC1/SpeedWords", NumericRange::Index(1), 3u16)
+            .await,
+        StatusCode::Good
+    );
+    assert_eq!(
+        server.fake().written(),
+        [
+            ("SpeedMask".to_owned(), bools(6, 32)),
+            ("SpeedWords[1]".to_owned(), bools(3, 16)),
+        ]
+    );
+    // a negative value is no bit string
+    assert_eq!(
+        ua.write("PLC1/SpeedMask", -1i32).await,
+        StatusCode::BadTypeMismatch
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tokens_named_anonymous_are_not_anonymous_sessions() {
+    let server = server(
+        "security = [\"None\"]\nanonymous = true\n\n\
+         [token.anonymous]\nsecret = \"a\"\nwrite = [\"PLC1/*\"]\n\n\
+         [token.ANONYMOUS]\nsecret = \"b\"\nwrite = [\"PLC1/*\"]",
+    );
+    server.connected("PLC1").await;
+    // the tokens write first: their clients must not serve the anonymous session after them
+    for (name, secret) in [("anonymous", "a"), ("ANONYMOUS", "b")] {
+        let ua = connect(&server, SecurityPolicy::None, user(name, secret)).await;
+        browsable(&ua).await;
+        let access = ua.read_attribute("PLC1/Speed", AttributeId::UserAccessLevel);
+        assert_eq!(level(access.await), 3, "{name}");
+        assert_eq!(ua.write("PLC1/Speed", 1.0f32).await, StatusCode::Good);
+    }
+    let anonymous = connect(&server, SecurityPolicy::None, IdentityToken::Anonymous).await;
+    assert_eq!(
+        anonymous.write("PLC1/Speed", 2.0f32).await,
+        StatusCode::BadUserAccessDenied
+    );
+    assert_eq!(server.fake().written().len(), 2);
+}
+
+#[test]
+fn a_bad_certificate_stops_the_start() {
+    let dir = TempDir::new();
+    let own = dir.path().join("opcua-pki").join("own");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("cert.der"), "not a certificate").unwrap();
+    let path = dir.path().join("tagserver.toml");
+    std::fs::write(
+        &path,
+        "[server]\nport = 0\naudit_log = \"\"\npages_file = \"\"\n\n[opcua]\nport = 0\n",
+    )
+    .unwrap();
+    let config = crate::config::load_config(&path).unwrap();
+    let err = crate::server::ServerHandle::start(config, crate::factory(false))
+        .err()
+        .unwrap();
+    assert!(err.contains("OPC UA certificate"), "{err}");
+}
+
 // ------------------------------------------------------------------------------------------------ mapping
 
 #[test]
@@ -478,6 +597,7 @@ fn values_as_variants() {
         name: "P/T".into(),
         scalar,
         dims,
+        bits: 0,
     };
     assert_eq!(
         variant(&json!(5), &var(Scalar::Int16, None)),
@@ -502,6 +622,36 @@ fn values_as_variants() {
         panic!("{matrix:?}");
     };
     assert_eq!((a.values.len(), a.dimensions), (4, Some(vec![2, 2])));
+    // a Logix WORD[2]: one flat list of BOOLs, a word per 16
+    let words = TagVar {
+        bits: 16,
+        ..var(Scalar::UInt16, Some(vec![2]))
+    };
+    let mut flat = vec![json!(false); 32];
+    flat[0] = json!(true);
+    flat[17] = json!(true);
+    let Some(Variant::Array(a)) = variant(&json!(flat), &words) else {
+        panic!("WORD[2]");
+    };
+    assert_eq!(a.values, [Variant::UInt16(1), Variant::UInt16(2)]);
+    assert_eq!(variant(&json!(vec![true; 15]), &words), None);
+    assert_eq!(bit_list(&json!(256), 8), None);
+    assert_eq!(
+        bit_list(&json!([1, 2]), 2),
+        Some(json!([true, false, false, true]))
+    );
+    // a value that does not fit is no good value
+    let entry = Entry {
+        value: json!(70000),
+        quality: Quality::Good,
+        t: 0,
+        error: None,
+    };
+    let value = data_value(&entry, &var(Scalar::Int16, None));
+    assert_eq!(
+        (value.value, value.status),
+        (None, Some(StatusCode::BadTypeMismatch))
+    );
     assert_eq!(json_of(&Variant::Float(1.5)), Some(json!(1.5)));
     assert_eq!(json_of(&Variant::Double(f64::NAN)), None);
     assert_eq!(Scalar::of("UDT_X"), Scalar::Any);
