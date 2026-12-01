@@ -50,6 +50,28 @@ pub struct TokenConfig {
     pub write: Vec<String>,
 }
 
+/// The `[opcua]` table: the OPC UA server, off without it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpcuaConfig {
+    /// Address the OPC UA server binds to (default: the server's `host`).
+    pub host: String,
+    /// Its port (default 4840).
+    pub port: u16,
+    /// Security policies offered: `"None"` and/or `"Basic256Sha256"` (Sign and SignAndEncrypt).
+    pub security: Vec<String>,
+    /// Anonymous sessions are allowed (they read, never write).
+    pub anonymous: bool,
+    /// Where trusted and rejected client certificates are kept.
+    pub pki_dir: PathBuf,
+    /// The server certificate (DER); a self-signed one is made on first start if it is missing.
+    pub cert: PathBuf,
+    /// Its private key (PEM).
+    pub key: PathBuf,
+    /// Trust every client certificate (else a new client's lands in `<pki_dir>/rejected` to be moved to
+    /// `trusted`).
+    pub trust_client_certs: bool,
+}
+
 /// The whole config.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -99,6 +121,8 @@ pub struct Config {
     pub tokens: IndexMap<String, TokenConfig>,
     /// `[decorator.NAME]` tables.
     pub decorators: Map<String, Json>,
+    /// `[opcua]`: the OPC UA server, None when off.
+    pub opcua: Option<OpcuaConfig>,
 }
 
 impl Default for Config {
@@ -127,6 +151,7 @@ impl Default for Config {
             plcs: IndexMap::new(),
             tokens: IndexMap::new(),
             decorators: Map::new(),
+            opcua: None,
         }
     }
 }
@@ -171,7 +196,7 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
     parse_config(&data, base).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-const TOP_KEYS: &[&str] = &["server", "plc", "token", "decorator"];
+const TOP_KEYS: &[&str] = &["server", "plc", "token", "decorator", "opcua"];
 const SERVER_KEYS: &[&str] = &[
     "host",
     "port",
@@ -209,6 +234,16 @@ const PLC_KEYS: &[&str] = &[
     "s7",
 ];
 const TOKEN_KEYS: &[&str] = &["secret", "write"];
+const OPCUA_KEYS: &[&str] = &[
+    "host",
+    "port",
+    "security",
+    "anonymous",
+    "pki_dir",
+    "cert",
+    "key",
+    "trust_client_certs",
+];
 
 /// An error naming the first key of `table` not in `known`; `where_` is the table's name with its dot.
 fn known_keys(table: &Map<String, Json>, known: &[&str], where_: &str) -> Result<(), String> {
@@ -305,6 +340,9 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
     }
     if config.tls_cert.is_some() != config.tls_key.is_some() {
         return Err("server.tls_cert and server.tls_key go together".into());
+    }
+    if let Some(table) = data.get("opcua") {
+        config.opcua = Some(parse_opcua(table, base_dir, &config.host)?);
     }
     for (name, plc) in object(data.get("plc"), "plc")? {
         let where_ = format!("plc.{name}");
@@ -425,6 +463,74 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
     Ok(config)
 }
 
+/// The `[opcua]` table; paths are made absolute (the OPC UA stack resolves them against its pki dir).
+fn parse_opcua(table: &Json, base_dir: &Path, host: &str) -> Result<OpcuaConfig, String> {
+    let table = table.as_object().ok_or("opcua must be a table")?;
+    known_keys(table, OPCUA_KEYS, "opcua.")?;
+    let path = |key: &str, default: &str| -> Result<PathBuf, String> {
+        let value = match table.get(key) {
+            None => default,
+            Some(Json::String(s)) if !s.is_empty() => s.as_str(),
+            Some(_) => return Err(format!("opcua.{key} must be a path")),
+        };
+        std::path::absolute(base_dir.join(value)).map_err(|e| format!("opcua.{key}: {e}"))
+    };
+    let flag = |key: &str| -> Result<bool, String> {
+        match table.get(key) {
+            None => Ok(false),
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| format!("opcua.{key} must be true or false")),
+        }
+    };
+    let port = match table.get("port") {
+        None => 4840,
+        Some(v) => v
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or("opcua.port must be a port number")?,
+    };
+    let security = match table.get("security") {
+        None => vec!["Basic256Sha256".to_owned()],
+        Some(Json::Array(items)) if !items.is_empty() => items
+            .iter()
+            .map(|p| match p.as_str() {
+                Some(p @ ("None" | "Basic256Sha256")) => Ok(p.to_owned()),
+                _ => Err(format!(
+                    "opcua.security entries must be \"None\" or \"Basic256Sha256\", not {p}"
+                )),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err("opcua.security must be a non-empty list".into()),
+    };
+    if table.contains_key("cert") != table.contains_key("key") {
+        return Err("opcua.cert and opcua.key go together".into());
+    }
+    let pki_dir = path("pki_dir", "opcua-pki")?;
+    let (cert, key) = if table.contains_key("cert") {
+        (path("cert", "")?, path("key", "")?)
+    } else {
+        (
+            pki_dir.join("own").join("cert.der"),
+            pki_dir.join("private").join("private.pem"),
+        )
+    };
+    Ok(OpcuaConfig {
+        host: match table.get("host") {
+            None => host.to_owned(),
+            Some(Json::String(h)) if !h.is_empty() => h.clone(),
+            Some(_) => return Err("opcua.host must be a non-empty string".into()),
+        },
+        port,
+        security,
+        anonymous: flag("anonymous")?,
+        pki_dir,
+        cert,
+        key,
+        trust_client_certs: flag("trust_client_certs")?,
+    })
+}
+
 fn object(value: Option<&Json>, what: &str) -> Result<Map<String, Json>, String> {
     match value {
         None => Ok(Map::new()),
@@ -508,6 +614,36 @@ mod tests {
             parse(unknown).unwrap_err(),
             "plc.P.tags.A: unknown decorator 'nope'"
         );
+    }
+
+    #[test]
+    fn opcua() {
+        assert_eq!(parse("").unwrap().opcua, None);
+        let opcua = parse("[opcua]\n").unwrap().opcua.unwrap();
+        let pki = std::path::absolute("base/opcua-pki").unwrap();
+        assert_eq!(
+            opcua,
+            OpcuaConfig {
+                host: "127.0.0.1".into(),
+                port: 4840,
+                security: vec!["Basic256Sha256".into()],
+                anonymous: false,
+                cert: pki.join("own").join("cert.der"),
+                key: pki.join("private").join("private.pem"),
+                pki_dir: pki,
+                trust_client_certs: false,
+            }
+        );
+        let err = |text: &str| parse(text).unwrap_err();
+        assert_eq!(
+            err("[opcua]\nsecurity = [\"Basic128\"]\n"),
+            "opcua.security entries must be \"None\" or \"Basic256Sha256\", not \"Basic128\""
+        );
+        assert_eq!(
+            err("[opcua]\ncert = \"c.der\"\n"),
+            "opcua.cert and opcua.key go together"
+        );
+        assert_eq!(err("[opcua]\nprot = 1\n"), "unknown key opcua.prot");
     }
 
     #[test]

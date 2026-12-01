@@ -99,9 +99,10 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
     let tls = tls_acceptor(&config)?;
+    let opcua = crate::opcua::bind(&config).await?;
     let (tx, rx) = mpsc::unbounded_channel();
     let shared = build(config, factory, &tx)?;
-    serve_built(shared, tx, rx, listener, tls, shutdown).await
+    serve_built(shared, tx, rx, listener, opcua, tls, shutdown).await
 }
 
 /// The TLS acceptor of the config's `tls_cert` and `tls_key`, None without them.
@@ -196,18 +197,29 @@ async fn serve_built(
     tx: mpsc::UnboundedSender<Msg>,
     rx: mpsc::UnboundedReceiver<Msg>,
     listener: TcpListener,
+    opcua: Option<TcpListener>,
     tls: Option<TlsAcceptor>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
     let handshake = ms(shared.config.hello_timeout_ms);
     let service = TagService::new(Arc::clone(&shared), tx.clone());
     let service_task = tokio::spawn(service.run(rx));
+    let next_id = Arc::new(AtomicU64::new(1));
+    let opcua = match opcua {
+        Some(listener) => Some(crate::opcua::start(
+            Arc::clone(&shared),
+            tx.clone(),
+            Arc::clone(&next_id),
+            listener,
+        )?),
+        None => None,
+    };
 
     let (closing_tx, closing) = watch::channel(false);
     let state = AppState {
         shared,
         tx: tx.clone(),
-        next_id: Arc::new(AtomicU64::new(1)),
+        next_id,
         closing,
         open: Arc::new(AtomicUsize::new(0)),
     };
@@ -242,6 +254,9 @@ async fn serve_built(
         }
     }
     .map_err(|e| e.to_string());
+    if let Some(opcua) = opcua {
+        opcua.stop().await;
+    }
     let (done_tx, done_rx) = oneshot::channel();
     if tx.send(Msg::Stop(done_tx)).is_ok() {
         let _ = done_rx.await;
@@ -276,6 +291,7 @@ pub async fn run(config: Config, factory: Factory) -> Result<(), String> {
 /// A server running on its own threads, for embedding (bindings, tests).
 pub struct ServerHandle {
     addr: SocketAddr,
+    opcua_addr: Option<SocketAddr>,
     shared: Arc<Shared>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<Result<(), String>>>,
@@ -299,27 +315,41 @@ impl ServerHandle {
                     .map_err(|e| e.to_string())?;
                 runtime.block_on(async move {
                     let (host, port) = (server.config.host.clone(), server.config.port);
-                    let listener = match TcpListener::bind((host.as_str(), port)).await {
-                        Ok(l) => l,
-                        Err(e) => {
-                            let error = format!("cannot listen on {host}:{port}: {e}");
+                    let listeners = async {
+                        let listener = TcpListener::bind((host.as_str(), port))
+                            .await
+                            .map_err(|e| format!("cannot listen on {host}:{port}: {e}"))?;
+                        let opcua = crate::opcua::bind(&server.config).await?;
+                        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+                        let opcua_addr = match &opcua {
+                            Some(l) => Some(l.local_addr().map_err(|e| e.to_string())?),
+                            None => None,
+                        };
+                        Ok::<_, String>((listener, opcua, addr, opcua_addr))
+                    };
+                    let (listener, opcua) = match listeners.await {
+                        Ok((listener, opcua, addr, opcua_addr)) => {
+                            let _ = ready_tx.send(Ok((addr, opcua_addr)));
+                            (listener, opcua)
+                        }
+                        Err(error) => {
                             let _ = ready_tx.send(Err(error.clone()));
                             return Err(error);
                         }
                     };
-                    let _ = ready_tx.send(listener.local_addr().map_err(|e| e.to_string()));
-                    serve_built(server, tx, rx, listener, tls, async {
+                    serve_built(server, tx, rx, listener, opcua, tls, async {
                         let _ = stop_rx.await;
                     })
                     .await
                 })
             })
             .map_err(|e| e.to_string())?;
-        let addr = ready_rx
+        let (addr, opcua_addr) = ready_rx
             .recv()
             .map_err(|_| "the server thread ended".to_owned())??;
         Ok(ServerHandle {
             addr,
+            opcua_addr,
             shared,
             stop: Some(stop_tx),
             thread: Some(thread),
@@ -335,6 +365,11 @@ impl ServerHandle {
     /// The address the server listens on.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The address the OPC UA server listens on, None without an `[opcua]` table.
+    pub fn opcua_addr(&self) -> Option<SocketAddr> {
+        self.opcua_addr
     }
 
     /// Stops the server (releasing pressed buttons, flushing the audit log) and waits for it.

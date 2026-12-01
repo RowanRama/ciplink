@@ -234,6 +234,18 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// The tag settings make the tag writable and a write pattern of the token matches one of `names` (the tag
+    /// as qualified names: as resolved, as the client spelled it).
+    pub(crate) fn writable_by(
+        &self,
+        token: &TokenConfig,
+        plc: &str,
+        tag: &str,
+        names: &[&str],
+    ) -> bool {
+        truthy(self.rules.effective(plc, tag).get("writable")) && TagService::allowed(token, names)
+    }
+
     /// PLC name -> connection state, in config order.
     pub fn states(&self) -> Vec<(String, PlcState)> {
         self.workers
@@ -501,11 +513,12 @@ impl TagService {
         let (plc, tag) = (qname.plc.as_str(), qname.tag.as_str());
         let rule = self.shared.rules.effective(plc, tag);
         let group = self.shared.rules.group(plc, tag);
-        let writable = truthy(rule.get("writable"))
-            && Self::allowed(
-                token,
-                &[&QName::new(plc, sent).to_string(), &qname.to_string()],
-            );
+        let writable = self.shared.writable_by(
+            token,
+            plc,
+            tag,
+            &[&QName::new(plc, sent).to_string(), &qname.to_string()],
+        );
         let bit = split_bit(tag).is_some();
         let type_info = if bit {
             crate::worker::TypeInfo {

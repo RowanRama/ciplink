@@ -92,6 +92,9 @@ flushes the audit log.
     }
     ```
 
+An embedded server reports only its WebSocket address (`address`); with an `[opcua]` table give it a fixed
+`port` rather than 0, so OPC UA clients know where to connect.
+
 Web apps connect with the [`@ciplink/react`](https://www.npmjs.com/package/@ciplink/react) client. The rest of this
 page is the config and protocol reference.
 
@@ -199,7 +202,7 @@ name), and the read planner is not used for it (reads
 are batched by the PLC's item limit).
 
 The config is checked at startup, and a mistake stops the server with a message naming it: an unknown key in
-`[server]`, `[plc.X]` or `[token.X]` or an unknown top-level table such as `[plcs.X]` (a typo would otherwise be
+`[server]`, `[plc.X]`, `[token.X]` or `[opcua]`, or an unknown top-level table such as `[plcs.X]` (a typo would otherwise be
 silently ignored), an empty token secret, two tokens with the same secret, a zero `cycle_ms`,
 `momentary_timeout_ms` or limit, or a negative `grace_s`.
 
@@ -492,6 +495,118 @@ Both are needed, and a file that cannot be read stops the server at startup. Cli
 `wss://host:port/ws` and fetch `https://host:port/tags`; the certificate must be one the browser trusts for that
 host name (your CA's, or a public one behind a DNS name). The key file is read at startup only: restart the
 server after renewing the certificate. A client gets `hello_timeout_ms` for its TLS handshake too.
+
+## OPC UA
+
+SCADA and MES clients can browse, read, monitor and write the same tags over OPC UA. The OPC UA server is off by
+default; an `[opcua]` table turns it on, next to the WebSocket server:
+
+```toml
+[opcua]
+host = "0.0.0.0"              # default: the [server] host
+port = 4840                   # opc.tcp://host:4840/
+security = ["Basic256Sha256"] # endpoints: "None" and/or "Basic256Sha256" (Sign and SignAndEncrypt); this is the default
+anonymous = false             # anonymous sessions (they read, never write)
+pki_dir = "opcua-pki"         # trusted and rejected client certificates
+# cert = "opcua/server.der"   # the server certificate (DER) and its key (PEM), together;
+# key = "opcua/server.pem"    # default <pki_dir>/own/cert.der and <pki_dir>/private/private.pem
+trust_client_certs = false    # true trusts every client certificate (a test bench, not a plant)
+```
+
+The endpoints are advertised at `opc.tcp://<host>:<port>/`; with `host = "0.0.0.0"` that is the address
+`0.0.0.0`, so a client that takes the URL from the endpoint list must keep the host name it connected to.
+
+**Certificates.** Without a certificate at `cert`, the server makes a self-signed one (application URI
+`urn:ciplink-server`) on its first start and keeps it there, next to the config, so clients trust it once. A
+client's certificate on a `Basic256Sha256` endpoint must be trusted: a new one lands in `<pki_dir>/rejected`, and
+moving it to `<pki_dir>/trusted` lets that client in (or set `trust_client_certs = true`). A certificate or key
+that is there but cannot be read stops the server at startup, as a bad TLS certificate does.
+
+**Security.** The RSA code under async-opcua (the `rsa` crate) has a known timing side channel in RSA decryption,
+RUSTSEC-2023-0071 (Marvin), with no fixed release yet; it is used in the OPC UA handshake and to decrypt passwords.
+Offer only `Basic256Sha256` (SignAndEncrypt) on a plant network, and do not let the OPC UA port face untrusted
+networks.
+
+**Users.** A session logs in with a token of the config: the user name is the token's name (`hmi1`), the password
+its `secret`. Passwords are encrypted with the server certificate (Basic256Sha256), also on a `None` endpoint. The
+token's write patterns apply as for a WebSocket client; an anonymous session (only with `anonymous = true`) writes
+nothing, even next to a token named `anonymous`. A wrong secret is refused with `BadUserAccessDenied`.
+
+### Address space
+
+Each PLC is a folder under `Objects`. Its tags are variables in it (program tags in a `Program:X` folder), and
+a structure (UDT or AOI) is an object whose members are its children, down to the atomic members; an AOI shows
+the members readable from outside, and an array of structures has one object per element (`Arr[2]`). An array
+of atomic values is one array variable (`ValueRank` and `ArrayDimensions` set). The folder fills once the PLC has
+connected (the tag table comes from the controller) and is rebuilt when the tag table reloads.
+
+Node IDs are strings in the server's namespace `urn:ciplink-server:tags`: `ns=<index>;s=<plc>/<tag>`, the tag's
+qualified name, for example `ns=2;s=PLC1/Line1.Motor.Speed` or `ns=2;s=PLC1/Program:Station1.Motor`. Look the
+index up by the URI in the server's `NamespaceArray` rather than assuming 2.
+
+| controller type | OPC UA DataType |
+|---|---|
+| BOOL | Boolean |
+| SINT / USINT, BYTE | SByte / Byte |
+| INT / UINT, WORD | Int16 / UInt16 |
+| DINT / UDINT, DWORD | Int32 / UInt32 |
+| LINT / ULINT, LWORD | Int64 / UInt64 |
+| REAL / LREAL | Float / Double |
+| STRING and the string types | String |
+| anything else (a type the server cannot map) | BaseDataType, the value's own type |
+
+BYTE, WORD, DWORD and LWORD are unsigned integers over OPC UA (bit 0 the lowest bit), read and written, not the
+lists of bools the WebSocket clients get from a Logix PLC; an array of them is an array of unsigned integers. A structure has no value of its own (`BadAttributeIdInvalid`): read or monitor its members.
+
+### Values and quality
+
+Values come from the same polling as the WebSocket clients get, and only for what OPC UA clients use: a tag is
+polled while a client monitors it, or for 10 s after a client read it (a client polling with Read keeps it
+polled). A monitored item in the `Disabled` monitoring mode polls nothing. A Read of a tag that is not polled yet
+waits up to 5 s for its first value. Browsing polls nothing.
+
+| tag state | StatusCode |
+|---|---|
+| good | `Good` |
+| connection lost, last value kept | `UncertainLastUsableValue` (value and source timestamp of the last read) |
+| connection lost, no value yet, or the PLC is not connected | `BadNotConnected` |
+| first value not read yet | `BadWaitingForInitialData` |
+| the tag is not in the controller | `BadNotFound` |
+| the tag is not readable (external access) | `BadNotReadable` |
+| a read error (communication / other) | `BadCommunicationError` / `BadDeviceFailure` |
+| a value that does not fit the variable's type | `BadTypeMismatch` (no value) |
+
+The source timestamp is the time of the PLC read. To be told of a quality change whose value stays the same
+(the connection drops), monitor with a `DataChangeFilter` whose trigger is `StatusValue`: monitored items
+without a filter are reported on value changes only.
+
+### Writes
+
+A variable's `AccessLevel` is writable when the tag settings make the tag writable (rules, decorators,
+`[plc.P.tags]`); its `UserAccessLevel` also needs the session's token to have a matching write pattern. Writes go
+through the same checks as WebSocket writes (min/max, element counts, queued writes) and are audited with the
+token's name. A whole tag is written, or one element of a one-dimensional array with an index range.
+
+| write result | StatusCode |
+|---|---|
+| written | `Good` |
+| no matching write pattern, or an anonymous session | `BadUserAccessDenied` |
+| not writable by the tag settings, or refused by the controller | `BadNotWritable` |
+| outside min/max | `BadOutOfRange` |
+| the value does not fit the tag's type | `BadTypeMismatch` |
+| too many writes of the token waiting | `BadTooManyOperations` |
+| the PLC is not connected / a communication error | `BadNotConnected` / `BadCommunicationError` |
+
+### OPC UA limits
+
+- OPC UA sessions at once: `max_sessions` (counted apart from the WebSockets).
+- Monitored items per subscription: `max_tags_per_sub`. The tags polled for all OPC UA clients together:
+  `max_subs_per_session` x `max_tags_per_sub`.
+- Writes waiting for the PLC, per token: `max_writes_per_session`.
+- At most 100,000 nodes per PLC and 32 levels of structure nesting; tags past that are left out (and logged).
+- No history, events, alarms or methods; writes of other attributes than Value are refused.
+- The `sessions` count of `/stats`, `/metrics` and `/status` includes the OPC UA server's own clients of the tag
+  service: one that holds the polling, and one per token (and one for anonymous sessions) that wrote over OPC UA.
 
 ## Limits
 

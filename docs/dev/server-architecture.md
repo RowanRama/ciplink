@@ -12,7 +12,7 @@ This page is for the engineers who work on `crates/ciplink-server`. It is not pa
  │ (WebSocket)  │                 │ TagService           │  write       │ PlcWorker  │ ──▶ plc.rs drivers
  │ Outbox: Sink │ ◀─────────────  │ (one task, no locks) │ ◀─────────── │            │
  └──────────────┘  Sink calls     └──────────────────────┘  Msg::Worker └────────────┘
-   next: OPC UA, MQTT               pages.rs  audit.rs                     planner.rs
+   opcua.rs, next MQTT              pages.rs  audit.rs                     planner.rs
 ```
 
 A northbound protocol never touches the workers, the rules or the counters' bookkeeping. It talks to the
@@ -67,9 +67,26 @@ message. Its JSON is unchanged; the server tests and the binding tests that star
 3. Map the protocol's requests to `Msg::Call` closures (or `ask`) on the `TagService` calls above.
 4. Send `Msg::Close` when the client goes.
 
+## The OPC UA sink
+
+`opcua.rs` (async-opcua's server, only with an `[opcua]` table) is the second protocol. It opens one reader
+client (`Msg::Open` with a token that writes nothing) that holds the subscriptions, in chunks of
+`max_tags_per_sub` under keys `"0"`, `"1"`, ...: the union of the tags of the monitored items that are not
+`Disabled` and the tags read in the last `READ_HOLD`, so the workers poll only what OPC UA clients use. The node manager (`TagNodes`, an
+`InMemoryNodeManagerImpl`) builds one folder per PLC from `worker.structure()`'s catalog and rebuilds it when the
+structure `Arc` changes (on `status` and `meta`); the sink's values are pushed into the variables with
+`set_values`, which also notifies the monitored items. Writes open one service client per token (lazily; anonymous
+sessions share one apart from every config token, and a logged in session's user token is `token:<name>` so no
+token name passes as async-opcua's `ANONYMOUS`) and wait for `write_done` by a numeric `reply_to`, so the
+service's checks and the audit log apply. `UserAccessLevel` uses the same check as the service
+(`Shared::writable_by`). Logix bit strings (BYTE, WORD, DWORD, LWORD; `TagVar::bits`) are lists of BOOLs in the
+service and unsigned integers over OPC UA, converted both ways; S7comm-plus already gives integers.
+
 ## Tests
 
 - `tagservice_tests.rs`: the service through the WebSocket requests and outbox, and through a recording sink.
 - `planner.rs`: `plans_match_the_golden_file` (`tests/fixtures/planner_golden.txt`) pins the planner's output;
   `UPDATE_GOLDEN=1` rewrites the file for an intended change.
+- `opcua_tests.rs`: the OPC UA server through async-opcua's client (browse, read, write, monitored items,
+  quality on a lost connection, demand-driven polling).
 - `testing.rs` holds the only fake PLC (conftest.py's), used by the planner, worker, service and server tests.

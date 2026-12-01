@@ -562,6 +562,8 @@ dependencies = [
 name = "ciplink-server"
 version = "0.3.7"
 dependencies = [
+ "async-opcua",
+ "async-trait",
  "axum",
  "ciplink",
  "ciplink-sim",
