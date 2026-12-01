@@ -12,6 +12,7 @@ use ciplink::logix::auth::LogixMetadataCredentials;
 use ciplink::logix::descriptions::DEFAULT_LANGUAGE;
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
+use ciplink::prelude::*;
 use ciplink::{Error, ErrorKind, Value};
 use common::fake::Fake;
 use common::{class, hex, to_hex};

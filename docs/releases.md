@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- :bug: Logix, SLC and `CIPDriver`: `socket_timeout` bounds each reply in all, as Modbus already did; a reply that
+  trickled in, each piece within the timeout, could wait far longer. Defaults are unchanged, and None still waits
+  forever. S7comm-plus keeps its per-read timeout, since a large browse reply streams in for seconds. See
+  [Socket timeout](sessions.md#socket-timeout).
+- :boom: Rust: the methods the drivers share moved to two traits, written once: `ciplink::Driver` (open, close,
+  stop, read, write, their `_async` forms, subscribe, connected, connection state, stats, the connection callback;
+  Logix, SLC, Modbus and S7comm-plus) and `ciplink::Cip` (connection size, socket timeout, generic and raw
+  messages, module identity, browsing; `CipDriver`, Logix and SLC). The calls are the same, but existing Rust code
+  must add `use ciplink::prelude::*;` to bring them into scope. Python, C, C++ and C# are unchanged.
 - :boom: Rust: the core no longer builds Python objects. `PyObj` and `LogixDriver::tags_py`, `data_types_py`,
   `tag_list_py`, `get_tag_info_py` and `info_py` are gone: the tag model (`TagDef`, `DataType`, `MemberInfo`,
   `TagDefinition`) implements serde, and `WithProbes::new(&defs.tags, &defs.probes)` (with

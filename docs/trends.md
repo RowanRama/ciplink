@@ -35,6 +35,7 @@ Each sample has the controller time (`timestamp_us`, microseconds since 1970 UTC
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::logix::driver::{LogixDriver, LogixOptions};
     use ciplink::logix::trend::TrendOptions;
     use std::time::Duration;

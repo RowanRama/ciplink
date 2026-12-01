@@ -199,36 +199,24 @@ the waker and calls `notify_all`. It then unlocks and calls `waker.wake()`. **Wa
 thread**: the `Waker` contract requires `wake` to be cheap and non-blocking. If a `Completer` is dropped without
 completing (a bug or a panic), its `Drop` completes it with `CommError("request dropped")`, so no waiter can hang.
 
-### Driver methods (Logix; SLC has the same new methods)
+### Driver methods (Logix and SLC)
+
+The constructors stay inherent:
 
 ```rust
 impl LogixDriver {
     pub fn new(path: &str, options: LogixOptions) -> Result<Self>;                         // TCP, SessionOptions::default()
     pub fn with_connector(path: &str, options: LogixOptions, connector: Connector) -> Result<Self>; // SessionOptions::off()
     pub fn with_session(path: &str, options: LogixOptions, session: SessionOptions, connector: Connector) -> Result<Self>;
-
-    // unchanged signatures, now enqueue-and-wait
-    pub fn read(&self, tags: &[&str]) -> Result<Vec<TagResult>>;            // = self.read_async(tags).wait()
-    pub fn write(&self, items: &[(&str, Value)]) -> Result<Vec<TagResult>>; // = self.write_async(items).wait()
-
-    // new
-    pub fn read_async(&self, tags: &[&str]) -> Handle<Vec<TagResult>>;
-    pub fn write_async(&self, items: &[(&str, Value)]) -> Handle<Vec<TagResult>>;
-    pub fn subscribe(&self, tags: &[&str], options: SubscribeOptions) -> Result<Subscription>;
-    pub fn set_connection_callback(&self, callback: Option<ConnectionCallback>);
-    pub fn connection_state(&self) -> ConnectionState;   // never blocks on I/O
-    /// Stops the session and callback threads and fails pending requests without closing the connection
-    /// (what drop does). The next request starts the session thread again.
-    pub fn stop(&self);
 }
-
-impl SlcDriver {
-    pub fn new(path: &str, options: CipOptions) -> Result<Self>;                            // SessionOptions::default()
-    pub fn with_connector(path: &str, options: CipOptions, connector: Connector) -> Result<Self>; // SessionOptions::off()
-    pub fn with_session(path: &str, options: CipOptions, session: SessionOptions, connector: Connector) -> Result<Self>;
-    // read_async, write_async, subscribe, set_connection_callback, connection_state, stop: as Logix
-}
+// SlcDriver: the same three, with CipOptions
 ```
+
+`read` and `write` keep their signatures, now enqueue-and-wait (`= read_async(tags).wait()`), and `read_async`,
+`write_async`, `subscribe`, `set_connection_callback`, `connection_state` (never blocks on I/O) and `stop` (stops
+the session and callback threads and fails pending requests without closing the connection, what drop does; the
+next request starts the session thread again) are new. They were first written as inherent methods of each driver
+and are now default methods of the `Driver` trait: see [The driver traits](#the-driver-traits-added-later).
 
 `LogixOptions` gets no new field: the tests build it with exhaustive struct literals. `set_connection_callback`
 replaces the callback. Once it returns, the old callback is not running and will not be called again, unless the
@@ -1088,6 +1076,82 @@ path:
 `SessionOptions::hex_dump` sets a flag in `Traffic`; the same calls then log each frame at debug level on target
 `ciplink::traffic`, formatting only when that level is enabled. The plain `CipDriver` has no session: its connection
 counts into a `Traffic` nobody reads.
+
+## The driver traits (added later)
+
+`driver.rs`. The handle methods every session driver had copied (open, close, stop, connected, connection_state,
+stats, reset_stats, set_connection_callback, read, read_async, write, write_async, subscribe) and the CIP methods
+`CipDriver`, `LogixDriver` and `SlcDriver` had copied (connection size and socket timeout with their setters,
+generic and raw messages, module identity, `identity_at`, `app_at`, `ports_at`, `browse_port`, `scan_port`) now
+exist once, as default methods of two public traits re-exported at the crate root. `ciplink::prelude::*` imports
+both anonymously (`as _`), so a caller's own `Driver` or `Cip` name (the C ABI's driver enum) does not clash.
+
+```rust
+pub trait Driver {
+    #[doc(hidden)]
+    fn session(&self) -> &dyn SessionCore;  // the driver's Session<P>, protocol type erased
+    fn connected(&self) -> bool;            // each driver's own lock-free flag
+    // default methods: open, close, stop, connection_state, stats, reset_stats, set_connection_callback,
+    // read (= read_async().wait()), read_async, write, write_async, subscribe
+}
+
+mod sealed {
+    pub trait CipHooks {
+        fn with_connection<R: Send + 'static>(&self, f: impl FnOnce(&mut CipConnection) -> Result<R> + Send + 'static) -> Result<R>;
+        fn update_connection<R>(&self, f: impl FnOnce(&mut CipConnection) -> R) -> R;
+    }
+}
+
+pub trait Cip: sealed::CipHooks {
+    fn connection_size(&self) -> u16;            // facts for Logix and SLC, the lock for CipDriver
+    fn socket_timeout(&self) -> Option<Duration>;
+    // default methods: set_connection_size, set_socket_timeout (update_connection); generic_message,
+    // send_connected_raw, send_unconnected_raw, get_module_info, identity_at, app_at, ports_at, browse_port,
+    // scan_port (with_connection)
+}
+```
+
+What each driver implements:
+
+| | `session` | `connected` | `with_connection` (`CipHooks`) | `update_connection` (`CipHooks`) |
+|---|---|---|---|---|
+| `LogixDriver` | its session | `LinkFlags`, or the lock after a panic | queued on the session (`run`) | `Session::update` |
+| `SlcDriver` | its session | the inner `CipDriver`'s flags | queued; locks the inner `CipDriver` | `Session::update`, then the lock |
+| `ModbusDriver` | its session | `opened` flag | | |
+| `S7PlusDriver` | its session | `up` flag | | |
+| `CipDriver` | | (inherent) | the connection's lock | the connection's lock |
+
+`SessionCore` is a public trait in a private module (the sealed-trait pattern): `Driver` can name it, callers cannot
+name or call it, and `impl<P: Protocol> SessionCore for Session<P>` keeps `Session` and `Protocol` crate-private.
+`Driver` is object safe (`&dyn Driver` works; `tests/driver_trait.rs` in ciplink-sim drives all four that way).
+`Cip` is sealed the same way: its two hooks live in `sealed::CipHooks`, its supertrait, so outside crates can
+neither call `with_connection` / `update_connection` (a raw `&mut CipConnection` behind the session's `LinkFlags`
+and facts) nor implement `Cip`. The hooks are generic, so `Cip` is used through generics only.
+
+What stays inherent: constructors, `list_identity` / `discover` (different path rules per driver, no `self`),
+`CipDriver`'s `open`, `close`, `connected`, `target_connected` and `next_sequence` (it has no session), SLC's
+`target_connected`, and the protocol-specific calls. Modbus keeps its own `socket_timeout(): Duration` (no None),
+S7comm-plus its own `Option` pair (S7 has no `Cip`). What a tag name or an open means per protocol moved from the
+copied method docs to each driver's struct doc.
+
+## Socket timeouts (added later)
+
+CIP and Modbus bound a sent request the same way: the reply has `socket_timeout` in all, from the first read
+after the request was written, however many reads it takes. Modbus had this (`read_full` with a deadline); CIP
+(`TcpTransport`) had a per-read socket timeout, so a reply trickling in, each piece within the timeout, could take
+much longer. It now reads through `transport::DeadlineStream`, a `TcpStream` wrapper: a write (or `start_reply`,
+which `TcpTransport::receive` calls, since a CIP receive need not follow a send) clears the deadline, the next read
+sets it to now + timeout, and every read sets the socket's read timeout to what is left (`TimedOut` once nothing
+is). With None, or a timeout too large to add to now, reads block as before.
+
+S7comm-plus keeps a per-read timeout (`set_read_timeout` on its `TcpStream`): one `read_pdu` reads a whole browse
+reply, which for a large program (466 KB) streams in over several seconds, and the 10 s default was chosen for the
+gap between bytes, not for the whole reply. No hardware run shows how long the largest browse takes, so a
+whole-reply bound could fail `open()` on a big program where it worked before.
+
+Defaults are unchanged (CIP 5 s, S7 10 s, Modbus 1 s); None stays allowed for CIP and S7 only, since changing
+Modbus's `Duration` or the others' `Option` is an API change for no gain. Connect and send timeouts stay per call.
+The simulator's in-memory CIP transport hands over whole frames, so its timeout already was per reply.
 
 ## Out of scope for phase 1
 

@@ -7,6 +7,7 @@ mod common;
 
 use ciplink::CommKind;
 use ciplink::cip::{CipOptions, TagResult};
+use ciplink::prelude::*;
 use ciplink::slc::driver::SlcDriver;
 use ciplink::{Error, ErrorKind, Value};
 use common::fake::{self, Fake};

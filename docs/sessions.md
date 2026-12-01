@@ -61,6 +61,29 @@ flooded or whose callers would rather fail than wait:
 
 Every driver with a session takes them: Logix, SLC, Modbus and S7comm-plus.
 
+## Socket timeout
+
+`socket_timeout` bounds connecting, each send and the wait for a reply. How it counts the reply depends on the
+driver:
+
+| Driver | Default `socket_timeout` | A reply has the timeout | None |
+|---|---|---|---|
+| Logix, SLC, `CIPDriver` | 5 s | in all | waits forever |
+| Modbus | 1 s | in all | not allowed |
+| S7comm-plus | 10 s | per read (between pieces) | waits forever |
+
+**In all** counts from when the driver starts waiting for the reply, however many pieces it arrives in: a reply
+that trickles in slower than that times out like a missing one. S7comm-plus counts **per read** instead, since a
+large program's browse reply streams in for several seconds: it times out only when nothing arrives for the
+timeout. A call that takes several requests (a tag list upload, a fragmented or multi-packet read) gives each
+request its own timeout; to bound how long a call may wait in the queue before it is sent, see `request_deadline`
+above.
+
+On Logix, SLC, Modbus and S7comm-plus a timeout fails the request with a connection error (kind `timeout`), counts
+in `stats().timeouts` and drops the link: the session reconnects. Modbus RTU keeps the link and fails only that
+request's tags (see [Modbus](modbus.md)). `CIPDriver` has no session: a timeout returns the connection error and
+closes the connection, with no stats and no reconnect.
+
 ## Accessors never wait
 
 Properties that do no I/O (`tags`, `data_types`, `name`, `info`, `socket_timeout`, `connection_size`, an S7
@@ -129,6 +152,7 @@ the driver's other callbacks wait for them. An error raised by a callback is rep
 
     ```rust
     use std::time::Duration;
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::logix::driver::{LogixDriver, LogixOptions};
     use ciplink::session::{ConnectionEvent, SessionOptions, SubscribeOptions};
     use ciplink::transport::tcp_connector;
@@ -157,7 +181,8 @@ the driver's other callbacks wait for them. An error raised by a callback is rep
     }
     ```
 
-    The session types are in `ciplink::session`; `SlcDriver` has the same methods. `with_connector` builds a
+    The session types are in `ciplink::session`; the methods above are the `ciplink::Driver` trait's, so
+    `SlcDriver`, `ModbusDriver` and `S7PlusDriver` have them too. `with_connector` builds a
     driver without reconnect or keep-alive (`SessionOptions::off()`). The crate has no async runtime dependency:
     a `Handle` is a plain `Future` that stores its waker.
 

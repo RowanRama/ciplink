@@ -9,6 +9,7 @@
 mod common;
 
 use ciplink::CommKind;
+use ciplink::prelude::*;
 use std::path::PathBuf;
 use std::time::Duration;
 

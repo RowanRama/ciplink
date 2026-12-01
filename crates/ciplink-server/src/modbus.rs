@@ -1,6 +1,7 @@
 //! Modbus PLCs (`protocol = "modbus"`): ciplink's [`ModbusDriver`] with the tags, types and descriptions of the
 //! PLC's map file.
 
+use ciplink::prelude::*;
 use std::time::Duration;
 
 use ciplink::Value;

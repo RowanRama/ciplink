@@ -39,6 +39,7 @@ done; every binding also closes it when the driver is released.
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::logix::driver::{LogixDriver, LogixOptions};
 
     let plc = LogixDriver::new("192.0.2.10", LogixOptions::default())?;
@@ -112,7 +113,7 @@ The path names the device, the same way Logix shows a route.
 
 | Option | Default | What it does |
 |---|---|---|
-| `socket_timeout` | 5 s | timeout of connecting, sends and receives; none blocks forever |
+| `socket_timeout` | 5 s | timeout of connecting, of each send and of each reply in all ([Socket timeout](sessions.md#socket-timeout)); none blocks forever |
 | `connection_size` | 4000 (500 for SLC) | largest connected message; above 511 bytes uses a Large Forward Open, with a fallback to 500 if the module refuses it |
 | `init_tags` (Logix) | true | upload the tag list on open |
 | `init_program_tags` (Logix) | true | include program-scoped tags in that upload |
@@ -208,6 +209,7 @@ raise an exception (Python, C#, C++), return `Err` (Rust) or return a status cod
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::ErrorKind;
 
     for tag in plc.read(&["Counter", "NoSuchTag"])? {

@@ -10,6 +10,7 @@
 //! and results are written to `target/tmp/differential/<scenario>.json`.
 #![allow(clippy::unwrap_used)]
 
+use ciplink::prelude::*;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

@@ -42,6 +42,7 @@ This reads the product name of the device (Identity object, class 0x01, instance
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::cip::{CipDriver, CipOptions, GenericMessage};
 
     let drv = CipDriver::new("192.0.2.10", CipOptions::default())?;

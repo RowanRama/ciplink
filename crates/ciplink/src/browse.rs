@@ -50,7 +50,7 @@ impl PortInfo {
         port_type_name(self.port_type)
     }
 
-    /// The addresses [`browse_port`](CipConnection::browse_port) probes: the reported node range, else the
+    /// The addresses [`browse_port`](crate::Cip::browse_port) probes: the reported node range, else the
     /// usual range of the port type; on an EtherNet/IP port every host of its subnet, at most the /24 around
     /// its own address. None if they are not known (an EtherNet/IP port without an IP address).
     pub fn nodes(&self) -> Option<Vec<String>> {
@@ -115,7 +115,7 @@ pub fn port_type_name(port_type: u16) -> String {
     }
 }
 
-/// One slot or node found by [`browse_port`](CipConnection::browse_port).
+/// One slot or node found by [`browse_port`](crate::Cip::browse_port).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
     /// Route to the node, to browse it further.

@@ -8,6 +8,7 @@ use ciplink::codes::service::{GET_INSTANCE_ATTRIBUTE_LIST, READ_TAG, WRITE_TAG};
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
 use ciplink::logix::types::WithProbes;
+use ciplink::prelude::*;
 use ciplink::session::{ConnectionEvent, ConnectionState, SessionOptions, SubscribeOptions};
 use ciplink::slc::driver::SlcDriver;
 use ciplink::transport::Connector;

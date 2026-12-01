@@ -11,6 +11,7 @@ mod s7plus;
 mod server;
 mod session;
 
+use ciplink::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;

@@ -5,6 +5,7 @@
 use ciplink::adapter::{Adapter, AdapterConfig, AdapterIdentity, Assembly, ConnectionKind, Event};
 use ciplink::cip::{CipDriver, CipOptions, GenericMessage, RoutePath};
 use ciplink::epath::LogicalValue;
+use ciplink::prelude::*;
 use ciplink::transport::{Connector, TcpTransport, Transport};
 use ciplink_sim::{IoRequest, ScanError, Scanner};
 use std::io::{Read, Write};

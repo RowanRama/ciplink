@@ -2,6 +2,7 @@
 
 use ciplink::Value;
 use ciplink::cip::TagResult;
+use ciplink::prelude::*;
 use ciplink::s7plus::{S7Kind, S7PlusDriver, S7PlusOptions, S7Tag};
 use ciplink::session::SessionOptions;
 use indexmap::IndexMap;

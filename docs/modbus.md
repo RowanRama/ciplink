@@ -209,6 +209,7 @@ PDU (function code and data) for functions the driver does not wrap, and returns
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::Value;
     use ciplink::modbus::{ModbusDriver, ModbusOptions, TagMap};
 

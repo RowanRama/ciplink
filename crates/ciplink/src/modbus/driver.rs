@@ -18,10 +18,7 @@ use super::pdu::{self, ReplyError};
 use super::plan::{Block, Limits, Span, plan};
 use super::value::{decode_bits, decode_registers, encode_bits, encode_bool, encode_registers};
 use crate::cip::TagResult;
-use crate::session::{
-    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions, SessionStats,
-    SubscribeOptions, Subscription, Traffic,
-};
+use crate::session::{Protocol, Session, SessionOptions, Traffic};
 use crate::{Error, ErrorKind, Result, TagError, Value};
 
 /// How a Modbus driver reads and writes. JSON: an object of these fields (`map` left out: it is loaded from a
@@ -839,6 +836,14 @@ impl Protocol for Modbus {
 /// from several threads are planned into the fewest Modbus requests. A driver from [`new`](Self::new)
 /// reconnects in the background and, over TCP, sends a keep-alive (FC08) when idle; one from
 /// [`with_connector`](Self::with_connector) does neither.
+///
+/// Open, read, write, subscribe and the connection state are the [`Driver`](crate::Driver) trait's
+/// (`use ciplink::prelude::*;`). **Open** connects the socket or opens the serial port and sends nothing.
+/// **Reads** take map names, elements (`Totals[2]`), bits (`Drive_Status.5`) or plain addresses; a Modbus
+/// exception is that tag's error. **Writes** go one request each, in order: FC05/15 for coils, FC06/16 for
+/// registers, FC22 for a bit of a register. [`stats`](crate::Driver::stats) also counts `crc_errors` and
+/// `bad_frames`: RTU replies with a bad CRC, and replies that were malformed, short, from the wrong unit or not an
+/// answer to the request.
 pub struct ModbusDriver {
     session: Session<Modbus>,
     map: Arc<TagMap>,
@@ -849,7 +854,7 @@ pub struct ModbusDriver {
 impl ModbusDriver {
     /// A driver for `path` (`tcp://host[:port][?unit=N]`,
     /// `rtu://PORT[?baud=..&parity=..&data=..&stop=..&unit=N]` or `rtu+tcp://host[:port][?unit=N]`); not
-    /// connected until [`open`](Self::open). It reconnects; keep-alive 30 s over TCP, off on a serial port.
+    /// connected until [`open`](crate::Driver::open). It reconnects; keep-alive 30 s over TCP, off on a serial port.
     pub fn new(path: &str, options: ModbusOptions) -> Result<Self> {
         Self::with_session(
             path,
@@ -935,78 +940,6 @@ impl ModbusDriver {
         })
     }
 
-    /// Connects the socket or opens the serial port; sends nothing. Ok(true) on success.
-    pub fn open(&self) -> Result<bool> {
-        self.session.open().wait()
-    }
-
-    /// Drops the link. Queued requests fail with `CommError("driver closed")`, subscriptions end and
-    /// reconnecting stops. The driver can be opened again.
-    pub fn close(&self) -> Result<()> {
-        self.session.close()
-    }
-
-    /// Stops the session and callback threads and fails pending requests without closing the link (what drop
-    /// does). The next request starts the session thread again.
-    pub fn stop(&self) {
-        self.session.stop();
-    }
-
-    /// True while a socket or port is held. Never waits.
-    pub fn connected(&self) -> bool {
-        self.opened.load(Ordering::SeqCst)
-    }
-
-    /// Where the link is: closed, connected, or reconnecting in the background. Never waits.
-    pub fn connection_state(&self) -> ConnectionState {
-        self.session.state()
-    }
-
-    /// The connection diagnostics; see [`LogixDriver::stats`](crate::logix::driver::LogixDriver::stats). Never
-    /// waits for I/O. `crc_errors` and `bad_frames` count RTU replies with a bad CRC and replies that were
-    /// malformed, short, from the wrong unit or not an answer to the request.
-    pub fn stats(&self) -> SessionStats {
-        self.session.stats()
-    }
-
-    /// Zeroes the counters of [`stats`](Self::stats) and forgets the last error and reconnect cause.
-    pub fn reset_stats(&self) {
-        self.session.reset_stats();
-    }
-
-    /// Sets (or with None removes) the connection callback; see
-    /// [`LogixDriver::set_connection_callback`](crate::logix::driver::LogixDriver::set_connection_callback).
-    pub fn set_connection_callback(&self, callback: Option<ConnectionCallback>) {
-        self.session.set_connection_callback(callback);
-    }
-
-    /// Reads tags: map names, elements (`Totals[2]`), bits (`Drive_Status.5`) or plain addresses. Each tag
-    /// gets its own result (a Modbus exception is its error); Err only when the link failed.
-    pub fn read(&self, tags: &[&str]) -> Result<Vec<TagResult>> {
-        self.read_async(tags).wait()
-    }
-
-    /// [`read`](Self::read) without waiting.
-    pub fn read_async(&self, tags: &[&str]) -> Handle<Vec<TagResult>> {
-        self.session.read(tags)
-    }
-
-    /// Writes tags, one request each, in order: FC05/15 for coils, FC06/16 for registers, FC22 for a bit of a
-    /// register. Each item gets its own result; Err only when the link failed.
-    pub fn write(&self, items: &[(&str, Value)]) -> Result<Vec<TagResult>> {
-        self.write_async(items).wait()
-    }
-
-    /// [`write`](Self::write) without waiting.
-    pub fn write_async(&self, items: &[(&str, Value)]) -> Handle<Vec<TagResult>> {
-        self.session.write(items)
-    }
-
-    /// Reads `tags` every `options.interval` and delivers those that changed (see [`Subscription`]).
-    pub fn subscribe(&self, tags: &[&str], options: SubscribeOptions) -> Result<Subscription> {
-        self.session.subscribe(tags, options)
-    }
-
     /// The reply timeout. Never waits for I/O.
     pub fn socket_timeout(&self) -> Duration {
         *self.session.facts()
@@ -1038,6 +971,16 @@ impl ModbusDriver {
     pub fn send_pdu(&self, unit: Option<u8>, pdu: &[u8]) -> Result<Vec<u8>> {
         let pdu = pdu.to_vec();
         self.session.call(move |p| p.send_pdu(unit, &pdu)).wait()
+    }
+}
+
+impl crate::Driver for ModbusDriver {
+    fn session(&self) -> &dyn crate::driver::SessionCore {
+        &self.session
+    }
+
+    fn connected(&self) -> bool {
+        self.opened.load(Ordering::SeqCst)
     }
 }
 

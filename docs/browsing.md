@@ -108,6 +108,7 @@ it answers instead of waiting for all of them.
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::cip::{CipDriver, CipOptions};
 
     let drv = CipDriver::new("192.0.2.10", CipOptions::default())?;

@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::browse::{Node, PortInfo};
 use crate::codes::{class, general_status, service};
 use crate::epath::{LogicalValue, Segment, encode_epath, parse_cip_route, parse_connection_path};
 use crate::identity::{ListIdentity, ModuleIdentity};
@@ -823,7 +822,9 @@ fn error_text(tag: &TagResult) -> String {
         .map_or_else(|| "None".into(), |e| e.message.clone())
 }
 
-/// A CIP driver handle that can be shared between threads.
+/// A CIP driver handle that can be shared between threads. Its connection settings, generic messages and
+/// browsing are the [`Cip`](crate::Cip) trait's (`use ciplink::prelude::*;`); each call takes the connection's
+/// lock.
 pub struct CipDriver {
     conn: Mutex<CipConnection>,
     link: Arc<LinkFlags>,
@@ -894,95 +895,9 @@ impl CipDriver {
         self.link.target()
     }
 
-    /// Maximum connected message size.
-    pub fn connection_size(&self) -> u16 {
-        self.lock().connection_size()
-    }
-
-    /// Sets the connection size used by the next Forward Open.
-    pub fn set_connection_size(&self, size: u16) -> Result<()> {
-        self.lock().set_connection_size(size)
-    }
-
-    /// The socket timeout.
-    pub fn socket_timeout(&self) -> Option<Duration> {
-        self.lock().socket_timeout()
-    }
-
-    /// Sets the socket timeout.
-    pub fn set_socket_timeout(&self, timeout: Option<Duration>) -> Result<()> {
-        self.lock().set_socket_timeout(timeout)
-    }
-
-    /// Sends a generic message; see [`CipConnection::generic_message`].
-    pub fn generic_message(&self, msg: &GenericMessage) -> Result<GenericReply> {
-        self.lock().generic_message(msg)
-    }
-
     /// Takes the next sequence count.
     pub fn next_sequence(&self) -> u16 {
         self.lock().next_sequence()
-    }
-
-    /// Sends a connected CIP message (without sequence count) with the next sequence count and returns the
-    /// raw reply frame. Does not open the CIP connection.
-    pub fn send_connected_raw(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let mut conn = self.lock();
-        let sequence = conn.next_sequence();
-        conn.send_connected(sequence, message)
-    }
-
-    /// Sends an unconnected CIP message and returns the raw reply frame.
-    pub fn send_unconnected_raw(&self, message: &[u8]) -> Result<Vec<u8>> {
-        self.lock().send_unconnected(message)
-    }
-
-    /// The identity of the module in `slot` of the rack at the end of the connection path.
-    pub fn get_module_info(&self, slot: i64) -> Result<ModuleIdentity> {
-        self.lock().get_module_info(slot)
-    }
-
-    /// The identity of the device at `route` (see [`crate::browse`]).
-    pub fn identity_at(&self, route: &str) -> Result<ModuleIdentity> {
-        self.lock().identity_at(route)
-    }
-
-    /// What the ciplink device at `route` runs, None for any other device (see [`crate::browse::AppInfo`]).
-    pub fn app_at(&self, route: &str) -> Result<Option<crate::browse::AppInfo>> {
-        self.lock().app_at(route)
-    }
-
-    /// The ports of the device at `route` (see [`crate::browse`]).
-    pub fn ports_at(&self, route: &str) -> Result<Vec<PortInfo>> {
-        self.lock().ports_at(route)
-    }
-
-    /// Probes the slots, nodes or IP addresses on `port` of the device at `route` (`nodes`, by default the
-    /// port's own) from `workers` connections at once; the nodes in address order (see [`crate::browse`]).
-    pub fn browse_port(
-        &self,
-        route: &str,
-        port: u16,
-        nodes: Option<&[String]>,
-        workers: usize,
-    ) -> Result<Vec<Node>> {
-        let scan = self.lock().scan(route, port, nodes)?;
-        Ok(scan.collect(workers))
-    }
-
-    /// [`browse_port`](Self::browse_port), calling `found` with each node as it answers (in any order) until it
-    /// returns false.
-    pub fn scan_port(
-        &self,
-        route: &str,
-        port: u16,
-        nodes: Option<&[String]>,
-        workers: usize,
-        found: &mut dyn FnMut(Node) -> bool,
-    ) -> Result<()> {
-        let scan = self.lock().scan(route, port, nodes)?;
-        scan.run(workers, found);
-        Ok(())
     }
 
     /// Identifies the target at `path` with ListIdentity over a session of its own; None if the session or
@@ -1043,6 +958,29 @@ impl CipDriver {
             log::error!("Error broadcasting discover request: {err}");
         }
         devices
+    }
+}
+
+impl crate::driver::CipHooks for CipDriver {
+    fn with_connection<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut CipConnection) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        f(&mut self.lock())
+    }
+
+    fn update_connection<R>(&self, f: impl FnOnce(&mut CipConnection) -> R) -> R {
+        f(&mut self.lock())
+    }
+}
+
+impl crate::Cip for CipDriver {
+    fn connection_size(&self) -> u16 {
+        self.lock().connection_size()
+    }
+
+    fn socket_timeout(&self) -> Option<Duration> {
+        self.lock().socket_timeout()
     }
 }
 

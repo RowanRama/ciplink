@@ -8,6 +8,7 @@
 mod common;
 
 use ciplink::CommKind;
+use ciplink::prelude::*;
 use std::time::Duration;
 
 use ciplink::cip::TagResult;

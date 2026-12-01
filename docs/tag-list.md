@@ -31,6 +31,7 @@ before reading.
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::logix::driver::{LogixDriver, LogixOptions};
 
     let plc = LogixDriver::new("192.0.2.10", LogixOptions::default())?;
@@ -138,6 +139,7 @@ controllers even when their programs match.
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     let first = LogixDriver::new("192.0.2.10", LogixOptions::default())?;
     first.open()?;
     let second = LogixDriver::new("192.0.2.10", LogixOptions { init_tags: false, ..LogixOptions::default() })?;

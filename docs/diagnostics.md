@@ -69,6 +69,7 @@ A few patterns to read them by:
     `stats()` returns a `ciplink::session::SessionStats`. Times are `Duration`s, `last_error_time` a `SystemTime`.
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     let s = plc.stats();
     println!("{:?} {} requests, {} errors, avg {:?}", s.state, s.requests, s.errors, s.rtt_avg);
     plc.reset_stats();

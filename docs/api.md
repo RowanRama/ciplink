@@ -13,6 +13,12 @@ API is documented and how its calls map to the others.
 
 ## Names across languages
 
+In Rust, the calls every driver with a session shares (`open`, `close`, `read`, `write`, their `_async` forms,
+`subscribe`, `connected`, `connection_state`, `stats`, the connection callback) are the `ciplink::Driver` trait's,
+and the CIP drivers' connection settings, generic messages and browsing (`connection_size`, `socket_timeout`,
+`generic_message`, `get_module_info`, `browse_port`, ...) the `ciplink::Cip` trait's. Bring both into scope with
+`use ciplink::prelude::*;`.
+
 | Python | Rust | C# | C++ | C |
 |---|---|---|---|---|
 | `LogixDriver(path, **options)` | `LogixDriver::new(path, LogixOptions)` | `new LogixDriver(path, LogixOptions)` | `ciplink::Logix(path, options_json)` | `ciplink_logix_new` |
@@ -317,7 +323,7 @@ Options (C keys; C# properties of `S7PlusOptions` in brackets):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `socket_timeout` (`SocketTimeout`) | `10` | seconds per connect, read and write; `null` blocks forever |
+| `socket_timeout` (`SocketTimeout`) | `10` | seconds per connect, read and write (each read, since a large browse reply streams for seconds; see [Socket timeout](sessions.md#socket-timeout)); `null` blocks forever |
 | `init_tags` (`InitTags`) | `true` | browse the symbol table on open; else on the first request that needs it |
 | `tls_fingerprint` (`TlsFingerprint`) | `null` | SHA-256 of the PLC certificate to require, hex with or without `:`; a mismatch fails open with `CIPLINK_STATUS_COMM` |
 | `keep_alive` (`KeepAlive`) | `15` | seconds without traffic before a keep-alive request; `null` for never |

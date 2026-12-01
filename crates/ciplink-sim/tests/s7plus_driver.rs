@@ -3,6 +3,7 @@
 //! errors, keep-alive, reconnect, async handles, subscriptions and certificate pinning.
 
 use ciplink::CommKind;
+use ciplink::prelude::*;
 use ciplink::s7plus::wire::function;
 use ciplink::s7plus::{S7PlusDriver, S7PlusOptions};
 use ciplink::session::{ConnectionEvent, ConnectionState, SessionOptions, SubscribeOptions};

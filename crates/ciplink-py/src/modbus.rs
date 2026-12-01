@@ -1,5 +1,6 @@
 //! `ciplink._core.ModbusDriver`: Modbus TCP, RTU and RTU over TCP (`ciplink.ModbusDriver`'s core).
 
+use ciplink::prelude::*;
 use std::time::Duration;
 
 use ciplink::modbus::{
