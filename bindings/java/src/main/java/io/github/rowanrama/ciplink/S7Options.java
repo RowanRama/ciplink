@@ -31,7 +31,7 @@ public final class S7Options extends DriverOptions<S7Options> {
         return put("remote_tsap", tsap);
     }
 
-    /** The PDU size asked for; the CPU answers with what it supports ({@link S7Driver#pduSize()}). Default 960. */
+    /** The PDU size asked for; the CPU answers with what it supports ({@link S7Driver#getPduSize()}). Default 960. */
     public S7Options pduSize(int bytes) {
         return put("pdu_size", bytes);
     }

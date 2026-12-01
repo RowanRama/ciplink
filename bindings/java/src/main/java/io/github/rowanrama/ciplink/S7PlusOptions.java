@@ -14,7 +14,7 @@ public final class S7PlusOptions extends DriverOptions<S7PlusOptions> {
     /**
      * The SHA-256 fingerprint of the PLC certificate to require, hex with or without ':'; null accepts any
      * certificate (the default). A mismatch makes {@link Driver#open()} throw a {@link CommException}; see
-     * {@link S7PlusDriver#certificateFingerprint()}.
+     * {@link S7PlusDriver#getCertificateFingerprint()}.
      */
     public S7PlusOptions tlsFingerprint(String fingerprint) {
         return put("tls_fingerprint", fingerprint);

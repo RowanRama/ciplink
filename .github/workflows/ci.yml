@@ -197,7 +197,7 @@ jobs:
         run: cargo build --release -p ciplink-ffi
       - name: mvn test
         working-directory: bindings/java
-        run: mvn -B test
+        run: mvn -B -P release "-Dgpg.skip" verify   # the tests, and the javadoc the release needs
 
   # the wiki builds without warnings: no broken links, missing pages or failed API docs
   docs:

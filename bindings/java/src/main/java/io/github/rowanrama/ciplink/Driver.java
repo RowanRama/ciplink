@@ -347,6 +347,7 @@ public abstract class Driver implements AutoCloseable {
             return out.getValue();
         });
         Subscription s = new Subscription(List.of(names), native_, listener);
+        subscriptions.removeIf(Subscription::isClosed);
         subscriptions.add(s);
         return s;
     }

@@ -44,8 +44,8 @@ public final class Ciplink {
      * <p>The listener runs on the library thread that logs, possibly on several threads at once and sometimes
      * while the library holds a driver's lock, so it must be thread-safe and short; an exception it throws is
      * dropped. It must not call into the library, neither this method nor a driver (that can deadlock): copy the
-     * record and hand it to another thread for anything more. Once this returns the old listener is not running and
-     * will not be called again.
+     * record and hand it to another thread for anything more. Once a call with null returns, no listener is running
+     * or will be called again; a record logged while the listener is being replaced may still reach the old one.
      *
      * @throws UnsupportedException another Rust logger runs in this process
      * @throws InvalidArgumentException called from the listener
