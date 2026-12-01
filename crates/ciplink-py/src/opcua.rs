@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ciplink::opcua::{OpcUaDriver, OpcUaNode, OpcUaOptions, SecurityMode, SecurityPolicy};
+use ciplink::prelude::*;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};

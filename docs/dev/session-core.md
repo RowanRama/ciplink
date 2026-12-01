@@ -1119,11 +1119,13 @@ What each driver implements:
 | `SlcDriver` | its session | the inner `CipDriver`'s flags | queued; locks the inner `CipDriver` | `Session::update`, then the lock |
 | `ModbusDriver` | its session | `opened` flag | | |
 | `S7PlusDriver` | its session | `up` flag | | |
+| `S7Driver` | its session | `opened` flag | | |
+| `OpcUaDriver` | its session (overrides `subscribe`: monitored items) | `up` flag | | |
 | `CipDriver` | | (inherent) | the connection's lock | the connection's lock |
 
 `SessionCore` is a public trait in a private module (the sealed-trait pattern): `Driver` can name it, callers cannot
 name or call it, and `impl<P: Protocol> SessionCore for Session<P>` keeps `Session` and `Protocol` crate-private.
-`Driver` is object safe (`&dyn Driver` works; `tests/driver_trait.rs` in ciplink-sim drives all four that way).
+`Driver` is object safe (`&dyn Driver` works; `tests/driver_trait.rs` in ciplink-sim drives all six that way).
 `Cip` is sealed the same way: its two hooks live in `sealed::CipHooks`, its supertrait, so outside crates can
 neither call `with_connection` / `update_connection` (a raw `&mut CipConnection` behind the session's `LinkFlags`
 and facts) nor implement `Cip`. The hooks are generic, so `Cip` is used through generics only.

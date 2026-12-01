@@ -5,10 +5,14 @@
 use ciplink::cip::{CipDriver, CipOptions};
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::modbus::{ModbusDriver, ModbusOptions};
+use ciplink::opcua::{OpcUaDriver, OpcUaOptions};
+use ciplink::s7::{S7Driver, S7Options};
 use ciplink::s7plus::{S7PlusDriver, S7PlusOptions};
 use ciplink::session::{ConnectionState, SessionOptions};
 use ciplink::slc::driver::SlcDriver;
 use ciplink::{Cip, Driver, Value};
+use ciplink_sim::opcua::{OpcUaSim, OpcUaSimConfig};
+use ciplink_sim::s7::S7Simulator;
 use ciplink_sim::s7plus::S7PlusSimulator;
 use ciplink_sim::{FileConfig, Framing, ModbusSim, Simulator, SlcConfig};
 use std::time::Duration;
@@ -84,6 +88,30 @@ fn every_session_driver_works_through_dyn_driver() {
     )
     .unwrap();
     round_trip(&s7, "Data.Count", Value::DInt(9));
+
+    let classic_sim =
+        S7Simulator::from_json(r#"{"s7": {"dbs": [{"number": 1, "size": 16}]}}"#).unwrap();
+    let classic_server = classic_sim.serve("127.0.0.1:0").unwrap();
+    let classic = S7Driver::with_session(
+        &format!("127.0.0.1:{}", classic_server.port()),
+        S7Options::default(),
+        SessionOptions::off(),
+    )
+    .unwrap();
+    round_trip(&classic, "DB1.DBW2:INT", Value::Int(-3));
+
+    let ua_config = OpcUaSimConfig::from_json(
+        r#"{"opcua": {"variables": [{"name": "Line1.Count", "type": "Int32", "value": 5}]}}"#,
+    )
+    .unwrap();
+    let ua_sim = OpcUaSim::serve(&ua_config, "127.0.0.1:0").unwrap();
+    let ua = OpcUaDriver::with_session(
+        &ua_sim.url(),
+        OpcUaOptions::default(),
+        SessionOptions::off(),
+    )
+    .unwrap();
+    round_trip(&ua, &ua_sim.node_id("Line1.Count"), Value::DInt(9));
 }
 
 /// The settings (set while closed) and, once `open` ran, a service, knowing only `Cip`.

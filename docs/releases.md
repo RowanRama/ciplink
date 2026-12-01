@@ -8,7 +8,7 @@
   [Socket timeout](sessions.md#socket-timeout).
 - :boom: Rust: the methods the drivers share moved to two traits, written once: `ciplink::Driver` (open, close,
   stop, read, write, their `_async` forms, subscribe, connected, connection state, stats, the connection callback;
-  Logix, SLC, Modbus and S7comm-plus) and `ciplink::Cip` (connection size, socket timeout, generic and raw
+  Logix, SLC, Modbus, S7comm-plus, classic S7 and OPC UA) and `ciplink::Cip` (connection size, socket timeout, generic and raw
   messages, module identity, browsing; `CipDriver`, Logix and SLC). The calls are the same, but existing Rust code
   must add `use ciplink::prelude::*;` to bring them into scope. Python, C, C++ and C# are unchanged.
 - :sparkles: C: `ciplink_abi_version()` and `#define CIPLINK_ABI_VERSION` (now 1) in `ciplink.h`. The number goes up

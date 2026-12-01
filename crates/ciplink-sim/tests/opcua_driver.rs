@@ -3,6 +3,7 @@
 //! signed and encrypted security policy. Every node name is invented.
 
 use ciplink::opcua::{OpcUaDriver, OpcUaOptions, SecurityMode, SecurityPolicy};
+use ciplink::prelude::*;
 use ciplink::session::{ConnectionEvent, ConnectionState, SessionOptions, SubscribeOptions};
 use ciplink::{CommKind, ErrorKind, Value};
 use ciplink_sim::opcua::{OpcUaSim, OpcUaSimConfig};

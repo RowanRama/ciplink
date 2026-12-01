@@ -27,6 +27,7 @@ All node names below are invented.
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*;
     use ciplink::opcua::{OpcUaDriver, OpcUaOptions};
     use ciplink::session::SubscribeOptions;
     use ciplink::Value;

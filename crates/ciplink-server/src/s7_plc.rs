@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use ciplink::Value;
 use ciplink::cip::TagResult;
+use ciplink::prelude::*;
 use ciplink::s7::{Address, S7Driver, S7Options, S7Type};
 use ciplink::session::SessionOptions;
 use indexmap::IndexMap;

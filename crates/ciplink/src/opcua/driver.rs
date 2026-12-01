@@ -33,8 +33,8 @@ use tokio::sync::{oneshot, watch};
 use super::values::{self, builtin, comm_error, decode, encode, status_error, status_text};
 use crate::cip::TagResult;
 use crate::session::{
-    ConnectionCallback, ConnectionState, Handle, LinkWatch, Protocol, Session as Core,
-    SessionOptions, SessionStats, SubShared, SubscribeOptions, Subscription, Traffic,
+    LinkWatch, Protocol, Session as Core, SessionOptions, SubShared, SubscribeOptions,
+    Subscription, Traffic,
 };
 use crate::{CommKind, Error, ErrorKind, Result, TagError, Value};
 
@@ -1624,82 +1624,36 @@ impl OpcUaDriver {
         &self.url
     }
 
-    /// Connects: GetEndpoints, the secure channel of the configured policy and mode, CreateSession and
-    /// ActivateSession with the configured identity; then creates the subscriptions made before. Always
-    /// Ok(true) on success; a refused connection, certificate or identity is a CommError.
-    pub fn open(&self) -> Result<bool> {
-        self.session.open().wait()
+    /// The children of `node` (`"i=85"`, the Objects folder, to start): every node it references with a
+    /// hierarchical reference (Organizes, HasComponent, HasProperty, ...), with the data type of variables.
+    pub fn browse(&self, node: &str) -> Result<Vec<OpcUaNode>> {
+        let node = node.to_string();
+        self.run(move |p| p.browse(&node))
+    }
+}
+
+/// The shared driver calls ([`Driver`](crate::Driver)). `open` connects: GetEndpoints, the secure channel of the
+/// configured policy and mode, CreateSession and ActivateSession with the configured identity, then creates the
+/// subscriptions made before; always Ok(true) on success, a refused connection, certificate or identity is a
+/// CommError. Reads and writes are one Read / Write request of the Value attribute; a written value is converted to
+/// the node's built-in type (read once per node from its DataType, else from its current value), and a value that
+/// does not fit is that item's `BadValue`. `stats` counts one request and reply per OPC UA service call the driver
+/// makes (not the library's own keep-alive and publish requests); byte counts stay 0.
+impl crate::Driver for OpcUaDriver {
+    fn session(&self) -> &dyn crate::driver::SessionCore {
+        &self.session
     }
 
-    /// Closes the session and the connection. Queued requests fail with `CommError("driver closed")`,
-    /// subscriptions end and reconnecting stops.
-    pub fn close(&self) -> Result<()> {
-        self.session.close()
-    }
-
-    /// Stops the session and callback threads and fails pending requests without closing the connection (what
-    /// drop does). The next request starts the session thread again.
-    pub fn stop(&self) {
-        self.session.stop();
-    }
-
-    /// True while the session is connected. Never waits.
-    pub fn connected(&self) -> bool {
+    fn connected(&self) -> bool {
         self.up.load(Ordering::SeqCst)
-    }
-
-    /// Where the link is: closed, connected, or reconnecting in the background. Never waits.
-    pub fn connection_state(&self) -> ConnectionState {
-        self.session.state()
-    }
-
-    /// The connection diagnostics; see [`LogixDriver::stats`](crate::logix::driver::LogixDriver::stats). One
-    /// request and reply per OPC UA service call the driver makes (the library's own keep-alive and publish
-    /// requests are not counted); byte counts stay 0. Never waits for I/O.
-    pub fn stats(&self) -> SessionStats {
-        self.session.stats()
-    }
-
-    /// Zeroes the counters of [`stats`](Self::stats) and forgets the last error and reconnect cause.
-    pub fn reset_stats(&self) {
-        self.session.reset_stats();
-    }
-
-    /// Sets (or with None removes) the connection callback; see
-    /// [`LogixDriver::set_connection_callback`](crate::logix::driver::LogixDriver::set_connection_callback).
-    pub fn set_connection_callback(&self, callback: Option<ConnectionCallback>) {
-        self.session.set_connection_callback(callback);
-    }
-
-    /// Reads the Value attribute of nodes (one Read request); one result per NodeId in order. A malformed or
-    /// unknown NodeId or a bad status is that tag's error; a failed request is a CommError.
-    pub fn read(&self, tags: &[&str]) -> Result<Vec<TagResult>> {
-        self.read_async(tags).wait()
-    }
-
-    /// [`read`](Self::read) without waiting.
-    pub fn read_async(&self, tags: &[&str]) -> Handle<Vec<TagResult>> {
-        self.session.read(tags)
-    }
-
-    /// Writes the Value attribute of nodes (one Write request); one result per item, carrying the value as
-    /// given. The value is converted to the node's built-in type (read once per node from its DataType, else
-    /// from its current value); a value that does not fit is that item's `BadValue`.
-    pub fn write(&self, items: &[(&str, Value)]) -> Result<Vec<TagResult>> {
-        self.write_async(items).wait()
-    }
-
-    /// [`write`](Self::write) without waiting.
-    pub fn write_async(&self, items: &[(&str, Value)]) -> Handle<Vec<TagResult>> {
-        self.session.write(items)
     }
 
     /// Subscribes to `tags`: an OPC UA subscription with publishing interval `options.interval` and one
     /// monitored item per node (sampling at the same interval), the changes delivered like a polled
-    /// subscription's ([`Subscription`]); `deadband` is applied by the driver. Made before [`open`](Self::open)
-    /// (or while reconnecting), it is created on the server at the next connect. A NodeId the server refuses is
-    /// that tag's error.
-    pub fn subscribe(&self, tags: &[&str], options: SubscribeOptions) -> Result<Subscription> {
+    /// subscription's ([`Subscription`]); `deadband` is applied by the driver. Made before
+    /// [`open`](crate::Driver::open) (or while reconnecting), it is created on the server at the next connect. A
+    /// NodeId the server refuses is that tag's error.
+    fn subscribe(&self, tags: &[&str], options: SubscribeOptions) -> Result<Subscription> {
         let (subscription, shared) = self.session.subscribe_pushed(tags, options)?;
         let sub = Arc::new(PushSub {
             applied: Mutex::new(vec![0; tags.len()]),
@@ -1709,13 +1663,6 @@ impl OpcUaDriver {
         });
         self.run(move |p| p.add_subscription(sub))?;
         Ok(subscription)
-    }
-
-    /// The children of `node` (`"i=85"`, the Objects folder, to start): every node it references with a
-    /// hierarchical reference (Organizes, HasComponent, HasProperty, ...), with the data type of variables.
-    pub fn browse(&self, node: &str) -> Result<Vec<OpcUaNode>> {
-        let node = node.to_string();
-        self.run(move |p| p.browse(&node))
     }
 }
 
@@ -1729,6 +1676,8 @@ impl fmt::Display for OpcUaDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prelude::*;
+    use crate::session::ConnectionState;
 
     #[test]
     fn endpoints_get_the_default_port() {

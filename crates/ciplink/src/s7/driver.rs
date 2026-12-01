@@ -14,10 +14,7 @@ use super::pdu::{
 use super::plan::{Limits, pack_reads, pack_writes, read_items, write_items};
 use super::value::{decode, encode};
 use crate::cip::TagResult;
-use crate::session::{
-    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions, SessionStats,
-    SubscribeOptions, Subscription, Traffic,
-};
+use crate::session::{Protocol, Session, SessionOptions, Traffic};
 use crate::transport::tcp_stream;
 use crate::{CommKind, Error, ErrorKind, Result, TagError, Value};
 
@@ -694,79 +691,6 @@ impl S7Driver {
         })
     }
 
-    /// Connects: TCP, the COTP connection to the CPU's TSAP, setup communication. Ok(false): the CPU refused the
-    /// COTP connection (a wrong rack or slot, or no free connection).
-    pub fn open(&self) -> Result<bool> {
-        self.session.open().wait()
-    }
-
-    /// Closes the connection. Queued requests fail with `CommError("driver closed")`, subscriptions end and
-    /// reconnecting stops. The driver can be opened again.
-    pub fn close(&self) -> Result<()> {
-        self.session.close()
-    }
-
-    /// Stops the session and callback threads and fails pending requests without closing the connection (what
-    /// drop does). The next request starts the session thread again.
-    pub fn stop(&self) {
-        self.session.stop();
-    }
-
-    /// True while connected. Never waits.
-    pub fn connected(&self) -> bool {
-        self.opened.load(Ordering::SeqCst)
-    }
-
-    /// Where the link is: closed, connected, or reconnecting in the background. Never waits.
-    pub fn connection_state(&self) -> ConnectionState {
-        self.session.state()
-    }
-
-    /// The connection diagnostics; see [`LogixDriver::stats`](crate::logix::driver::LogixDriver::stats). Never
-    /// waits for I/O. `bad_frames` counts replies that were malformed or did not answer the request.
-    pub fn stats(&self) -> SessionStats {
-        self.session.stats()
-    }
-
-    /// Zeroes the counters of [`stats`](Self::stats) and forgets the last error and reconnect cause.
-    pub fn reset_stats(&self) {
-        self.session.reset_stats();
-    }
-
-    /// Sets (or with None removes) the connection callback; see
-    /// [`LogixDriver::set_connection_callback`](crate::logix::driver::LogixDriver::set_connection_callback).
-    pub fn set_connection_callback(&self, callback: Option<ConnectionCallback>) {
-        self.session.set_connection_callback(callback);
-    }
-
-    /// Reads addresses. Each gets its own result (an item return code is its error); Err only when the link
-    /// failed.
-    pub fn read(&self, tags: &[&str]) -> Result<Vec<TagResult>> {
-        self.read_async(tags).wait()
-    }
-
-    /// [`read`](Self::read) without waiting.
-    pub fn read_async(&self, tags: &[&str]) -> Handle<Vec<TagResult>> {
-        self.session.read(tags)
-    }
-
-    /// Writes addresses, as few Write Var requests as the PDU size allows, in order. A BOOL array is written bit
-    /// by bit; a value longer than one request is split over several (not atomic). Each item gets its own
-    /// result; Err only when the link failed before anything was sent.
-    pub fn write(&self, items: &[(&str, Value)]) -> Result<Vec<TagResult>> {
-        self.write_async(items).wait()
-    }
-
-    /// [`write`](Self::write) without waiting.
-    pub fn write_async(&self, items: &[(&str, Value)]) -> Handle<Vec<TagResult>> {
-        self.session.write(items)
-    }
-
-    /// Reads `tags` every `options.interval` and delivers those that changed (see [`Subscription`]).
-    pub fn subscribe(&self, tags: &[&str], options: SubscribeOptions) -> Result<Subscription> {
-        self.session.subscribe(tags, options)
-    }
-
     /// The CPU's order number, firmware, names and serial number (Read SZL), and the negotiated PDU size.
     pub fn cpu_info(&self) -> Result<CpuInfo> {
         self.session.call(S7::cpu_info).wait()
@@ -799,6 +723,20 @@ impl S7Driver {
                 Ok(())
             })
             .wait()
+    }
+}
+
+/// The shared driver calls ([`Driver`](crate::Driver)): `open` connects (TCP, the COTP connection to the CPU's TSAP,
+/// setup communication) and is Ok(false) when the CPU refused the COTP connection (a wrong rack or slot, or no free
+/// connection); tag names are absolute addresses, written as few Write Var requests as the PDU size allows (a BOOL
+/// array bit by bit; a value longer than one request split over several, not atomic).
+impl crate::Driver for S7Driver {
+    fn session(&self) -> &dyn crate::driver::SessionCore {
+        &self.session
+    }
+
+    fn connected(&self) -> bool {
+        self.opened.load(Ordering::SeqCst)
     }
 }
 

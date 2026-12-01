@@ -1,6 +1,7 @@
 //! The classic S7 driver for Python (`ciplink.S7Driver`'s core): S7-300 / S7-400, and S7-1200 / S7-1500 with
 //! PUT/GET, over S7comm.
 
+use ciplink::prelude::*;
 use ciplink::s7::{CpuInfo, S7Driver, S7Options};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};

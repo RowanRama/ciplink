@@ -1,5 +1,5 @@
 //! The methods the drivers share, written once: [`Driver`] for every driver on a [session](crate::session)
-//! (Logix, SLC, Modbus, S7comm-plus) and [`Cip`] for the CIP drivers (`CipDriver`, Logix, SLC).
+//! (Logix, SLC, Modbus, S7comm-plus, classic S7, OPC UA) and [`Cip`] for the CIP drivers (`CipDriver`, Logix, SLC).
 //!
 //! Bring them into scope with `use ciplink::prelude::*;`. A driver implements only what differs: where its
 //! session is, how [`connected`](Driver::connected) is read without waiting, and for [`Cip`] how a call reaches
@@ -84,7 +84,7 @@ impl<P: Protocol> SessionCore for Session<P> {
 
 /// A driver on a [session](crate::session): open and close, reads and writes (blocking or async),
 /// subscriptions, the connection state and its diagnostics. Implemented by `LogixDriver`, `SlcDriver`,
-/// `ModbusDriver` and `S7PlusDriver`; what a tag name or an open means for each is on the driver's own page.
+/// `ModbusDriver`, `S7PlusDriver`, `S7Driver` and `OpcUaDriver` (feature `opcua`); what a tag name or an open means for each is on the driver's own page.
 ///
 /// Every call runs on the driver's session thread, in queue order. The driver is thread-safe; callbacks run on
 /// its callback thread, never on the session thread.
