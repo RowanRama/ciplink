@@ -134,7 +134,9 @@ func StartAdapter(config AdapterConfig) (*Adapter, error) {
 	addr, err := adapterJSON[struct {
 		Address   string `json:"address"`
 		IOAddress string `json:"io_address"`
-	}](a, func(h *C.CiplinkAdapter, out **C.char) C.enum_CiplinkStatus { return C.ciplink_adapter_addresses(h, out) })
+	}](a, func(h *C.CiplinkAdapter, out **C.char) C.enum_CiplinkStatus {
+		return C.ciplink_adapter_addresses(h, out)
+	})
 	if err != nil {
 		_ = a.Close()
 		return nil, err
@@ -218,10 +220,10 @@ func (a *Adapter) Config(instance uint32) ([]byte, error) {
 type AdapterEvent struct {
 	// Kind is "opened", "closed" or "timed_out" (with Connection), "output" (with Instance: an output assembly's
 	// data or run bit changed; sent once until Output reads it) or "config" (with Instance and Data).
-	Kind       string         `json:"event"`
-	Connection Object         `json:"connection"`
-	Instance   uint32         `json:"instance"`
-	Data       []byte         `json:"-"`
+	Kind       string `json:"event"`
+	Connection Object `json:"connection"`
+	Instance   uint32 `json:"instance"`
+	Data       []byte `json:"-"`
 }
 
 type adapterEventJSON struct {

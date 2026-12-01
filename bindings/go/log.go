@@ -55,6 +55,7 @@ const logBuffer = 4096
 
 type logSink struct {
 	records chan LogRecord
+	done    chan struct{} // closed once the handler had its last record
 }
 
 var (
@@ -66,9 +67,8 @@ var (
 // SetLogHandler passes the library's log records at level or more severe to handler, for the whole process and
 // every driver; a nil handler (or LogOff) turns logging off. The library calls back on its own threads; the
 // binding copies each record into a buffered channel and calls handler on one goroutine of its own, in order, so
-// handler may do anything, calling the library included. When handler falls behind by more than 4096 records,
-// the newer ones are dropped. Once SetLogHandler returns the old handler gets no new records (those already
-// buffered still reach it).
+// handler may call the library (but not SetLogHandler, which waits for it). When handler falls behind by more than
+// 4096 records, the newer ones are dropped. Once SetLogHandler returns the old handler has had its last record.
 //
 // It fails with StatusUnsupported when another Rust logger runs in the process, and StatusInvalidArgument for a
 // level outside LogOff to LogTrace.
@@ -81,7 +81,7 @@ func SetLogHandler(level LogLevel, handler func(LogRecord)) error {
 	var sink *logSink
 	var h cgo.Handle
 	if handler != nil && level != LogOff {
-		sink = &logSink{records: make(chan LogRecord, logBuffer)}
+		sink = &logSink{records: make(chan LogRecord, logBuffer), done: make(chan struct{})}
 		h = cgo.NewHandle(sink)
 	}
 	if err := callThread(func() C.enum_CiplinkStatus { return C.cl_set_log(C.uintptr_t(h), C.int32_t(level)) }); err != nil {
@@ -94,10 +94,12 @@ func SetLogHandler(level LogLevel, handler func(LogRecord)) error {
 	if logCurrent != nil {
 		logHandle.Delete()
 		close(logCurrent.records)
+		<-logCurrent.done
 	}
 	logCurrent, logHandle = sink, h
 	if sink != nil {
 		go func() {
+			defer close(sink.done)
 			for r := range sink.records {
 				handler(r)
 			}

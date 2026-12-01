@@ -310,11 +310,11 @@ type SessionStats struct {
 	State ConnectionState `json:"-"`
 	// StateDuration is how long the link has been in State.
 	StateDuration time.Duration `json:"-"`
-	Requests      int64         `json:"requests"`  // request frames sent
-	Replies       int64         `json:"replies"`   // reply frames received
-	Errors        int64         `json:"errors"`    // requests that failed as a whole
-	Timeouts      int64         `json:"timeouts"`  // request frames without a reply in time
-	Rejected      int64         `json:"rejected"`  // requests failed unsent: queue full, deadline, reconnecting, closing
+	Requests      int64         `json:"requests"`   // request frames sent
+	Replies       int64         `json:"replies"`    // reply frames received
+	Errors        int64         `json:"errors"`     // requests that failed as a whole
+	Timeouts      int64         `json:"timeouts"`   // request frames without a reply in time
+	Rejected      int64         `json:"rejected"`   // requests failed unsent: queue full, deadline, reconnecting, closing
 	Reconnects    int64         `json:"reconnects"` // background reconnects that succeeded
 	// LastReconnectCause is why the link was last lost ("" if it never was).
 	LastReconnectCause string `json:"-"`

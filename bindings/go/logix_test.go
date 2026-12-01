@@ -45,6 +45,7 @@ func TestOpenConnectsAndDisconnectCloses(t *testing.T) {
 }
 
 func TestReadAtomicTagsReturnsTypedValues(t *testing.T) {
+	logixSim(t).command(t, `{"cmd": "set", "path": "dint1", "value": 2147483647}`)
 	plc := openLogix(t, LogixOptions{})
 	r := must(plc.Read(testCtx(t), "dint1", "sint1", "lint1", "ulint1", "real1", "lreal1"))
 	for _, tag := range r {

@@ -118,7 +118,9 @@ func (s *sim) command(t testing.TB, format string, args ...any) any {
 }
 
 // requests is the number of requests the simulator has received.
-func (s *sim) requests(t testing.TB) int64 { return int64(s.command(t, `{"cmd": "requests"}`).(float64)) }
+func (s *sim) requests(t testing.TB) int64 {
+	return int64(s.command(t, `{"cmd": "requests"}`).(float64))
+}
 
 // withFault runs body with a simulator fault set, then clears the faults.
 func (s *sim) withFault(t testing.TB, fault string, body func()) {

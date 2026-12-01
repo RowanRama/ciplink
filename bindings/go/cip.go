@@ -46,7 +46,9 @@ func (d *CIPDriver) SetConnectionSize(size int) error {
 	if size < 1 || size > 65535 {
 		return newError(StatusInvalidArgument, fmt.Sprintf("connection size %d is not 1 to 65535", size))
 	}
-	return d.call(func(h *C.CiplinkDriver) C.enum_CiplinkStatus { return C.ciplink_set_connection_size(h, C.uint16_t(size)) })
+	return d.call(func(h *C.CiplinkDriver) C.enum_CiplinkStatus {
+		return C.ciplink_set_connection_size(h, C.uint16_t(size))
+	})
 }
 
 // Message is a CIP generic message (explicit messaging), like a Logix MSG instruction.
