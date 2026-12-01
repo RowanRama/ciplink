@@ -199,7 +199,7 @@ the waker and calls `notify_all`. It then unlocks and calls `waker.wake()`. **Wa
 thread**: the `Waker` contract requires `wake` to be cheap and non-blocking. If a `Completer` is dropped without
 completing (a bug or a panic), its `Drop` completes it with `CommError("request dropped")`, so no waiter can hang.
 
-### Driver methods (Logix; SLC has the same new methods)
+### Driver methods (Logix; SLC has the same new methods; now the `Driver` trait's, see below)
 
 ```rust
 impl LogixDriver {
@@ -1088,6 +1088,58 @@ path:
 `SessionOptions::hex_dump` sets a flag in `Traffic`; the same calls then log each frame at debug level on target
 `ciplink::traffic`, formatting only when that level is enabled. The plain `CipDriver` has no session: its connection
 counts into a `Traffic` nobody reads.
+
+## The driver traits (added later)
+
+`driver.rs`. The handle methods every session driver had copied (open, close, stop, connected, connection_state,
+stats, reset_stats, set_connection_callback, read, read_async, write, write_async, subscribe) and the CIP methods
+`CipDriver`, `LogixDriver` and `SlcDriver` had copied (connection size and socket timeout with their setters,
+generic and raw messages, module identity, `identity_at`, `app_at`, `ports_at`, `browse_port`, `scan_port`) now
+exist once, as default methods of two public traits re-exported at the crate root. `ciplink::prelude::*` imports
+both anonymously (`as _`), so a caller's own `Driver` or `Cip` name (the C ABI's driver enum) does not clash.
+
+```rust
+pub trait Driver {
+    #[doc(hidden)]
+    fn session(&self) -> &dyn SessionCore;  // the driver's Session<P>, protocol type erased
+    fn connected(&self) -> bool;            // each driver's own lock-free flag
+    // default methods: open, close, stop, connection_state, stats, reset_stats, set_connection_callback,
+    // read (= read_async().wait()), read_async, write, write_async, subscribe
+}
+
+pub trait Cip {
+    #[doc(hidden)]
+    fn with_connection<R: Send + 'static>(&self, f: impl FnOnce(&mut CipConnection) -> Result<R> + Send + 'static) -> Result<R>;
+    #[doc(hidden)]
+    fn update_connection<R>(&self, f: impl FnOnce(&mut CipConnection) -> R) -> R;
+    fn connection_size(&self) -> u16;            // facts for Logix and SLC, the lock for CipDriver
+    fn socket_timeout(&self) -> Option<Duration>;
+    // default methods: set_connection_size, set_socket_timeout (update_connection); generic_message,
+    // send_connected_raw, send_unconnected_raw, get_module_info, identity_at, app_at, ports_at, browse_port,
+    // scan_port (with_connection)
+}
+```
+
+What each driver implements:
+
+| | `session` | `connected` | `with_connection` | `update_connection` |
+|---|---|---|---|---|
+| `LogixDriver` | its session | `LinkFlags`, or the lock after a panic | queued on the session (`run`) | `Session::update` |
+| `SlcDriver` | its session | the inner `CipDriver`'s flags | queued; locks the inner `CipDriver` | `Session::update`, then the lock |
+| `ModbusDriver` | its session | `opened` flag | | |
+| `S7PlusDriver` | its session | `up` flag | | |
+| `CipDriver` | | (inherent) | the connection's lock | the connection's lock |
+
+`SessionCore` is a public trait in a private module (the sealed-trait pattern): `Driver` can name it, callers cannot
+name or call it, and `impl<P: Protocol> SessionCore for Session<P>` keeps `Session` and `Protocol` crate-private.
+`Driver` is object safe (`&dyn Driver` works; `tests/driver_trait.rs` in ciplink-sim drives all four that way).
+`Cip`'s hidden methods are generic, so it is used through generics only.
+
+What stays inherent: constructors, `list_identity` / `discover` (different path rules per driver, no `self`),
+`CipDriver`'s `open`, `close`, `connected`, `target_connected` and `next_sequence` (it has no session), SLC's
+`target_connected`, and the protocol-specific calls. Modbus keeps its own `socket_timeout(): Duration` (no None),
+S7comm-plus its own `Option` pair (S7 has no `Cip`). What a tag name or an open means per protocol moved from the
+copied method docs to each driver's struct doc.
 
 ## Socket timeouts (added later)
 
