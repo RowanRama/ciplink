@@ -197,12 +197,13 @@ type S7Options struct {
 	SessionOptions
 	// Rack of the CPU (default 0).
 	Rack int
-	// Slot of the CPU; 0 for the default 1 (an S7-300 is in slot 2).
-	Slot int
+	// Slot of the CPU; nil for the default 1 (an S7-300 is in slot 2): Slot: ciplink.Int(2), or ciplink.Int(0)
+	// for slot 0.
+	Slot *int
 	// ConnectionType: 1 PG, 2 OP, 3 S7 basic; 0 for the default 1.
 	ConnectionType int
-	// LocalTSAP; 0 for the default 0x0100.
-	LocalTSAP int
+	// LocalTSAP; nil for the default 0x0100.
+	LocalTSAP *int
 	// RemoteTSAP replaces the one made of connection type, rack and slot (0 for that one).
 	RemoteTSAP int
 	// PDUSize asked for in setup communication; 0 for the default 960.
@@ -214,14 +215,23 @@ type S7Options struct {
 func (s S7Options) json() string {
 	o := options{}
 	s.SessionOptions.add(o)
-	for k, v := range map[string]int{"rack": s.Rack, "slot": s.Slot, "connection_type": s.ConnectionType,
-		"local_tsap": s.LocalTSAP, "remote_tsap": s.RemoteTSAP, "pdu_size": s.PDUSize, "max_items": s.MaxItems} {
+	for k, v := range map[string]int{"rack": s.Rack, "connection_type": s.ConnectionType,
+		"remote_tsap": s.RemoteTSAP, "pdu_size": s.PDUSize, "max_items": s.MaxItems} {
 		if v != 0 {
 			o[k] = v
 		}
 	}
+	if s.Slot != nil {
+		o["slot"] = *s.Slot
+	}
+	if s.LocalTSAP != nil {
+		o["local_tsap"] = *s.LocalTSAP
+	}
 	return o.json()
 }
+
+// Int is a pointer to v, for the optional numbers of S7Options.
+func Int(v int) *int { return &v }
 
 // S7PlusOptions are the options of NewS7Plus.
 type S7PlusOptions struct {

@@ -3,7 +3,7 @@
 // cgo over the ciplink C library (crates/ciplink-ffi). All protocol logic is in the library; this package is a
 // thin wrapper.
 //
-//	plc, err := ciplink.NewLogix("192.168.1.10/0", ciplink.LogixOptions{})
+//	plc, err := ciplink.NewLogix("192.0.2.10/0", ciplink.LogixOptions{})
 //	if err != nil { ... }
 //	defer plc.Close()
 //	if err := plc.Open(); err != nil { ... }

@@ -143,7 +143,7 @@ func jsonCall[T any](d *Driver, f func(h *C.CiplinkDriver, out **C.char) C.enum_
 }
 
 // GetIdentity reads the identity of the device at route ("" for the device at the driver's address, "bp/3" the
-// module in slot 3 of its backplane, "bp/2/enet/192.168.1.10" a device behind the module in slot 2).
+// module in slot 3 of its backplane, "bp/2/enet/192.0.2.10" a device behind the module in slot 2).
 func (d *CIPDriver) GetIdentity(route string) (Object, error) {
 	r := optString(route)
 	defer free(r)
@@ -195,7 +195,8 @@ func (d *CIPDriver) BrowsePort(route string, port int, nodes []string, workers i
 
 // ScanPort is BrowsePort calling found with each node as it answers, in any order, until found returns false.
 // found runs on the calling goroutine's thread (the library calls back on the thread that called it, never on one
-// of its own); a panic in found stops the scan and is raised again by ScanPort.
+// of its own); a panic in found stops the scan and is raised again by ScanPort. found must not call methods of the
+// same driver: ScanPort holds the driver's lock while the scan runs.
 func (d *CIPDriver) ScanPort(route string, port int, nodes []string, workers int, found func(node Object) bool) error {
 	if workers <= 0 {
 		workers = 16

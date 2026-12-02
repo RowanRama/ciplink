@@ -3,6 +3,7 @@ package ciplink
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -115,15 +116,11 @@ func TestCancellingAQueuedRequestTakesItBack(t *testing.T) {
 	}
 }
 
-func TestABIVersionMatchesTheHeader(t *testing.T) {
+func TestABIVersionMatchesTheLibrary(t *testing.T) {
 	equal(t, LibraryABIVersion(), uint32(ABIVersion))
 	ok(t, checkABI())
-	header := string(must(os.ReadFile(filepath.Join("include", "ciplink.h"))))
-	if !strings.Contains(header, "#define CIPLINK_ABI_VERSION 1\n") && !strings.Contains(header, "#define CIPLINK_ABI_VERSION 1\r\n") {
-		t.Fatal("the vendored header has another ABI version")
-	}
 	e := wantStatus(t, abiMismatch(ABIVersion+1, ABIVersion), StatusUnsupported)
-	equal(t, e.Message, "ciplink library ABI 2, Go package expects 1")
+	equal(t, e.Message, fmt.Sprintf("ciplink library ABI %d, Go package expects %d", ABIVersion+1, ABIVersion))
 }
 
 // The package's copy of ciplink.h (in the module, for builds outside this repository) is the generated one.
@@ -166,13 +163,23 @@ func TestSubscriptionEndsWhenTheDriverDisconnects(t *testing.T) {
 	sub := must(plc.Subscribe([]string{"uint1"}, SubscribeOptions{Interval: 50 * time.Millisecond}))
 	defer sub.Close()
 	var seen []any
-	for b := range sub.C {
-		ok(t, b.Tags[0].Err())
-		seen = append(seen, b.Tags[0].Value)
-		if len(seen) == 1 {
-			must(plc.WriteTag(ctx, "uint1", 2))
-		} else {
-			ok(t, plc.Disconnect()) // ends the subscription: the channel closes
+	deadline := time.After(long)
+batches:
+	for {
+		select {
+		case b, open := <-sub.C:
+			if !open {
+				break batches
+			}
+			ok(t, b.Tags[0].Err())
+			seen = append(seen, b.Tags[0].Value)
+			if len(seen) == 1 {
+				must(plc.WriteTag(ctx, "uint1", 2))
+			} else {
+				ok(t, plc.Disconnect()) // ends the subscription: the channel closes
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for the subscription to end")
 		}
 	}
 	equal(t, seen, []any{int64(1), int64(2)})

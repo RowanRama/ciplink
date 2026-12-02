@@ -9,7 +9,7 @@ import "fmt"
 
 // ABIVersion is the C ABI version this package was written for (CIPLINK_ABI_VERSION of its ciplink.h). The
 // library's own version must match it; every constructor checks this before its first call.
-const ABIVersion = 1
+const ABIVersion = C.CIPLINK_ABI_VERSION
 
 // abiErr is the result of the ABI check, made once when the package loads.
 var abiErr = abiMismatch(LibraryABIVersion(), ABIVersion)

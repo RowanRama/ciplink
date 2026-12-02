@@ -31,10 +31,12 @@ macOS.
 
     === "Windows"
 
-        ```sh
-        set CGO_LDFLAGS=-LC:\ciplink\lib
+        ```powershell
+        $env:CGO_LDFLAGS = "-LC:/ciplink/lib"
         go build ./...
         ```
+
+        In cmd.exe: `set CGO_LDFLAGS=-LC:/ciplink/lib`; in Git Bash: `export CGO_LDFLAGS=-LC:/ciplink/lib`.
 
         The package links `ciplink.dll` itself (with `-l:ciplink.dll`, so MinGW never picks the MSVC static
         library `ciplink.lib` beside it). Ship `ciplink.dll` next to your `.exe`, or put its folder on `PATH`.
@@ -179,7 +181,7 @@ See [Siemens S7-1500 and S7-1200](s7plus.md).
 ### Siemens S7 (classic S7comm)
 
 ```go
-plc, _ := ciplink.NewS7("192.0.2.31", ciplink.S7Options{Rack: 0, Slot: 2})
+plc, _ := ciplink.NewS7("192.0.2.31", ciplink.S7Options{Rack: 0, Slot: ciplink.Int(2)})
 defer plc.Close()
 _ = plc.Open()
 tags, _ := plc.Read(ctx, "DB1.DBD0:REAL", "DB1.DBW4:INT", "MW10", "I0.1")

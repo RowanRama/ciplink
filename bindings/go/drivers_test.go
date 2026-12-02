@@ -156,8 +156,12 @@ func TestS7ReadsAndWritesAddresses(t *testing.T) {
 	cpu := must(plc.PLCInfo())
 	equal(t, []any{cpu.OrderNumber, cpu.Firmware, cpu.PDUSize}, []any{"6ES7 000-0SIM0-0AB0", "V3.2.6", 480})
 	equal(t, must(plc.SocketTimeout()), 5*time.Second)
-	_, err := NewS7(s.addr, S7Options{Slot: 40})
+	_, err := NewS7(s.addr, S7Options{Slot: Int(40)})
 	wantStatus(t, err, StatusRequest)
+
+	// slot 0 and local TSAP 0 can be asked for; nil keeps the library's defaults
+	equal(t, S7Options{Slot: Int(0), LocalTSAP: Int(0)}.json(), `{"local_tsap":0,"slot":0}`)
+	equal(t, S7Options{}.json(), `{}`)
 }
 
 func TestS7SessionsSubscriptionsAndReconnect(t *testing.T) {
