@@ -28,7 +28,7 @@
 //! Endpoints: security None, and Basic256Sha256 with Sign and SignAndEncrypt; any client certificate is trusted.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use indexmap::IndexMap;
@@ -43,6 +43,7 @@ use opcua::types::{
 };
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 use tokio::task::AbortHandle;
@@ -116,21 +117,38 @@ struct Relay {
     connections: Mutex<Vec<AbortHandle>>,
     /// Where the server listens (it changes when the server restarts).
     target: Mutex<SocketAddr>,
+    /// Write requests seen since the fault was set, and the one (1 = the first) from which the connection that
+    /// carried it gets no more replies; 0: off.
+    writes: AtomicU64,
+    mute_from_write: AtomicU64,
 }
+
+/// The type of a WriteRequest (its binary encoding id, 673) as a security None message starts its body with.
+const WRITE_REQUEST: [u8; 4] = [0x01, 0x00, 0xA1, 0x02];
+/// Where that type is in a MSG chunk: after the message header (8 bytes), the channel id and token id (4 + 4) and
+/// the sequence header (4 + 4).
+const BODY_TYPE_AT: usize = 24;
 
 impl Relay {
     async fn run(self: Arc<Self>, listener: TcpListener) {
         loop {
-            let Ok((mut inbound, _)) = listener.accept().await else {
+            let Ok((inbound, _)) = listener.accept().await else {
                 continue;
             };
             if self.refuse.load(Ordering::SeqCst) {
                 continue; // dropped: closed at once
             }
             let target = *lock(&self.target);
+            let relay = Arc::clone(&self);
             let task = tokio::spawn(async move {
-                if let Ok(mut outbound) = TcpStream::connect(target).await {
-                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                if let Ok(outbound) = TcpStream::connect(target).await {
+                    let (from_client, to_client) = inbound.into_split();
+                    let (from_server, to_server) = outbound.into_split();
+                    let mute = AtomicBool::new(false);
+                    tokio::select! {
+                        _ = relay.requests(from_client, to_server, &mute) => {}
+                        _ = replies(from_server, to_client, &mute) => {}
+                    }
                 }
             });
             let mut connections = lock(&self.connections);
@@ -139,9 +157,53 @@ impl Relay {
         }
     }
 
+    /// Forwards the client's messages chunk by chunk, counting the write requests (security None only).
+    async fn requests(
+        &self,
+        mut from: impl AsyncRead + Unpin,
+        mut to: impl AsyncWrite + Unpin,
+        mute: &AtomicBool,
+    ) -> std::io::Result<()> {
+        loop {
+            let mut chunk = vec![0u8; 8];
+            from.read_exact(&mut chunk).await?;
+            let len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+            chunk.resize(len.max(8), 0);
+            from.read_exact(&mut chunk[8..]).await?;
+            if chunk.starts_with(b"MSG")
+                && chunk.get(BODY_TYPE_AT..BODY_TYPE_AT + 4) == Some(&WRITE_REQUEST[..])
+            {
+                let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+                let from_write = self.mute_from_write.load(Ordering::SeqCst);
+                if from_write != 0 && n >= from_write {
+                    mute.store(true, Ordering::SeqCst);
+                }
+            }
+            to.write_all(&chunk).await?;
+        }
+    }
+
     fn close_all(&self) {
         for c in lock(&self.connections).drain(..) {
             c.abort();
+        }
+    }
+}
+
+/// Forwards the server's bytes to the client, or drops them once muted.
+async fn replies(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+    mute: &AtomicBool,
+) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        if !mute.load(Ordering::SeqCst) {
+            to.write_all(&buf[..n]).await?;
         }
     }
 }
@@ -440,6 +502,8 @@ impl OpcUaSim {
             refuse: AtomicBool::new(false),
             connections: Mutex::new(Vec::new()),
             target: Mutex::new(server.internal),
+            writes: AtomicU64::new(0),
+            mute_from_write: AtomicU64::new(0),
         });
         rt.spawn(Arc::clone(&relay).run(public));
         Ok(OpcUaSim {
@@ -530,6 +594,13 @@ impl OpcUaSim {
         self.relay.refuse.store(refuse, Ordering::SeqCst);
     }
 
+    /// From the `n`th write request on (1: the next one), the connection that carries it gets no more replies: the
+    /// server applies the write and the client hears nothing. 0 turns it off. Security None connections only.
+    pub fn drop_replies_from_write(&self, n: u64) {
+        self.relay.writes.store(0, Ordering::SeqCst);
+        self.relay.mute_from_write.store(n, Ordering::SeqCst);
+    }
+
     /// One command of the binary's standard input (see `ciplink-sim --help`).
     pub fn command(&self, request: &Json) -> Result<Json, String> {
         let name = || {
@@ -556,10 +627,14 @@ impl OpcUaSim {
                 if let Some(refuse) = fault.get("refuse_connections").and_then(Json::as_bool) {
                     self.refuse_connections(refuse);
                 }
+                if let Some(n) = fault.get("drop_replies_from_write").and_then(Json::as_u64) {
+                    self.drop_replies_from_write(n);
+                }
                 Ok(Json::Null)
             }
             "clear_faults" => {
                 self.refuse_connections(false);
+                self.drop_replies_from_write(0);
                 Ok(Json::Null)
             }
             other => Err(format!("unknown command {other:?}")),

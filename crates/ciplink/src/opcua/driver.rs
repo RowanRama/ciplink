@@ -305,6 +305,100 @@ fn failed(tag: &str, error: TagError) -> TagResult {
     }
 }
 
+/// Whether a failed write request may have reached the server.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// Not sent: the client had no connection.
+    No,
+    /// The server answered with a service fault: nothing in the request was applied.
+    Refused,
+    /// Sent, or perhaps sent, and no answer: the writes may have been applied.
+    Maybe,
+}
+
+fn sent(code: StatusCode) -> Sent {
+    match code.sub_code().name() {
+        "BadNotConnected" | "BadServerNotConnected" => Sent::No,
+        "BadTooManyOperations"
+        | "BadNothingToDo"
+        | "BadServiceUnsupported"
+        | "BadSessionIdInvalid"
+        | "BadSessionNotActivated"
+        | "BadSecureChannelIdInvalid"
+        | "BadUserAccessDenied" => Sent::Refused,
+        _ => Sent::Maybe,
+    }
+}
+
+/// A write's error from the request's `error`.
+fn write_error(error: &Error, message: String) -> TagError {
+    TagError {
+        comm: error.comm_kind(),
+        ..TagError::new(message, ErrorKind::Comm)
+    }
+}
+
+/// Sends `writes`, `max` per request (0: all in one), until `deadline`. Each write's outcome: the server's status
+/// when it answered; else an error saying it may have been applied (its request was sent, or perhaps sent, and the
+/// answer is missing), that the server refused the request, or that it was not sent (a request before it failed).
+/// Err when nothing was applied: the first request was not sent or was refused.
+async fn write_chunks(
+    session: &Session,
+    writes: &[WriteValue],
+    max: usize,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<std::result::Result<StatusCode, TagError>>> {
+    let size = if max == 0 { writes.len() } else { max };
+    let mut outcomes = Vec::with_capacity(writes.len());
+    let mut stopped: Option<Error> = None;
+    for chunk in writes.chunks(size) {
+        if stopped.is_none() && tokio::time::Instant::now() >= deadline {
+            stopped = Some(Error::comm(CommKind::Timeout, "OPC UA: no reply in time"));
+        }
+        if let Some(error) = &stopped {
+            let not_sent = || Err(write_error(error, format!("not sent: {error}")));
+            outcomes.extend(chunk.iter().map(|_| not_sent()));
+            continue;
+        }
+        let (error, how) = match tokio::time::timeout_at(deadline, session.write(chunk)).await {
+            Ok(Ok(statuses)) => {
+                let answered = statuses.len().min(chunk.len());
+                outcomes.extend(statuses.into_iter().take(answered).map(Ok));
+                outcomes.extend(chunk[answered..].iter().map(|_| {
+                    Err(TagError {
+                        comm: Some(CommKind::Protocol),
+                        ..TagError::new(
+                            "OPC UA: the server gave no status for this write",
+                            ErrorKind::Comm,
+                        )
+                    })
+                }));
+                continue;
+            }
+            Ok(Err(e)) => (comm_error(&e), sent(e.status())),
+            Err(_) => (
+                Error::comm(CommKind::Timeout, "OPC UA: no reply in time"),
+                Sent::Maybe,
+            ),
+        };
+        if outcomes.is_empty() && how != Sent::Maybe {
+            return Err(error);
+        }
+        let message = match how {
+            Sent::No => format!("not sent: {error}"),
+            Sent::Refused => error.to_string(),
+            Sent::Maybe => format!("{error} (the write may have been applied)"),
+        };
+        outcomes.extend(
+            chunk
+                .iter()
+                .map(|_| Err(write_error(&error, message.clone()))),
+        );
+        stopped = Some(error);
+    }
+    Ok(outcomes)
+}
+
 fn read_id(node: &NodeId, attribute: AttributeId) -> ReadValueId {
     ReadValueId {
         node_id: node.clone(),
@@ -1152,7 +1246,10 @@ impl OpcUa {
             .collect();
         let known = self.types.clone();
         let (max_read, max_write) = self.limits();
+        let timeout = self.options.timeout;
         let (results, learned, stale) = self.run(async move {
+            // before run's own limit, so the writes the server confirmed are not lost with the call
+            let deadline = tokio::time::Instant::now() + timeout;
             let tags: Vec<String> = items.iter().map(|(t, _)| t.clone()).collect();
             let (nodes, mut results) = resolve_all(&session, &tags).await;
             // the built-in type of each node not written before: its DataType, else its current value's type
@@ -1241,20 +1338,15 @@ impl OpcUa {
             }
             let mut stale = Vec::new();
             if !writes.is_empty() {
-                let mut statuses = Vec::with_capacity(writes.len());
-                let size = if max_write == 0 {
-                    writes.len()
-                } else {
-                    max_write
-                };
-                for chunk in writes.chunks(size) {
-                    statuses.extend(session.write(chunk).await.map_err(|e| comm_error(&e))?);
-                }
-                for (((i, data_type), status), write) in
-                    written.into_iter().zip(statuses).zip(writes)
+                let outcomes = write_chunks(&session, &writes, max_write, deadline).await?;
+                for (((i, data_type), outcome), write) in
+                    written.into_iter().zip(outcomes).zip(writes)
                 {
                     let (tag, value) = &items[i];
-                    let error = (!status.is_good()).then(|| status_error(status));
+                    let error = match outcome {
+                        Ok(status) => (!status.is_good()).then(|| status_error(status)),
+                        Err(error) => Some(error),
+                    };
                     if error
                         .as_ref()
                         .is_some_and(|e| e.kind == ErrorKind::BadValue)

@@ -71,7 +71,8 @@
 //! ```text
 //! {"cmd": "value", "name": "Line1.Speed"}                  1.5
 //! {"cmd": "set", "name": "Line1.Speed", "value": 2.5}      sets it (monitored items report the change)
-//! {"cmd": "fault", "fault": {...}}   {"close_connections": true}, {"refuse_connections": true}
+//! {"cmd": "fault", "fault": {...}}   {"close_connections": true}, {"refuse_connections": true},
+//!                                    {"drop_replies_from_write": n} (no replies from the nth write request on)
 //! {"cmd": "clear_faults"}
 //! ```
 //!

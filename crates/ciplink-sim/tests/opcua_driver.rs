@@ -261,6 +261,68 @@ fn requests_are_split_at_the_server_operation_limits() {
 }
 
 #[test]
+fn a_lost_reply_mid_write_keeps_the_confirmed_chunks() {
+    let config = OpcUaSimConfig {
+        max_nodes_per_write: Some(2),
+        ..OpcUaSimConfig::from_json(CONFIG).expect("config")
+    };
+    let sim = OpcUaSim::serve(&config, "127.0.0.1:0").expect("serve");
+    let d = OpcUaDriver::with_session(
+        &sim.url(),
+        OpcUaOptions::default().with_timeout(Duration::from_secs(1)),
+        SessionOptions::off(),
+    )
+    .expect("driver");
+    assert!(d.open().expect("open"));
+    let names: Vec<String> = [
+        "Line1.Speed",
+        "Line1.Count",
+        "Line1.Name",
+        "Types.Byte",
+        "Types.Float",
+        "Types.SByte",
+    ]
+    .iter()
+    .map(|n| sim.node_id(n))
+    .collect();
+    let values = [
+        Value::LReal(7.5),
+        Value::LInt(11),
+        Value::String("Mix7".into()),
+        Value::LInt(17),
+        Value::LReal(4.5),
+        Value::LInt(-9),
+    ];
+    let writes: Vec<(&str, Value)> = names.iter().map(String::as_str).zip(values).collect();
+    // three requests of two: the server applies the second, its reply is lost
+    sim.drop_replies_from_write(2);
+    let r = d.write(&writes).expect("the confirmed writes come back");
+    sim.drop_replies_from_write(0);
+    assert_eq!(r.len(), 6);
+    // confirmed by the server
+    assert!(r[..2].iter().all(|t| t.error.is_none()), "{r:?}");
+    // sent, no answer: ambiguous
+    for t in &r[2..4] {
+        let e = t.error.as_ref().expect("ambiguous");
+        assert_eq!((e.kind, e.comm), (ErrorKind::Comm, Some(CommKind::Timeout)));
+        assert!(e.message.contains("may have been applied"), "{}", e.message);
+    }
+    // never sent
+    for t in &r[4..] {
+        let e = t.error.as_ref().expect("not sent");
+        assert_eq!(e.kind, ErrorKind::Comm);
+        assert!(e.message.starts_with("not sent"), "{}", e.message);
+    }
+    // what the server holds: the first two chunks applied, the third untouched
+    assert_eq!(sim.value("Line1.Speed"), Ok(json!(7.5)));
+    assert_eq!(sim.value("Line1.Count"), Ok(json!(11)));
+    assert_eq!(sim.value("Line1.Name"), Ok(json!("Mix7")));
+    assert_eq!(sim.value("Types.Byte"), Ok(json!(17)));
+    assert_eq!(sim.value("Types.Float"), Ok(json!(2.5)));
+    assert_eq!(sim.value("Types.SByte"), Ok(json!(-5)));
+}
+
+#[test]
 fn browse_lists_children_with_data_types() {
     let sim = sim();
     let d = open(&sim);

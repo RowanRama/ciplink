@@ -240,7 +240,9 @@ effect.
 
 - No method calls, events, alarms, history or node management; no structure (ExtensionObject) values.
 - A read or write longer than the server's `MaxNodesPerRead` / `MaxNodesPerWrite` (read once per connection) is
-  sent as several requests.
+  sent as several requests, so such a write is not atomic. If one of its requests gets no answer (a lost connection,
+  the timeout), the writes the server already confirmed keep their results, those of the request in flight say
+  "the write may have been applied", and the rest "not sent"; read them back before writing them again.
 - The Rust driver is behind the `opcua` cargo feature of the `ciplink` crate (it pulls in the async-opcua library,
   MPL-2.0, and tokio); the Python package, the C library, the C++, C#, Go and Java bindings, the Node.js addon and
   `ciplink-server` ship it. Its source is at
