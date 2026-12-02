@@ -491,7 +491,11 @@ fn the_connection_state_follows_the_library_reconnect_at_once() {
         d.connection_state() == ConnectionState::Connected
     });
     // not at the core's next backoff step, up to reconnect_max away
-    assert!(up.elapsed() < Duration::from_millis(500), "{:?}", up.elapsed());
+    assert!(
+        up.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        up.elapsed()
+    );
     assert!(d.read(&[sim.node_id("Line1.Count").as_str()]).is_ok());
     d.close().expect("close");
 }

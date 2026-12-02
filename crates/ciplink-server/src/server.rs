@@ -139,6 +139,9 @@ fn tls_acceptor(config: &Config) -> Result<Option<TlsAcceptor>, String> {
 trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Io for T {}
 
+/// An accepted connection and its place in the connection limit.
+type Connection = (Box<dyn Io>, OwnedSemaphorePermit);
+
 /// HTTP connections open at once beyond `max_sessions` (a WebSocket stops counting once upgraded).
 const HTTP_HEADROOM: usize = 64;
 /// How long the open HTTP requests get to finish once the server stops.
@@ -152,12 +155,9 @@ fn accept(
     tls: Option<TlsAcceptor>,
     handshake: Duration,
     limit: usize,
-) -> (
-    mpsc::Receiver<(Box<dyn Io>, OwnedSemaphorePermit)>,
-    tokio::task::JoinHandle<()>,
-) {
+) -> (mpsc::Receiver<Connection>, tokio::task::JoinHandle<()>) {
     let limit = Arc::new(Semaphore::new(limit));
-    let (tx, incoming) = mpsc::channel::<(Box<dyn Io>, OwnedSemaphorePermit)>(16);
+    let (tx, incoming) = mpsc::channel::<Connection>(16);
     let task = tokio::spawn(async move {
         loop {
             let Ok(permit) = Arc::clone(&limit).acquire_owned().await else {
@@ -196,7 +196,7 @@ fn accept(
 /// to send a request's headers (idle keep-alive included). Then gives the requests in progress `STOP_GRACE` to
 /// finish and drops the rest.
 async fn serve_http(
-    mut incoming: mpsc::Receiver<(Box<dyn Io>, OwnedSemaphorePermit)>,
+    mut incoming: mpsc::Receiver<Connection>,
     app: Router,
     header_timeout: Duration,
     shutdown: impl Future<Output = ()>,
