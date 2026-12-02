@@ -79,7 +79,7 @@ fn seconds(j: &Json, key: &str) -> FfiResult<Duration> {
         .ok_or_else(|| FfiError::Invalid(format!("option {key} must be positive seconds")))
 }
 
-/// The session keys of a Logix, SLC, Modbus, S7comm-plus or OPC UA options object: `reconnect`, `reconnect_min`,
+/// The session keys of a Logix, SLC, Modbus, S7comm-plus, classic S7 or OPC UA options object: `reconnect`, `reconnect_min`,
 /// `reconnect_max`, `keep_alive`, `max_queue` (most requests waiting, null for no limit), `request_deadline`
 /// (seconds a request may wait in the queue, null for no limit), `hex_dump` (log every frame as hex, false).
 pub(crate) fn session_options(o: &Map<String, Json>) -> FfiResult<SessionOptions> {
@@ -231,15 +231,7 @@ pub unsafe extern "C" fn ciplink_read_async(
     with_handle(handle, |h| {
         clear_out(out_request);
         let names = arg_names(tags, count)?;
-        let pending = match &h.driver {
-            Driver::Logix(d) => d.read_async(&names),
-            Driver::Slc(d) => d.read_async(&names),
-            Driver::Cip(_) => return Err(FfiError::Unsupported("read_async")),
-            Driver::Modbus(d) => d.read_async(&names),
-            Driver::S7Plus(d) => d.read_async(&names),
-            Driver::S7(d) => d.read_async(&names),
-            Driver::OpcUa(d) => d.read_async(&names),
-        };
+        let pending = h.driver.session("read_async")?.read_async(&names);
         submit(pending, done, user, out_request);
         Ok(())
     })
@@ -263,15 +255,7 @@ pub unsafe extern "C" fn ciplink_write_async(
         clear_out(out_request);
         let (names, values) = write_items(items_json)?;
         let pairs: Vec<(&str, Value)> = names.iter().map(String::as_str).zip(values).collect();
-        let pending = match &h.driver {
-            Driver::Logix(d) => d.write_async(&pairs),
-            Driver::Slc(d) => d.write_async(&pairs),
-            Driver::Cip(_) => return Err(FfiError::Unsupported("write_async")),
-            Driver::Modbus(d) => d.write_async(&pairs),
-            Driver::S7Plus(d) => d.write_async(&pairs),
-            Driver::S7(d) => d.write_async(&pairs),
-            Driver::OpcUa(d) => d.write_async(&pairs),
-        };
+        let pending = h.driver.session("write_async")?.write_async(&pairs);
         submit(pending, done, user, out_request);
         Ok(())
     })
@@ -416,15 +400,7 @@ pub unsafe extern "C" fn ciplink_subscribe(
         check_out(out_subscription)?;
         let names = arg_names(tags, count)?;
         let options = subscribe_options(&options_map(options_json)?)?;
-        let subscription = match &h.driver {
-            Driver::Logix(d) => d.subscribe(&names, options)?,
-            Driver::Slc(d) => d.subscribe(&names, options)?,
-            Driver::Cip(_) => return Err(FfiError::Unsupported("subscribe")),
-            Driver::Modbus(d) => d.subscribe(&names, options)?,
-            Driver::S7Plus(d) => d.subscribe(&names, options)?,
-            Driver::S7(d) => d.subscribe(&names, options)?,
-            Driver::OpcUa(d) => d.subscribe(&names, options)?,
-        };
+        let subscription = h.driver.session("subscribe")?.subscribe(&names, options)?;
         if let Some(on_changes) = on_changes {
             let user = User(user);
             subscription.on_changes(move |changes| {
@@ -523,10 +499,10 @@ pub unsafe extern "C" fn ciplink_subscription_free(subscription: *mut CiplinkSub
 /// `callback`. Once this returns the old callback is not running and will not be called again (unless this is
 /// called from the callback thread), so its `user` can be freed. Unsupported for a plain CIP driver.
 ///
-/// A Logix, SLC or Modbus driver reconnects by itself after an open link is lost (option `reconnect`, default
-/// true): the events are `disconnected`, then `reconnecting` before each attempt (100 ms, then doubling up to
-/// 10 s), then `connected`. [`ciplink_close`] stops it. Neither [`ciplink_close`] nor a failed [`ciplink_open`]
-/// sends an event.
+/// A Logix, SLC, Modbus, S7comm-plus, classic S7 or OPC UA driver reconnects by itself after an open link is lost
+/// (option `reconnect`, default true): the events are `disconnected`, then `reconnecting` before each attempt
+/// (100 ms, then doubling up to 10 s), then `connected`. [`ciplink_close`] stops it. Neither [`ciplink_close`] nor
+/// a failed [`ciplink_open`] sends an event.
 ///
 /// # Safety
 /// `handle` is NULL or a live handle; `callback` does not unwind and `user` is whatever it expects, usable from
@@ -546,15 +522,9 @@ pub unsafe extern "C" fn ciplink_set_connection_callback(
                 unsafe { f(user.ptr(), c.as_ptr()) };
             }) as ConnectionCallback
         });
-        match &h.driver {
-            Driver::Logix(d) => d.set_connection_callback(callback),
-            Driver::Slc(d) => d.set_connection_callback(callback),
-            Driver::Cip(_) => return Err(FfiError::Unsupported("set_connection_callback")),
-            Driver::Modbus(d) => d.set_connection_callback(callback),
-            Driver::S7Plus(d) => d.set_connection_callback(callback),
-            Driver::S7(d) => d.set_connection_callback(callback),
-            Driver::OpcUa(d) => d.set_connection_callback(callback),
-        }
+        h.driver
+            .session("set_connection_callback")?
+            .set_connection_callback(callback);
         Ok(())
     })
 }
@@ -610,15 +580,7 @@ pub unsafe extern "C" fn ciplink_stats(
 ) -> CiplinkStatus {
     with_handle(handle, |h| {
         check_out(out_json)?;
-        let stats = match &h.driver {
-            Driver::Logix(d) => d.stats(),
-            Driver::Slc(d) => d.stats(),
-            Driver::Cip(_) => return Err(FfiError::Unsupported("stats")),
-            Driver::Modbus(d) => d.stats(),
-            Driver::S7Plus(d) => d.stats(),
-            Driver::S7(d) => d.stats(),
-            Driver::OpcUa(d) => d.stats(),
-        };
+        let stats = h.driver.session("stats")?.stats();
         put_string(out_json, to_json(&stats))
     })
 }
@@ -631,15 +593,7 @@ pub unsafe extern "C" fn ciplink_stats(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ciplink_reset_stats(handle: *const CiplinkDriver) -> CiplinkStatus {
     with_handle(handle, |h| {
-        match &h.driver {
-            Driver::Logix(d) => d.reset_stats(),
-            Driver::Slc(d) => d.reset_stats(),
-            Driver::Cip(_) => return Err(FfiError::Unsupported("reset_stats")),
-            Driver::Modbus(d) => d.reset_stats(),
-            Driver::S7Plus(d) => d.reset_stats(),
-            Driver::S7(d) => d.reset_stats(),
-            Driver::OpcUa(d) => d.reset_stats(),
-        }
+        h.driver.session("reset_stats")?.reset_stats();
         Ok(())
     })
 }

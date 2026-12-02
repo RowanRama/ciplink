@@ -3,11 +3,10 @@
 //! # Design
 //!
 //! - One opaque handle type, [`CiplinkDriver`], made by [`ciplink_logix_new`], [`ciplink_slc_new`],
-//!   [`ciplink_cip_new`], `ciplink_modbus_new`, [`ciplink_s7plus_new`] (Siemens S7-1500 / S7-1200) or
-//!   [`ciplink_opcua_new`] (any OPC UA server) and freed
-//!   with [`ciplink_driver_free`]. Calls a driver kind does not support return [`CiplinkStatus::Unsupported`]. A
-//!   handle can be used from several threads at once: a Logix, SLC, Modbus, S7comm-plus or OPC UA driver queues every call
-//!   for its session thread, which does all of the driver's I/O, sends the reads queued together as one read, and
+//!   [`ciplink_cip_new`], `ciplink_modbus_new`, [`ciplink_s7plus_new`] (Siemens S7-1500 / S7-1200),
+//!   `ciplink_s7_new` (classic S7comm) or [`ciplink_opcua_new`] (any OPC UA server) and freed with
+//!   [`ciplink_driver_free`]. Calls a driver kind does not support return [`CiplinkStatus::Unsupported`]. A handle
+//!   can be used from several threads at once: every driver but plain CIP queues every call for its session thread, which does all of the driver's I/O, sends the reads queued together as one read, and
 //!   reconnects in the background after a lost link (option `reconnect`).
 //! - Async reads and writes ([`ciplink_read_async`], [`ciplink_write_async`]) take a completion callback and give
 //!   a [`CiplinkRequest`] handle (poll, wait, free); [`ciplink_subscribe`] gives a [`CiplinkSubscription`];
@@ -117,6 +116,21 @@ enum Driver {
     S7Plus(Box<S7PlusDriver>),
     S7(Box<S7Driver>),
     OpcUa(Box<OpcUaDriver>),
+}
+
+impl Driver {
+    /// The driver as a session driver; the plain CIP driver has none (`what` is the call, for the error).
+    fn session(&self, what: &'static str) -> FfiResult<&dyn ciplink_core::Driver> {
+        Ok(match self {
+            Driver::Logix(d) => d.as_ref(),
+            Driver::Slc(d) => d,
+            Driver::Cip(_) => return Err(FfiError::Unsupported(what)),
+            Driver::Modbus(d) => d.as_ref(),
+            Driver::S7Plus(d) => d.as_ref(),
+            Driver::S7(d) => d.as_ref(),
+            Driver::OpcUa(d) => d.as_ref(),
+        })
+    }
 }
 
 /// A generic CIP message (like a Logix MSG instruction).
@@ -748,15 +762,7 @@ pub unsafe extern "C" fn ciplink_read(
     with_handle(handle, |h| {
         check_out(out_json)?;
         let names = arg_names(tags, count)?;
-        let results = match &h.driver {
-            Driver::Logix(d) => d.read(&names)?,
-            Driver::Slc(d) => d.read(&names)?,
-            Driver::Cip(_) => return Err(FfiError::Unsupported("read")),
-            Driver::Modbus(d) => d.read(&names)?,
-            Driver::S7Plus(d) => d.read(&names)?,
-            Driver::S7(d) => d.read(&names)?,
-            Driver::OpcUa(d) => d.read(&names)?,
-        };
+        let results = h.driver.session("read")?.read(&names)?;
         put_string(out_json, to_json(&results))
     })
 }
@@ -776,15 +782,7 @@ pub unsafe extern "C" fn ciplink_write(
         check_out(out_json)?;
         let (names, values) = write_items(items_json)?;
         let pairs: Vec<(&str, Value)> = names.iter().map(String::as_str).zip(values).collect();
-        let results = match &h.driver {
-            Driver::Logix(d) => d.write(&pairs)?,
-            Driver::Slc(d) => d.write(&pairs)?,
-            Driver::Cip(_) => return Err(FfiError::Unsupported("write")),
-            Driver::Modbus(d) => d.write(&pairs)?,
-            Driver::S7Plus(d) => d.write(&pairs)?,
-            Driver::S7(d) => d.write(&pairs)?,
-            Driver::OpcUa(d) => d.write(&pairs)?,
-        };
+        let results = h.driver.session("write")?.write(&pairs)?;
         put_string(out_json, to_json(&results))
     })
 }
