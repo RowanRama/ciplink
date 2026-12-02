@@ -15,7 +15,7 @@ macOS.
    [releases page](https://github.com/RowanRama/ciplink/releases), or build it from a checkout with
    `cargo build --release -p ciplink-ffi` (into `target/release`).
 2. Add the module: `go get github.com/RowanRama/ciplink/bindings/go` (its versions are the repository tags
-   `bindings/go/vX.Y.Z`; `go get ...@v0.3.7` takes the version without the prefix). Use the module and the C library
+   `bindings/go/vX.Y.Z`; `go get ...@vX.Y.Z` takes the version without the prefix). Use the module and the C library
    of the same release.
 3. Tell cgo where the library is, and make it loadable at run time:
 

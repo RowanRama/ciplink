@@ -14,11 +14,12 @@ look in Java.
 <dependency>
   <groupId>io.github.rowanrama</groupId>
   <artifactId>ciplink</artifactId>
-  <version>0.3.7</version>
+  <version>X.Y.Z</version>
 </dependency>
 ```
 
-Gradle: `implementation("io.github.rowanrama:ciplink:0.3.7")`. The jar carries the native library for Windows x64,
+Gradle: `implementation("io.github.rowanrama:ciplink:X.Y.Z")`, where X.Y.Z is a release's version (see
+[Releases](releases.md); Java is new after 0.3.7). The jar carries the native library for Windows x64,
 Linux x64 and arm64, and macOS (Apple Silicon and Intel), so there is nothing else to install.
 
 ```java

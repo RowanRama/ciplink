@@ -1,5 +1,5 @@
 site_name: ciplink
-site_description: Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C#, Java and Rust.
+site_description: Read and write PLC tags (Allen-Bradley over EtherNet/IP, Siemens S7, Modbus and OPC UA) from Python, C, C++, C#, Go, Java, Node.js and Rust.
 site_url: https://rowanrama.github.io/ciplink/
 repo_url: https://github.com/RowanRama/ciplink
 repo_name: RowanRama/ciplink

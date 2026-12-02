@@ -8,6 +8,9 @@ or a reconnect is in flight. The plain CIP driver has no session and no stats.
 The counters cost a few relaxed atomic adds per frame and no locks, so they are always on. `reset_stats()` zeroes them and forgets
 the last error and reconnect cause; the connection state and the queue stay as they are.
 
+The examples below are Python, Rust, C#, C++ and C. Go, Java and Node.js have the same counters: see
+[Go](go.md#diagnostics-and-logging), [Java](java.md#diagnostics-and-logging) and [Node.js](node.md#diagnostics).
+
 ## What each field means
 
 Frame counters count what went over the wire, one per request frame: a CIP encapsulation frame, a Modbus ADU, a classic S7

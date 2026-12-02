@@ -2,7 +2,7 @@
 
 # ciplink
 
-**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C#, Go, Java, Node.js or Rust.**
+**Read and write PLC tags (Allen-Bradley over EtherNet/IP, Siemens S7, Modbus and OPC UA) from Python, C, C++, C#, Go, Java, Node.js or Rust.**
 
 [![CI](https://github.com/RowanRama/ciplink/actions/workflows/ci.yml/badge.svg)](https://github.com/RowanRama/ciplink/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/ciplink?logo=python&logoColor=white&label=PyPI)](https://pypi.org/project/ciplink/)
@@ -30,10 +30,11 @@ flowchart LR
     PY[Python] -->|PyO3| CORE
     CPP[C / C++] -->|C ABI| CORE
     CS[C# / .NET] -->|P/Invoke| CORE
+    GO[Go] -->|cgo| CORE
     JV[Java] -->|JNA| CORE
     JS[Node.js] -->|napi-rs| CORE
     RS[Rust] --> CORE
-    CORE[[ciplink core<br/>Rust]] -->|EtherNet/IP| PLC[(Logix · Micro800<br/>SLC · MicroLogix)]
+    CORE[[ciplink core<br/>Rust]] -->|EtherNet/IP · S7 · Modbus · OPC UA| PLC[(Logix · SLC · Siemens S7<br/>Modbus · OPC UA servers)]
 ```
 
 ## Features
@@ -55,19 +56,24 @@ flowchart LR
 | 🐍 **Python 3.9+** | `pip install ciplink` |
 | 🦀 **Rust** | `cargo add ciplink` |
 | 🟣 **C# / .NET 8+** | `dotnet add package Ciplink` |
+| ☕ **Java 11+** | Maven `io.github.rowanrama:ciplink` (see [Java](https://rowanrama.github.io/ciplink/java/)) |
 | 🐹 **Go 1.21+** | `go get github.com/RowanRama/ciplink/bindings/go` (cgo, with the C library of a release; see [Go](https://rowanrama.github.io/ciplink/go/)) |
 | 🟢 **Node.js 18+** | `npm install ciplink` |
 | 🔴 **Node-RED 3+** | `npm install node-red-contrib-ciplink` in `~/.node-red`, or **Manage palette** |
 | ⚙️ **C / C++** | `ciplink.h`, `ciplink.hpp` and prebuilt libraries on the [releases page](https://github.com/RowanRama/ciplink/releases) |
 
-The Python wheels and the NuGet package already contain the compiled core, so you don't need a Rust toolchain.
+The Python wheels, the NuGet package, the Maven jar and the npm platform packages already contain the compiled
+core, so you don't need a Rust toolchain.
 
 ## Tag server
 
 `ciplink-server` owns the PLC connections of a site and serves tag values to web apps over a WebSocket, with a React
 client ([@ciplink/react](https://www.npmjs.com/package/@ciplink/react)): one connection and one poll loop per PLC,
 however many screens are open, with write permissions, limits, momentary buttons and an audit log set in a TOML
-config.
+config. The same values can also be served by an [OPC UA server](https://rowanrama.github.io/ciplink/server/#opc-ua) and
+published to an [MQTT broker](https://rowanrama.github.io/ciplink/server/#mqtt-and-sparkplug-b) (Sparkplug B or
+JSON), with Prometheus [`/metrics` and a `/status` page](https://rowanrama.github.io/ciplink/server/#diagnostics) for
+the PLC links.
 
 ```
 ciplink-server run --config tagserver.toml          # pip install ciplink, cargo install ciplink-server, or the releases page
@@ -101,15 +107,16 @@ with LogixDriver("192.0.2.10") as plc:
 <summary><b>Rust</b></summary>
 
 ```rust
+use ciplink::prelude::*;
 use ciplink::Value;
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 
 let plc = LogixDriver::new("192.0.2.10", LogixOptions::default())?;
 plc.open()?;
-for tag in plc.read(&["Counter", "Tank.Level"]) {
+for tag in plc.read(&["Counter", "Tank.Level"])? {
     println!("{} = {:?} {:?}", tag.tag, tag.value, tag.error);
 }
-plc.write(&[("Counter", Value::DInt(0))]);
+plc.write(&[("Counter", Value::DInt(0))])?;
 ```
 </details>
 
@@ -238,7 +245,8 @@ MIT. Built on [pycomm3](https://github.com/ottowayi/pycomm3) by Ian Ottoway and 
 
 ### Third-party licences
 
-The OPC UA client in the Python package, the C library (and so the C++ and C# bindings) and the Node.js addon
-includes [async-opcua](https://github.com/freeopcua/async-opcua), licensed under the
+The Python package, the C library (and so the C++, C#, Go and Java bindings), the Node.js addon and the
+`ciplink-server` tag server (crate and executable: its OPC UA server and the OPC UA client) include
+[async-opcua](https://github.com/freeopcua/async-opcua), licensed under the
 [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); its source is available from that repository and from
 [crates.io](https://crates.io/crates/async-opcua).

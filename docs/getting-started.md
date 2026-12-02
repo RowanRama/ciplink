@@ -7,6 +7,14 @@
 | Logix | ControlLogix, CompactLogix, GuardLogix, Micro800 | `LogixDriver` | `logix::driver::LogixDriver` | `LogixDriver` | `ciplink::Logix` | `ciplink_logix_new` |
 | SLC | SLC 500, MicroLogix | `SLCDriver` | `slc::driver::SlcDriver` | `SlcDriver` | `ciplink::Slc` | `ciplink_slc_new` |
 | CIP | any EtherNet/IP device: generic messages, identity, browsing | `CIPDriver` | `cip::CipDriver` | `CipDriver` | `ciplink::Cip` | `ciplink_cip_new` |
+| [Modbus](modbus.md) | Modbus TCP, RTU and RTU over TCP | `ModbusDriver` | `modbus::ModbusDriver` | `ModbusDriver` | `ciplink::Modbus` | `ciplink_modbus_new` |
+| [S7comm-plus](s7plus.md) | Siemens S7-1500, S7-1200 (symbolic, over TLS) | `S7PlusDriver` | `s7plus::S7PlusDriver` | `S7PlusDriver` | `ciplink::S7Plus` | `ciplink_s7plus_new` |
+| [S7](s7.md) | Siemens S7-300, S7-400, and S7-1200 / S7-1500 with PUT/GET (classic S7comm) | `S7Driver` | `s7::S7Driver` | `S7Driver` | `ciplink::S7` | `ciplink_s7_new` |
+| [OPC UA](opcua-client.md) | any OPC UA server | `OpcUaDriver` | `opcua::OpcUaDriver` (feature `opcua`) | `OpcUaDriver` | `ciplink::OpcUa` | `ciplink_opcua_new` |
+
+Java and Node.js use the C# class names (`LogixDriver`, `SlcDriver`, `CipDriver`, `ModbusDriver`, ...), and Go
+has `NewLogix`, `NewSLC`, `NewCIP`, `NewModbus`, `NewS7Plus`, `NewS7` and `NewOPCUA`: see [Go](go.md),
+[Java](java.md) and [Node.js](node.md).
 
 Which models and firmware have been run on real devices is on [Hardware compatibility](hardware.md).
 

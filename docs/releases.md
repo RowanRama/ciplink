@@ -79,6 +79,14 @@
   Logix, SLC, Modbus, S7comm-plus, classic S7 and OPC UA) and `ciplink::Cip` (connection size, socket timeout, generic and raw
   messages, module identity, browsing; `CipDriver`, Logix and SLC). The calls are the same, but existing Rust code
   must add `use ciplink::prelude::*;` to bring them into scope. Python, C, C++ and C# are unchanged.
+- :boom: other changes that can break existing code or deployments (each is described in its own entry below):
+  Rust `SessionOptions` has new public fields (`max_queue`, `request_deadline`, `hex_dump`), so a full struct
+  literal needs `..SessionOptions::default()`; Rust `packets::Reply::parse` and `parse_multi_service_reply` take
+  `impl Into<Cow<[u8]>>` (pass `&x[..]` for another byte container); Rust `packets::CONNECTION_MANAGER` is a `u16`;
+  the `ciplink_server::hub` module is gone (use `tagservice` and `ws`); `ciplink-server` refuses a config with an
+  unknown key or an empty token secret (remove the key, set a secret); `GET /health` answers 503 while any PLC is
+  down (point a check that wants 200 at `/stats`); S7comm-plus `data_types` keys are TIA names instead of type IDs
+  such as `0x91000005`, and a whole FB instance reads as a dict of its members.
 - :sparkles: C: `ciplink_abi_version()` and `#define CIPLINK_ABI_VERSION` (now 1) in `ciplink.h`. The number goes up
   by one with every breaking change of the C ABI; additions keep it. The C++ and C# wrappers check it on their first
   constructor and fail with `ciplink.dll ABI N, wrapper expects M` on a mismatch. C++ `ciplink::abi_version()`, C#
@@ -128,8 +136,8 @@
 - :boom: C: `ciplink_info`'s `status` is now `{"$bytes": "<hex>"}` like `ciplink_get_plc_info`'s (it was a list of
   the two bytes).
 - :sparkles: communication failures say what failed: a `CommKind` (`connect`, `refused`, `dns`, `timeout`, `lost`,
-  `not_connected`, `reconnecting`, `closed`, `tls`, `protocol`, `queue_full`, `deadline`, `internal`, `other`) on
-  Python `CommError.comm_kind`, `TagError.comm` and `ConnectionEvent.comm`, Rust `Error::Comm { kind, .. }` and
+  `not_connected`, `reconnecting`, `closed`, `tls`, `protocol`, `queue_full`, `deadline`, `cancelled`, `internal`,
+  `other`) on Python `CommError.comm_kind`, `TagError.comm` and `ConnectionEvent.comm`, Rust `Error::Comm { kind, .. }` and
   `TagError::comm`, the `comm` key of C tag errors and connection events, C++ `TagError::comm` and
   `ConnectionEvent::comm`, C# `Tag.CommKind` and `ConnectionEventArgs.CommKind`. Messages are unchanged. See
   [Errors](errors.md#communication-failure-kinds).
@@ -159,7 +167,7 @@
   `missing`, `missing_tags` and the driver's `session` stats, and `version`, `uptime_s` and `now_ms`. `/metrics` and
   `/status` take the `stats_token` like `/stats`, which now also accepts it as `?token=`.
   See [The tag server](server.md#diagnostics).
-- :sparkles: `stats()` and `reset_stats()` on every session driver (Logix, SLC, Modbus, S7comm-plus) in every
+- :sparkles: `stats()` and `reset_stats()` on every session driver (Logix, SLC, Modbus, S7comm-plus, classic S7, OPC UA) in every
   binding: requests and replies sent and received, errors, timeouts, rejected requests, reconnects and the last
   reconnect cause, the last error and its time, round trip last / mean / max per request frame, queue depth and the
   age of the oldest queued request, bytes, and Modbus CRC errors and bad frames. Never waits for I/O. Python
@@ -204,6 +212,10 @@
   (`tools/hw/*_readonly.py`, with `--soak` and `--watch`); they and `tools/hw/readonly_parity.py` write
   `target/hw/<date>_<product>/summary.json` and exit non-zero when a step fails or frames differ, and
   `tools/hw/append_result.py` adds a run to the page.
+- :white_check_mark: read-only hardware runners for classic S7 (`tools/hw/s7_readonly.py`: CPU info, PDU size,
+  reads) and OPC UA (`tools/hw/opcua_readonly.py`: build info, browse, reads), and `--soak` / `--watch` on the
+  Logix runner `readonly_parity.py` too (after its comparison, logging the tag table version, so a download
+  during the poll shows). See [Hardware compatibility](hardware.md#adding-a-run).
 - :bug: a successful Forward Open reply too short to hold the target connection ID now fails the open with a
   `ResponseError` instead of opening with a truncated ID.
 - :bug: a TCP connect that fails keeps the OS error: `Failed to open socket to host:port: <reason>` (refused,

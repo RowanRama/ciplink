@@ -48,7 +48,7 @@ flowchart LR
     <dependency>
       <groupId>io.github.rowanrama</groupId>
       <artifactId>ciplink</artifactId>
-      <version>0.3.7</version>
+      <version>X.Y.Z</version>
     </dependency>
     ```
 
@@ -225,7 +225,7 @@ that tag's result rather than thrown, so one bad tag never fails a whole batch.
 | **Tag discovery** | the tag list and UDT definitions are uploaded on connect, or loaded on first use with `lazy_tags`; a tag cache file makes restarts near-instant |
 | **Online-edit safe** | tags are addressed by instance ID and checked against the controller's tag-table version, so an online edit never silently returns the wrong tag |
 | **Hardware evidence** | which models and firmware have been run on real devices, and what has only run against the simulator: [Hardware compatibility](hardware.md) |
-| **Extras** | [tag descriptions](descriptions.md), PLC clock, [device discovery and RSWho-style browsing](browsing.md), [controller-side trends](trends.md), a [tag server](server.md) for web apps, an opt-in [adapter](adapter.md) role, and a [simulated controller](simulator.md) for tests |
+| **Extras** | [tag descriptions](descriptions.md), PLC clock, [device discovery and RSWho-style browsing](browsing.md), [controller-side trends](trends.md), a [tag server](server.md) for web apps that also serves [OPC UA](server.md#opc-ua) and publishes to [MQTT (Sparkplug B or JSON)](server.md#mqtt-and-sparkplug-b), with [`/metrics` and `/status`](server.md#diagnostics), an opt-in [adapter](adapter.md) role, and a [simulated controller](simulator.md) for tests |
 
 The C, C++, C#, Go and Java examples in this wiki are fragments: put them inside `main` (C, C++, Go, Java, with a
 `ctx context.Context` for Go) or a top-level program (C#). Rust examples run inside a function that returns `ciplink::Result<()>` or
@@ -241,7 +241,8 @@ The C, C++, C#, Go and Java examples in this wiki are fragments: put them inside
 
 ## Third-party licences
 
-ciplink is MIT licensed. The OPC UA client in the Python package, the C library (and so the C++, C#, Go and Java
-bindings) and the Node.js addon includes [async-opcua](https://github.com/freeopcua/async-opcua), licensed under the
+ciplink is MIT licensed. The Python package, the C library (and so the C++, C#, Go and Java bindings), the
+Node.js addon and the `ciplink-server` tag server (crate and executable: its OPC UA server and the OPC UA client)
+include [async-opcua](https://github.com/freeopcua/async-opcua), licensed under the
 [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); its source is available from that repository and from
 [crates.io](https://crates.io/crates/async-opcua).

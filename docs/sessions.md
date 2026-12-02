@@ -54,10 +54,10 @@ flooded or whose callers would rather fail than wait:
   (a write that times out this way never reaches the controller). Once sent, a request is bounded by the socket
   timeout instead. Subscription polls have no deadline.
 
-| Python | C, C++ (options JSON) | C# | Rust (`SessionOptions`) |
-|---|---|---|---|
-| `max_queue=100` | `"max_queue": 100` | `MaxQueue = 100` | `max_queue: Some(100)` |
-| `request_deadline=2.0` | `"request_deadline": 2.0` | `RequestDeadline = TimeSpan.FromSeconds(2)` | `request_deadline: Some(Duration::from_secs(2))` |
+| Python | C, C++ (options JSON) | C# | Rust (`SessionOptions`) | Go (`SessionOptions`) | Java (options builder) | Node.js |
+|---|---|---|---|---|---|---|
+| `max_queue=100` | `"max_queue": 100` | `MaxQueue = 100` | `max_queue: Some(100)` | `MaxQueue: 100` | `.maxQueue(100)` | `maxQueue: 100` |
+| `request_deadline=2.0` | `"request_deadline": 2.0` | `RequestDeadline = TimeSpan.FromSeconds(2)` | `request_deadline: Some(Duration::from_secs(2))` | `RequestDeadline: 2 * time.Second` | `.requestDeadline(Duration.ofSeconds(2))` | `requestDeadline: 2000` (ms) |
 
 Every driver with a session takes them: Logix, SLC, Modbus, classic S7, S7comm-plus and OPC UA.
 
@@ -71,6 +71,8 @@ driver:
 | Logix, SLC, `CIPDriver` | 5 s | in all | waits forever |
 | Modbus | 1 s | in all | not allowed |
 | S7comm-plus | 10 s | per read (between pieces) | waits forever |
+| classic S7 | 5 s | per read | not allowed |
+| OPC UA | `timeout` 10 s (no `socket_timeout`) | in all, per service call | not allowed |
 
 **In all** counts from when the driver starts waiting for the reply, however many pieces it arrives in: a reply
 that trickles in slower than that times out like a missing one. S7comm-plus counts **per read** instead, since a
@@ -79,8 +81,10 @@ timeout. A call that takes several requests (a tag list upload, a fragmented or 
 request its own timeout; to bound how long a call may wait in the queue before it is sent, see `request_deadline`
 above.
 
-On Logix, SLC, Modbus and S7comm-plus a timeout fails the request with a connection error (kind `timeout`), counts
-in `stats().timeouts` and drops the link: the session reconnects. Modbus RTU keeps the link and fails only that
+On Logix, SLC, Modbus, classic S7 and S7comm-plus a timeout fails the request with a connection error (kind
+`timeout`), counts in `stats().timeouts` and drops the link: the session reconnects. On OPC UA a timeout fails
+only that call (kind `timeout`, counted in `stats().timeouts`); the link stays, since the OPC UA library keeps
+the secure channel and reconnects it itself. Modbus RTU keeps the link and fails only that
 request's tags (see [Modbus](modbus.md)). `CIPDriver` has no session: a timeout returns the connection error and
 closes the connection, with no stats and no reconnect.
 
@@ -120,6 +124,10 @@ Every callback of a driver (subscription changes, connection events, completion 
 own callback thread: one at a time, in order, never on the thread that does the I/O and never on the thread that
 made the call. A callback may call the driver, blocking calls included, and may close it. Keep callbacks short:
 the driver's other callbacks wait for them. An error raised by a callback is reported and dropped.
+
+The examples below are Python, Rust, C#, C++ and C. Go, Java and Node.js have the same sessions:
+see [Go](go.md#subscriptions-and-connection-events), [Java](java.md#async-calls-and-subscriptions) and
+[Node.js](node.md#subscriptions).
 
 === "Python"
 
@@ -185,7 +193,7 @@ the driver's other callbacks wait for them. An error raised by a callback is rep
     ```
 
     The session types are in `ciplink::session`; the methods above are the `ciplink::Driver` trait's, so
-    `SlcDriver`, `ModbusDriver` and `S7PlusDriver` have them too. `with_connector` builds a
+    `SlcDriver`, `ModbusDriver`, `S7PlusDriver`, `S7Driver` and `OpcUaDriver` have them too. `with_connector` builds a
     driver without reconnect or keep-alive (`SessionOptions::off()`). The crate has no async runtime dependency:
     a `Handle` is a plain `Future` that stores its waker.
 

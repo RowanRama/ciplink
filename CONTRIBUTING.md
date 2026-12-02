@@ -187,7 +187,11 @@ Do not change the reference driver to make a test pass: it records the behaviour
 `cargo test --workspace` on Linux, Windows (MSVC) and macOS; the Python suites against a `maturin develop` build on
 Python 3.9 and 3.13 (Linux and Windows, and 3.13 on macOS); the C++ suite with g++ on Linux (also under
 AddressSanitizer and UBSan, `SANITIZE=1`) and with MSVC through CMake on Windows; `dotnet test` on Linux and
-Windows; and `go vet` and `go test` of the Go binding at its `go.mod` minimum on Linux (with `-race`) and Windows.  Every job runs against `ciplink-sim`.  It also checks what must not drift:
+Windows; `go vet` and `go test` of the Go binding at its `go.mod` minimum on Linux (with `-race`) and Windows; the Java
+binding's `mvn verify` with the release profile (tests and javadoc) on Linux and Windows; the Node.js binding
+(clippy of the addon, build, type check and `npm test`) on Node 24 (Linux and Windows) and Node 18 (Linux); the
+Node-RED nodes on Node-RED 5 with Node 24 and Node-RED 3 with Node 18; and the wiki with `mkdocs build --strict`.
+Every suite runs against `ciplink-sim`.  It also checks what must not drift:
 
 - `msrv`: `cargo check` with the `rust-version` of `Cargo.toml` (1.88).
 - `generated`: `tools/reference/ciplink_ref` is still the `ciplink` package of the `v0.2.0` tag
@@ -222,9 +226,11 @@ Each publishing job waits for every wheel to build and pass its tests.  To relea
    `bindings/dotnet/Ciplink/Ciplink.csproj`, `<version>` in `bindings/java/pom.xml` and `version` in
    `bindings/node/package.json` and `bindings/node-red/package.json` (the first job stops the release if they differ
    from the tag), run
-   `cargo check` so `Cargo.lock` follows, and add the release notes to `docs/releases.md`.
+   `cargo check` so `Cargo.lock` follows, and add the release notes to `docs/releases.md`. Install snippets show
+   `X.Y.Z` (`docs/java.md`, `docs/index.md`, `docs/go.md`, `bindings/java/README.md`), so they need no change.
 3. Commit, then tag and push: `git tag v0.3.0 && git push origin v0.3.0`.
-4. Approve the `pypi`, `crates`, `nuget` and `npm` deployments if those environments require reviewers.
+4. Approve the `pypi`, `crates`, `nuget`, `go`, `maven-central` and `npm` deployments if those environments
+   require reviewers.
 
 One-time setup: create the environments `pypi`, `crates` and `nuget` on the repository, then add a trusted
 publisher for this repository, workflow `release.yml`, on each registry: PyPI (environment `pypi`), crates.io

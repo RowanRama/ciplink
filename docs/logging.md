@@ -4,6 +4,9 @@ The driver core logs connections, sessions, Forward Opens, tag list uploads and 
 most verbose level the bytes of every packet sent and received. A verbose log is the most useful thing to attach to
 a bug report.
 
+The examples below are Python, Rust, C#, C++ and C. For Go, Java and Node.js see
+[Go](go.md#diagnostics-and-logging), [Java](java.md#diagnostics-and-logging) and [Node.js](node.md#diagnostics).
+
 === "Python"
 
     The records go to Python's standard `logging`, under the same logger names as the Python driver's
