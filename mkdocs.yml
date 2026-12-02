@@ -60,6 +60,7 @@ nav:
       - Python API: api-python.md
       - Other languages: api.md
       - Node.js: node.md
+      - Node-RED: node-red.md
       - CIP reference: cip-reference.md
       - Hardware compatibility: hardware.md
   - Releases: releases.md
