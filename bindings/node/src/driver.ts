@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { type CommKind, call, sync } from './errors'
+import { type CommKind, call, convertError, sync } from './errors'
 import native, { type CancelToken, type Changes as NativeChanges, type NativeDriver, type Tag, type TagValue } from './native'
 
 export type { Tag, TagError, TagValue } from './native'
@@ -194,7 +194,10 @@ export abstract class Driver extends EventEmitter {
     this.path = path
     this.native = sync(() => new native.NativeDriver(kind, path, toNative(options)))
     if (kind !== 'cip') {
-      this.native.onConnection((e) => this.emit('connection', connectionEvent(e)))
+      // weak: the native callback holds its function strongly, and a strong `this` in it would keep the driver
+      // (and its native session, which holds the callback) alive forever
+      const self = new WeakRef(this)
+      this.native.onConnection((e) => self.deref()?.emit('connection', connectionEvent(e)))
     }
   }
 
@@ -326,8 +329,10 @@ export abstract class Driver extends EventEmitter {
 }
 
 /**
- * A running subscription, from {@link Driver.subscribe}. Events: `changes` ({@link Changes}) and `end` (once, when
- * it was closed or its driver closed). Also an async iterator of the same batches:
+ * A running subscription, from {@link Driver.subscribe}. Events: `changes` ({@link Changes}), `error` (the subscribe
+ * itself failed, such as an OPC UA server refusing the subscription; `end` follows) and `end` (once, when it was
+ * closed or its driver closed). The subscribe runs off the JavaScript thread, so its failure arrives as that event,
+ * not as an exception. Also an async iterator of the same batches, whose next step rejects with such an error:
  *
  * ```ts
  * for await (const changes of plc.subscribe(['Speed', 'Count'], { interval: 100 })) { ... }
@@ -352,10 +357,15 @@ export class Subscription extends EventEmitter implements AsyncIterable<Changes>
     )
   }
 
-  private deliver(c: NativeChanges | null): void {
+  private deliver(c: NativeChanges | string | null): void {
     if (c === null) {
       this.ended = true
       this.emit('end')
+      return
+    }
+    if (typeof c === 'string') {
+      // the subscribe failed (it runs off the JavaScript thread); `end` follows
+      this.emit('error', convertError(new Error(c)))
       return
     }
     this.emit('changes', { time: new Date(c.time), results: c.results, dropped: c.dropped })
@@ -371,8 +381,9 @@ export class Subscription extends EventEmitter implements AsyncIterable<Changes>
     this.handle.close()
   }
 
-  /** Adds a listener: `changes` with each batch, `end` once it ended. */
+  /** Adds a listener: `changes` with each batch, `error` if the subscribe failed, `end` once it ended. */
   on(event: 'changes', listener: (changes: Changes) => void): this
+  on(event: 'error', listener: (error: Error) => void): this
   on(event: 'end', listener: () => void): this
   on(event: string | symbol, listener: (...args: any[]) => void): this {
     return super.on(event, listener)
@@ -380,6 +391,7 @@ export class Subscription extends EventEmitter implements AsyncIterable<Changes>
 
   /** Adds a one-time listener. */
   once(event: 'changes', listener: (changes: Changes) => void): this
+  once(event: 'error', listener: (error: Error) => void): this
   once(event: 'end', listener: () => void): this
   once(event: string | symbol, listener: (...args: any[]) => void): this {
     return super.once(event, listener)
@@ -388,37 +400,53 @@ export class Subscription extends EventEmitter implements AsyncIterable<Changes>
   /** The batches from now on, until the subscription ends; leaving the loop early closes it. */
   [Symbol.asyncIterator](): AsyncIterator<Changes> {
     const queue: Changes[] = []
-    let waiting: ((r: IteratorResult<Changes>) => void) | null = null
+    let waiting: { resolve: (r: IteratorResult<Changes>) => void; reject: (e: unknown) => void } | null = null
+    let failed: unknown = null
     let done = this.ended
     const onChanges = (c: Changes) => {
       if (waiting) {
-        waiting({ value: c, done: false })
+        waiting.resolve({ value: c, done: false })
         waiting = null
       } else {
         queue.push(c)
+      }
+    }
+    const onError = (e: unknown) => {
+      if (waiting) {
+        waiting.reject(e)
+        waiting = null
+      } else {
+        failed = e
       }
     }
     const onEnd = () => {
       done = true
       detach()
       if (waiting) {
-        waiting({ value: undefined, done: true })
+        waiting.resolve({ value: undefined, done: true })
         waiting = null
       }
     }
     const detach = () => {
       this.off('changes', onChanges)
+      this.off('error', onError)
       this.off('end', onEnd)
     }
     this.on('changes', onChanges)
+    this.on('error', onError)
     this.on('end', onEnd)
     return {
       next: () => {
         const c = queue.shift()
         if (c) return Promise.resolve({ value: c, done: false })
+        if (failed !== null) {
+          const e = failed
+          failed = null
+          return Promise.reject(e)
+        }
         if (done) return Promise.resolve({ value: undefined, done: true })
-        return new Promise((resolve) => {
-          waiting = resolve
+        return new Promise((resolve, reject) => {
+          waiting = { resolve, reject }
         })
       },
       return: () => {

@@ -5,11 +5,14 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { repo, startSim, waitFor } from './sim.mjs'
 
 const require = createRequire(import.meta.url)
 const ciplink = require('../dist/index.js')
-const { CipDriver, CiplinkError, LogixDriver, LogLevel, SlcDriver, checkAbi, setLogCallback } = ciplink
+const { CipDriver, CiplinkError, LogixDriver, LogLevel, SlcDriver, setLogCallback } = ciplink
+const { WRAPPER_ABI_VERSION, checkAbi } = require('../dist/native.js')
 
 let logix
 let slc
@@ -178,7 +181,8 @@ describe('values', () => {
     assert.equal(await plc.checkTagTable(), false)
     assert.equal((await plc.getTagDescription('dint1')).tag, 'dint1.@Description')
     assert.equal((await plc.getTagDescriptions(['dint1', 'int1'])).length, 2)
-    assert.ok(await plc.authenticateMetadata())
+    const auth = await plc.authenticateMetadata()
+    assert.deepEqual([auth.ok, auth.value], [true, true])
     await plc.close()
   })
 
@@ -243,16 +247,34 @@ describe('values', () => {
   })
 
   test('the addon has the wrapper ABI and a mismatch says so', () => {
-    assert.equal(ciplink.WRAPPER_ABI_VERSION, 1)
+    assert.equal(WRAPPER_ABI_VERSION, 2)
     assert.throws(
-      () => checkAbi(2, 1),
-      (e) => e.kind === 'unsupported' && e.message.includes('ABI version 2'),
+      () => checkAbi(3, 2),
+      (e) => e.kind === 'unsupported' && e.message.includes('ABI version 3'),
     )
     assert.match(ciplink.version(), /^\d+\.\d+\.\d+/)
   })
 })
 
 describe('session', () => {
+  test('a dropped driver is garbage-collected, connection listener and all', async () => {
+    setFlagsFromString('--expose-gc')
+    const gc = runInNewContext('gc')
+    let finalized = 0
+    const registry = new FinalizationRegistry(() => finalized++)
+    ;(() => {
+      for (let i = 0; i < 10; i++) {
+        const plc = new LogixDriver(logix.address)
+        plc.on('connection', () => {})
+        registry.register(plc, i)
+      }
+    })()
+    await waitFor(() => {
+      gc()
+      return finalized === 10
+    }, 'the drivers to be collected')
+  })
+
   test('reads return promises at once and concurrent reads are packed', async () => {
     const plc = await openPlc()
     await plc.write({ uint1: 11, usint1: 22 })

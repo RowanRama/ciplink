@@ -295,8 +295,10 @@ jobs:
         run: |
           npx napi create-npm-dirs
           npx napi artifacts --output-dir artifacts
+          cp ../../LICENSE .
           for p in win32-x64-msvc linux-x64-gnu linux-arm64-gnu darwin-arm64; do
             test -f "npm/$p/ciplink.$p.node" || { echo "missing npm/$p/ciplink.$p.node"; exit 1; }
+            cp ../../LICENSE "npm/$p/"
           done
           npm pack --dry-run
       - name: No NPM_TOKEN secret, nothing published

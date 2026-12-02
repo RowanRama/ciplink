@@ -75,7 +75,29 @@ test('promises and subscriptions (monitored items)', async () => {
   await sim.command({ cmd: 'set', name: 'Line1.Speed', value: 3.5 })
   await waitFor(() => seen.includes(3.5), 'the change')
   sub.close()
+  await waitFor(() => sub.closed, 'the subscription to end')
   assert.equal(ua.connectionState, 'connected')
   assert.ok(ua.stats().requests > 0)
+  await ua.close()
+})
+
+test('a subscription closed, or its driver closed, before it was made still ends', async () => {
+  const ua = new OpcUaDriver(url)
+  await ua.open()
+  const closed = ua.subscribe(node('Line1.Speed'), { interval: 50 })
+  closed.close()
+  await waitFor(() => closed.closed, 'the closed subscription to end')
+
+  const sub = ua.subscribe(node('Line1.Speed'), { interval: 50 })
+  await ua.close()
+  await waitFor(() => sub.closed, 'the subscription to end with its driver')
+  await ua.open()
+  const live = ua.subscribe(node('Line1.Speed'), { interval: 50 })
+  const seen = []
+  live.on('changes', (c) => seen.push(c))
+  await waitFor(() => seen.length >= 1, 'a new subscription on the reopened driver')
+  assert.equal(sub.closed, true) // a subscription ended by the close does not come back
+  live.close()
+  await waitFor(() => live.closed, 'the new subscription to end')
   await ua.close()
 })

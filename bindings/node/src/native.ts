@@ -6,7 +6,7 @@ import { CiplinkError } from './errors'
 import native = require('../native/index.js')
 
 /** The ABI version of the addon this JavaScript was written for (`ABI_VERSION` in crates/ciplink-node). */
-export const WRAPPER_ABI_VERSION = 1
+export const WRAPPER_ABI_VERSION = 2
 
 /** Throws the mismatch error unless `addon` is `expected`. */
 export function checkAbi(addon: number, expected: number): void {

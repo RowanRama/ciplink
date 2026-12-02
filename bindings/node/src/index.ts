@@ -53,4 +53,3 @@ export {
   type TrendPen,
   type TrendSample,
 } from './extras'
-export { WRAPPER_ABI_VERSION, checkAbi } from './native'

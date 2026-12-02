@@ -22,7 +22,10 @@ Every call that waits returns a promise and never blocks the event loop; drivers
 (`connection` events), subscriptions are events and async iterators, `read` and `write` take an `AbortSignal`, and
 failed calls reject with `CiplinkError` (`kind`, `commKind`). 64-bit integers are `bigint`, raw bytes `Buffer`.
 
-Documentation: <https://rowanrama.github.io/ciplink/node/>. License: MIT.
+Documentation: <https://rowanrama.github.io/ciplink/node/>. License: MIT. The prebuilt addon includes
+[async-opcua](https://github.com/freeopcua/async-opcua) (its OPC UA client and server), licensed under the
+[Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); its source is available from that repository and from
+[crates.io](https://crates.io/crates/async-opcua).
 
 ## Building from source
 

@@ -161,6 +161,11 @@ for await (const changes of plc.subscribe('Speed', { interval: 100 })) {
 
 An open subscription keeps the process alive, like a timer.
 
+`subscribe` returns at once and makes the subscription off the JavaScript thread (OPC UA creates it on the server,
+a round trip). If that fails, the subscription emits `error` with the `CiplinkError` and then `end`; in a
+`for await` loop the next step throws it. Invalid arguments and a driver kind without subscriptions still throw from
+`subscribe` itself.
+
 ## Connection events and reconnect
 
 After an open link is lost the driver reconnects in the background (`reconnect`, `reconnectMin`, `reconnectMax`).
