@@ -1052,10 +1052,10 @@ void ciplink_subscription_free(struct CiplinkSubscription *subscription);
 // `callback`. Once this returns the old callback is not running and will not be called again (unless this is
 // called from the callback thread), so its `user` can be freed. Unsupported for a plain CIP driver.
 //
-// A Logix, SLC or Modbus driver reconnects by itself after an open link is lost (option `reconnect`, default
-// true): the events are `disconnected`, then `reconnecting` before each attempt (100 ms, then doubling up to
-// 10 s), then `connected`. [`ciplink_close`] stops it. Neither [`ciplink_close`] nor a failed [`ciplink_open`]
-// sends an event.
+// A Logix, SLC, Modbus, S7comm-plus, classic S7 or OPC UA driver reconnects by itself after an open link is lost
+// (option `reconnect`, default true): the events are `disconnected`, then `reconnecting` before each attempt
+// (100 ms, then doubling up to 10 s), then `connected`. [`ciplink_close`] stops it. Neither [`ciplink_close`] nor
+// a failed [`ciplink_open`] sends an event.
 //
 // # Safety
 // `handle` is NULL or a live handle; `callback` does not unwind and `user` is whatever it expects, usable from

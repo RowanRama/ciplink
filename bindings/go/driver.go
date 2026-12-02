@@ -85,13 +85,11 @@ func (d *Driver) use(f func(h *C.CiplinkDriver) error) error {
 	return f(d.h)
 }
 
-// call runs a C call on the handle and turns a failed status into an *Error with the handle's last message.
+// call runs a C call on the handle and turns a failed status into an *Error with this thread's last message (the
+// handle's message could be another goroutine's failure on the same driver).
 func (d *Driver) call(f func(h *C.CiplinkDriver) C.enum_CiplinkStatus) error {
 	return d.use(func(h *C.CiplinkDriver) error {
-		if st := f(h); st != C.CIPLINK_STATUS_OK {
-			return newError(Status(st), takeString(C.ciplink_last_error(h)))
-		}
-		return nil
+		return callThread(func() C.enum_CiplinkStatus { return f(h) })
 	})
 }
 

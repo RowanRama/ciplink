@@ -116,6 +116,32 @@ func TestCancellingAQueuedRequestTakesItBack(t *testing.T) {
 	}
 }
 
+// Failed calls on one driver from several goroutines each get their own message.
+func TestConcurrentFailuresKeepTheirOwnMessage(t *testing.T) {
+	plc := openLogix(t, LogixOptions{})
+	ctx := testCtx(t)
+	var wg sync.WaitGroup
+	errs := make(chan string, 2)
+	check := func(fail func() error, want string) {
+		defer wg.Done()
+		for i := 0; i < 2000; i++ {
+			var e *Error
+			if !errors.As(fail(), &e) || !strings.Contains(e.Message, want) {
+				errs <- fmt.Sprintf("wanted a message with %q, got %v", want, e)
+				return
+			}
+		}
+	}
+	wg.Add(2)
+	go check(func() error { return plc.SetSocketTimeout(0) }, "socket_timeout")
+	go check(func() error { _, err := plc.Read(ctx, string([]byte{0xff})); return err }, "UTF-8")
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+}
+
 func TestABIVersionMatchesTheLibrary(t *testing.T) {
 	equal(t, LibraryABIVersion(), uint32(ABIVersion))
 	ok(t, checkABI())
@@ -382,7 +408,8 @@ func TestDisconnectWithPendingWorkFailsTheQueuedRequests(t *testing.T) {
 	s := logixSim(t)
 	plc := openLogix(t, LogixOptions{})
 	ctx := testCtx(t)
-	s.withFault(t, `{"delay_ms": 300}`, func() {
+	// a long hold, so queueing both requests fits in it (Disconnect lets the read in flight finish)
+	s.withFault(t, `{"delay_ms": 2000}`, func() {
 		before := s.requests(t)
 		inFlight := goRead(ctx, plc.Driver, "uint1")
 		eventually(t, "the read to reach the simulator", func() bool { return s.requests(t) > before })
