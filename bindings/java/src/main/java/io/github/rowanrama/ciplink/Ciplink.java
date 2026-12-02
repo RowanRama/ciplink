@@ -89,9 +89,10 @@ public final class Ciplink {
         if (abiChecked) {
             return;
         }
+        CiplinkLib lib = CiplinkLib.LIB; // a library that cannot be loaded fails here, with JNA's search report
         int library;
         try {
-            library = abiVersion();
+            library = lib.ciplink_abi_version();
         } catch (UnsatisfiedLinkError e) {
             library = 0; // built before the ABI version existed
         }

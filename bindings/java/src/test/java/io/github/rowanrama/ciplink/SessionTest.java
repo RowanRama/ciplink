@@ -585,7 +585,8 @@ class SessionTest {
     void disconnectWithPendingWorkFailsTheQueuedRequests() throws Exception {
         try (LogixDriver plc = openPlc()) {
             Subscription[] sub = {null};
-            withDelay(300, () -> {
+            // a long hold, so subscribing and queueing fit in it (disconnect lets the read in flight finish)
+            withDelay(2000, () -> {
                 long before = sim.requests();
                 CompletableFuture<List<Tag>> inFlight = plc.readAsync("uint1");
                 // only a request the simulator has received is in flight; until then disconnect may fail it as queued
