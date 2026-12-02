@@ -1071,6 +1071,35 @@ async fn writes_past_max_writes_per_session_are_busy_but_releases_go_out() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn releases_of_buttons_not_pressed_count_as_writes() {
+    let mut config = config();
+    config["server"]["max_writes_per_session"] = json!(2);
+    let mut h = hub_with(config, TempDir::new());
+    let (id, outbox) = h.session("op");
+    // nothing runs the queued writes until pump
+    for n in 1..=3 {
+        let release = json!({"op": "momentary", "id": n, "tag": "StartPB", "action": "release"});
+        h.handle((id, &outbox), &release);
+    }
+    while let Ok(msg) = h.rx.try_recv() {
+        h.hub.dispatch(msg);
+    }
+    let acks = control(&outbox);
+    assert_eq!(acks.len(), 1);
+    assert_eq!(
+        (&acks[0]["id"], &acks[0]["kind"]),
+        (&json!(3), &json!("busy"))
+    );
+    assert!(h.hub.owed.is_empty()); // refused before it was queued: not owed
+    h.pump();
+    let ok: Vec<Json> = control(&outbox)
+        .iter()
+        .map(|a| json!([a["id"], a["ok"]]))
+        .collect();
+    assert_eq!(ok, [json!([1, true]), json!([2, true])]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_changed_value_is_serialized_once_for_every_session() {
     let mut h = hub();
     let (a, ao) = h.session("op");

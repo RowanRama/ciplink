@@ -726,7 +726,8 @@ impl TagService {
             None => {
                 let page = page.ok_or("a subscription needs names or a page")?;
                 follow = Some(page.to_owned());
-                for qname in self.pages.of(page) {
+                let max = self.shared.config.max_tags_per_sub;
+                for qname in self.pages.of(page).into_iter().take(max) {
                     tags.insert(self.client_name(&qname), self.resolved(&qname));
                 }
             }
@@ -920,7 +921,10 @@ impl TagService {
             return;
         }
         qnames.sort_by(|a, b| (&a.plc, &a.tag).cmp(&(&b.plc, &b.tag)));
-        if !self.pages.learn(page, qnames) {
+        if !self
+            .pages
+            .learn(page, qnames, self.shared.config.max_tags_per_sub)
+        {
             return;
         }
         if self.pages.saved() && !self.pages.save_scheduled {
@@ -1012,8 +1016,19 @@ impl TagService {
             Some(error) => (None, Json::Null, Err(self.reject(error, BAD_REQUEST))),
             None => self.check_write(token, name, value, momentary.is_some()),
         };
-        // a release always goes out; other writes wait their turn behind the client's queued ones
-        let release = momentary.is_some_and(Momentary::is_release);
+        // a release the server owes always goes out (the watchdog's, a departed client's, one owed since it failed,
+        // the client's own of a button it pressed); other writes wait their turn behind the client's queued ones
+        let release = match momentary {
+            None | Some(Momentary::Press) => false,
+            Some(Momentary::Release) => qname.as_ref().is_some_and(|q| {
+                self.owed.contains_key(q)
+                    || self
+                        .clients
+                        .get(&id)
+                        .is_some_and(|c| c.pressed.contains_key(q))
+            }),
+            Some(Momentary::Timeout | Momentary::Disconnect) => true,
+        };
         let max = self.shared.config.max_writes_per_session;
         if checked.is_ok() && !release && self.clients.get(&id).is_some_and(|c| c.writes >= max) {
             checked = Err(self.reject("too many writes queued", WriteErrorKind::Busy));
@@ -1026,9 +1041,13 @@ impl TagService {
             .as_ref()
             .map_or_else(|| name.to_owned(), QName::to_string);
         let audit = self.audit.sender().map(|tx| {
-            let line = json!({
-                "time": "", "token": token.name, "tag": tag, "old": old, "value": value,
-            });
+            let line = if queued {
+                json!({"time": "", "token": token.name, "tag": tag, "old": old, "value": value})
+            } else {
+                // refused: shortened, so a client cannot fill the disk through the audit log
+                let tag = clip(&Json::String(tag.clone()));
+                json!({"time": "", "token": token.name, "tag": tag, "old": old, "value": clip(value)})
+            };
             (tx, line)
         });
         let tx = self.tx.clone();
@@ -1159,8 +1178,8 @@ impl TagService {
         if let Some(m) = momentary.filter(|m| m.is_release())
             && let Some(qname) = qname
         {
-            // a release the PLC never got is sent again
-            if result.ok || result.kind.is_some_and(WriteErrorKind::is_final) {
+            // a release the PLC never got is sent again (not one refused before it was queued)
+            if !queued || result.ok || result.kind.is_some_and(WriteErrorKind::is_final) {
                 self.owed.remove(&qname);
             } else {
                 let connected = self
@@ -1187,21 +1206,22 @@ impl TagService {
         {
             return;
         }
-        let Some((token, client, name, momentary)) = self.owed.remove(qname) else {
+        let Some((token, client, name, momentary)) = self.owed.get(qname).cloned() else {
             return;
         };
-        if self.clients.values().any(|c| c.pressed.contains_key(qname)) {
-            return;
+        if !self.clients.values().any(|c| c.pressed.contains_key(qname)) {
+            // still owed while it is submitted, so it skips max_writes_per_session
+            self.submit(
+                &token,
+                client,
+                None,
+                &name,
+                &json!(false),
+                Some(momentary),
+                None,
+            );
         }
-        self.submit(
-            &token,
-            client,
-            None,
-            &name,
-            &json!(false),
-            Some(momentary),
-            None,
-        );
+        self.owed.remove(qname);
     }
 
     /// Refreshes the watchdog of a pressed button; ignored if it is not pressed.
@@ -1269,6 +1289,21 @@ impl TagService {
     }
 }
 
+/// How much of a refused write's tag and value the audit log keeps.
+const AUDIT_CLIP: usize = 256;
+
+/// The value, or past [`AUDIT_CLIP`] bytes of JSON its first ones as a string ending in `...`.
+fn clip(value: &Json) -> Json {
+    let text = match value {
+        Json::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    match text.char_indices().nth(AUDIT_CLIP) {
+        Some((end, _)) if text.len() > AUDIT_CLIP => json!(format!("{}...", &text[..end])),
+        _ => value.clone(),
+    }
+}
+
 #[cfg(test)]
 #[path = "tagservice_tests.rs"]
 mod tagservice_tests;
@@ -1285,6 +1320,15 @@ mod tests {
         assert!(!in_range(&json!({"a": [1, 20]}), None, Some(10.0)));
         assert!(in_range(&json!(true), Some(5.0), None));
         assert!(in_range(&json!("x"), Some(5.0), None));
+    }
+
+    #[test]
+    fn clipped_audit_values() {
+        assert_eq!(clip(&json!([1, 2])), json!([1, 2]));
+        let long = "x".repeat(1000);
+        assert_eq!(clip(&json!(long)), json!(format!("{}...", &long[..AUDIT_CLIP])));
+        let list = json!(vec![1; 1000]);
+        assert!(clip(&list).as_str().unwrap().ends_with("1,1..."));
     }
 
     #[test]

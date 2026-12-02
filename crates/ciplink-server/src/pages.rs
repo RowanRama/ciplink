@@ -6,6 +6,13 @@ use std::path::{Path, PathBuf};
 
 use crate::tagpath::QName;
 
+/// Pages learned at most; a new page past it learns nothing.
+pub const MAX_PAGES: usize = 1000;
+/// Longest page path learned (bytes).
+pub const MAX_PAGE_LEN: usize = 256;
+/// Tag names learned at most over all pages; past it pages learn nothing new.
+pub const MAX_LEARNED: usize = 100_000;
+
 /// page path -> qualified tag names (`plc/tag`, as the file has them).
 type Learned = BTreeMap<String, BTreeSet<String>>;
 
@@ -45,12 +52,31 @@ impl Pages {
             .unwrap_or_default()
     }
 
-    /// Adds names to a page; true if any was new.
-    pub fn learn<'a>(&mut self, page: &str, qnames: impl IntoIterator<Item = &'a QName>) -> bool {
+    /// Adds names to a page, at most `max` per page and within [`MAX_PAGES`], [`MAX_PAGE_LEN`] and
+    /// [`MAX_LEARNED`]; true if any was new.
+    pub fn learn<'a>(
+        &mut self,
+        page: &str,
+        qnames: impl IntoIterator<Item = &'a QName>,
+        max: usize,
+    ) -> bool {
+        let new_page = !self.learned.contains_key(page);
+        if page.len() > MAX_PAGE_LEN || (new_page && self.learned.len() >= MAX_PAGES) {
+            return false;
+        }
+        let mut total: usize = self.learned.values().map(BTreeSet::len).sum();
         let known = self.learned.entry(page.to_owned()).or_default();
         let mut changed = false;
         for qname in qnames {
-            changed |= known.insert(qname.to_string());
+            if known.len() >= max || total >= MAX_LEARNED {
+                break;
+            }
+            let added = known.insert(qname.to_string());
+            total += usize::from(added);
+            changed |= added;
+        }
+        if known.is_empty() {
+            self.learned.remove(page);
         }
         changed
     }
@@ -100,4 +126,27 @@ fn write(path: &Path, pages: &Learned) -> std::io::Result<()> {
     ));
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn learning_is_capped() {
+        let mut pages = Pages::load(None, |_| true);
+        let names: Vec<QName> = (0..5)
+            .map(|i| QName::parse(&format!("PLC1/T{i}")).unwrap())
+            .collect();
+        assert!(pages.learn("/a", &names, 3));
+        assert_eq!(pages.of("/a").len(), 3); // at most `max` per page
+        assert!(!pages.learn(&"x".repeat(MAX_PAGE_LEN + 1), &names, 3));
+        for i in pages.learned.len()..MAX_PAGES {
+            assert!(pages.learn(&format!("/p{i}"), &names[..1], 3));
+        }
+        assert!(!pages.learn("/one-too-many", &names, 3));
+        assert!(pages.of("/one-too-many").is_empty());
+        assert!(pages.learn("/p1", &names[1..2], 3)); // a known page still learns
+    }
 }

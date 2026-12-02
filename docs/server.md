@@ -350,14 +350,15 @@ Checked in this order, before anything is sent to the PLC; a rejected write's ac
 | numbers (also inside lists and dicts) are within the written path's own `min`/`max` | `out_of_range` |
 | no null anywhere in the value (`[null]`, `{"x": null}`); type and size, checked by ciplink per tag, nothing sent | `bad_value` |
 
-A connection with `max_writes_per_session` writes still waiting for the PLC gets `busy` for the next one (a
-momentary release is never refused). The PLC thread runs queued writes between the packets of a cycle, at
+A connection with `max_writes_per_session` writes still waiting for the PLC gets `busy` for the next one (the
+release of a button the connection pressed is never refused; a release of one it did not press counts as a write). The PLC thread runs queued writes between the packets of a cycle, at
 most four at a time, and in the idle time before the next tick (a write waits about one packet, not a whole
 cycle, and a flood of writes never stops the polling), then reads the written tag back (a bit: its word) and publishes it. The ack is
 `{"op":"ack","id":N,"ok":true,"error":null,"kind":null,"value":<read-back>}`. A write while the PLC is not
 connected fails at once with `refused`; a connection lost during the write gives `comm`. Writes are never
 retried. Every attempt, allowed or not, is one JSON line in `audit_log` (`time`, `token`, `tag`, `old`,
-`value`, `ok`, `error`, `kind`, and `momentary` for buttons), written by a background thread that keeps the
+`value`, `ok`, `error`, `kind`, and `momentary` for buttons; for a refused write, a `tag` or `value` longer than 256
+characters is cut to its first 256 and `...`), written by a background thread that keeps the
 file open: rotate it by copying and truncating it, or move it and restart the server. A line that cannot be
 written is lost and counted in `/stats` `audit_errors`.
 
@@ -463,7 +464,9 @@ page, at its `tier` (2 for a link to it); it is empty until the page has been vi
 page learns. Its values are keyed by the plain tag names with one PLC, else by qualified names.
 
 Only names in the PLC's tag table are learned (a bit by its word), so a client cannot make the server poll
-and save names the PLC does not have; a page sent while the PLC was never connected learns nothing.
+and save names the PLC does not have; a page sent while the PLC was never connected learns nothing. The
+server learns at most 1000 pages, page paths up to 256 bytes, `max_tags_per_sub` tags per page and 100,000
+tags in all; past that, pages learn nothing new.
 
 Known limits: a page's learned list only grows (a tag removed from a page, or deleted from the PLC, stays
 listed until you edit or delete `pages_file`), and a tier-1 subscription re-sent after the route changed

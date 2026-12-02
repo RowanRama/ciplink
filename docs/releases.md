@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- :bug: Tag server: page learning is capped (1000 pages, paths up to 256 bytes, `max_tags_per_sub` tags per page,
+  100,000 in all) and a page subscription gets at most `max_tags_per_sub` tags, so a client can no longer grow
+  `pages_file` without end. A momentary release of a button the connection did not press now counts toward
+  `max_writes_per_session`, and a refused write's tag and value are cut to 256 characters in the audit log. See
+  [Tiers and pages](server.md#tiers-and-pages) and [Writes](server.md#writes).
 - :bug: Tag server: the replies waiting for a WebSocket client that does not read are capped at 4 MiB as well as at
   1000 messages, and an error reply quotes at most the first 100 characters of a bad message, so one connection can
   no longer make the server hold about a gigabyte. See [Limits](server.md#limits).
