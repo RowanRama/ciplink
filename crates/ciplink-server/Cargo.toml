@@ -19,6 +19,8 @@ async-opcua = { version = "0.19", features = ["server"] }
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 indexmap = "2"
 log = "0.4"
 prost = "0.14"

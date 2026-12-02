@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- :bug: Tag server: a client that sent half a request could stop the server from ever stopping (no NDEATH, pressed
+  buttons not released, the audit log not flushed). HTTP connections now get `hello_timeout_ms` to send a request's
+  headers, at most `max_sessions` + 64 are open at once (TLS handshakes included), and on a stop the requests in
+  progress get 5 s to finish. See [Limits](server.md#limits).
 - :sparkles: Go binding: the package `github.com/RowanRama/ciplink/bindings/go` (cgo over the C library, Go 1.21+)
   with every driver (Logix, SLC, plain CIP, Modbus TCP and RTU, S7comm-plus, classic S7, OPC UA), the adapter,
   trends and the tag server. `Read` and `Write` take a `context.Context` (a cancelled context takes back a request

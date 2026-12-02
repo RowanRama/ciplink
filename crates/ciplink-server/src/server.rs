@@ -15,10 +15,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json, json};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::net::TcpListener;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::server::TlsStream;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::config::{Config, py_repr};
@@ -134,67 +135,104 @@ fn tls_acceptor(config: &Config) -> Result<Option<TlsAcceptor>, String> {
     Ok(Some(TlsAcceptor::from(Arc::new(tls))))
 }
 
-/// A listener that hands out TLS connections, handshaken on tasks of their own so a slow client holds up no one.
-struct TlsListener {
-    incoming: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
-    addr: Option<SocketAddr>,
-    accept: tokio::task::JoinHandle<()>,
+/// A connection's stream, plain or TLS.
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Io for T {}
+
+/// HTTP connections open at once beyond `max_sessions` (a WebSocket stops counting once upgraded).
+const HTTP_HEADROOM: usize = 64;
+/// How long the open HTTP requests get to finish once the server stops.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// Accepts connections while fewer than `limit` are open, each handed out with the permit it holds while open. A
+/// TLS one is handed out once its handshake is done (within `handshake`), on a task of its own so a slow client holds
+/// up no one.
+fn accept(
+    listener: TcpListener,
+    tls: Option<TlsAcceptor>,
+    handshake: Duration,
+    limit: usize,
+) -> (
+    mpsc::Receiver<(Box<dyn Io>, OwnedSemaphorePermit)>,
+    tokio::task::JoinHandle<()>,
+) {
+    let limit = Arc::new(Semaphore::new(limit));
+    let (tx, incoming) = mpsc::channel::<(Box<dyn Io>, OwnedSemaphorePermit)>(16);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok(permit) = Arc::clone(&limit).acquire_owned().await else {
+                return;
+            };
+            let (tcp, peer) = match listener.accept().await {
+                Ok(connection) => connection,
+                Err(err) => {
+                    log::debug!("accept: {err}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let Some(acceptor) = tls.clone() else {
+                if tx.send((Box::new(tcp), permit)).await.is_err() {
+                    return;
+                }
+                continue;
+            };
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                match tokio::time::timeout(handshake, acceptor.accept(tcp)).await {
+                    Ok(Ok(tls)) => {
+                        let _ = tx.send((Box::new(tls), permit)).await;
+                    }
+                    Ok(Err(err)) => log::debug!("TLS handshake with {peer}: {err}"),
+                    Err(_) => log::debug!("TLS handshake with {peer} timed out"),
+                }
+            });
+        }
+    });
+    (incoming, task)
 }
 
-impl TlsListener {
-    fn new(listener: TcpListener, acceptor: TlsAcceptor, handshake: Duration) -> Self {
-        let addr = listener.local_addr().ok();
-        let (tx, incoming) = mpsc::channel(64);
-        let accept = tokio::spawn(async move {
-            loop {
-                let (tcp, peer) = match listener.accept().await {
-                    Ok(connection) => connection,
-                    Err(err) => {
-                        log::debug!("accept: {err}");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                };
-                let (acceptor, tx) = (acceptor.clone(), tx.clone());
-                tokio::spawn(async move {
-                    match tokio::time::timeout(handshake, acceptor.accept(tcp)).await {
-                        Ok(Ok(tls)) => {
-                            let _ = tx.send((tls, peer)).await;
-                        }
-                        Ok(Err(err)) => log::debug!("TLS handshake with {peer}: {err}"),
-                        Err(_) => log::debug!("TLS handshake with {peer} timed out"),
-                    }
-                });
+/// Serves `app` on the `incoming` connections until `shutdown`, closing one that takes longer than `header_timeout`
+/// to send a request's headers (idle keep-alive included). Then gives the requests in progress `STOP_GRACE` to
+/// finish and drops the rest.
+async fn serve_http(
+    mut incoming: mpsc::Receiver<(Box<dyn Io>, OwnedSemaphorePermit)>,
+    app: Router,
+    header_timeout: Duration,
+    shutdown: impl Future<Output = ()>,
+) {
+    let (stop_tx, stop) = watch::channel(false);
+    let mut connections = tokio::task::JoinSet::new();
+    let mut shutdown = std::pin::pin!(shutdown);
+    loop {
+        let (io, permit) = tokio::select! {
+            () = &mut shutdown => break,
+            Some(connection) = incoming.recv() => connection,
+        };
+        while connections.try_join_next().is_some() {}
+        let service = TowerToHyperService::new(app.clone());
+        let mut stop = stop.clone();
+        let mut http = hyper::server::conn::http1::Builder::new();
+        http.timer(TokioTimer::new())
+            .header_read_timeout(header_timeout);
+        connections.spawn(async move {
+            let _permit = permit;
+            let connection = http
+                .serve_connection(TokioIo::new(io), service)
+                .with_upgrades();
+            let mut connection = std::pin::pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => return,
+                _ = stop.wait_for(|stop| *stop) => connection.as_mut().graceful_shutdown(),
             }
+            let _ = connection.await;
         });
-        TlsListener {
-            incoming,
-            addr,
-            accept,
-        }
     }
-}
-
-impl Drop for TlsListener {
-    fn drop(&mut self) {
-        self.accept.abort();
-    }
-}
-
-impl axum::serve::Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.incoming.recv().await {
-            Some(connection) => connection,
-            None => std::future::pending().await,
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.addr
-            .ok_or_else(|| std::io::Error::other("no local address"))
+    drop(incoming);
+    let _ = stop_tx.send(true);
+    let finished = async { while connections.join_next().await.is_some() {} };
+    if tokio::time::timeout(STOP_GRACE, finished).await.is_err() {
+        log::info!("dropping {} HTTP connections still open", connections.len());
     }
 }
 
@@ -231,6 +269,7 @@ async fn serve_built(
         closing,
         open: Arc::new(AtomicUsize::new(0)),
     };
+    let limit = state.shared.config.max_sessions + HTTP_HEADROOM;
     let mqtt = mqtt.map(|options| tokio::spawn(crate::mqtt::run(state.clone(), options)));
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -249,20 +288,9 @@ async fn serve_built(
         shutdown.await;
         let _ = closing_tx.send(true); // the WebSockets close, so the graceful shutdown can finish
     };
-    let result = match tls {
-        Some(acceptor) => {
-            let listener = TlsListener::new(listener, acceptor, handshake);
-            axum::serve(listener, app)
-                .with_graceful_shutdown(signal)
-                .await
-        }
-        None => {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(signal)
-                .await
-        }
-    }
-    .map_err(|e| e.to_string());
+    let (incoming, accepting) = accept(listener, tls, handshake, limit);
+    serve_http(incoming, app, handshake, signal).await;
+    accepting.abort();
     if let Some(opcua) = opcua {
         opcua.stop().await;
     }
@@ -275,7 +303,7 @@ async fn serve_built(
         let _ = done_rx.await;
     }
     let _ = service_task.await;
-    result
+    Ok(())
 }
 
 /// Binds the config's host and port and serves until Ctrl+C.

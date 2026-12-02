@@ -685,6 +685,8 @@ dependencies = [
  "ciplink-sim",
  "clap",
  "futures-util",
+ "hyper 1.12.0",
+ "hyper-util",
  "indexmap",
  "log",
  "prost",

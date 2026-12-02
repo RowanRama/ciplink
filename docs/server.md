@@ -25,7 +25,7 @@ ciplink-server service install --config C:\TagServer\tagserver.toml   # Windows:
 
 It also runs inside a program, on threads of its own, until it is stopped. `host` and `port` override the config
 file's (port 0 picks a free port); stopping it releases pressed momentary buttons, closes the PLC connections and
-flushes the audit log.
+flushes the audit log. HTTP requests still in progress get 5 s to finish; then their connections are dropped.
 
 === "Python"
 
@@ -714,6 +714,8 @@ The server is meant to face a plant network, so one client cannot take it over:
 | message or frame over 1 MiB | | closed |
 | more than 256 messages or 4 MiB waiting for the server, or 1000 replies waiting for the client | | closed with **1008** |
 | WebSockets open at once | `max_sessions` | `/ws` answers **503** |
+| HTTP connections open at once (a WebSocket stops counting once upgraded) | `max_sessions` + 64 | the next one waits to be accepted |
+| request headers (or a TLS handshake) not all sent in time, an idle keep-alive connection included | `hello_timeout_ms` | closed |
 | subscriptions per connection, tags per subscription | `max_subs_per_session`, `max_tags_per_sub` | an `error` reply |
 | writes waiting for the PLC per connection | `max_writes_per_session` | the ack has kind `busy` |
 

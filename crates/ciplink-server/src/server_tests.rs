@@ -1961,6 +1961,39 @@ async fn connections_past_max_sessions_get_503() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_half_sent_request_is_closed_after_hello_timeout_ms() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = Make {
+        server: "grace_s = 0\nhello_timeout_ms = 100",
+        ..make()
+    }
+    .start(|_| {});
+    let mut tcp = tokio::net::TcpStream::connect(server.handle.addr())
+        .await
+        .unwrap();
+    tcp.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), tcp.read_to_end(&mut rest)).await;
+    assert!(read.is_ok(), "the connection is still open");
+}
+
+#[test]
+fn a_half_sent_request_does_not_hold_up_the_stop() {
+    use std::io::Write;
+    let server = Make {
+        server: "grace_s = 0\nhello_timeout_ms = 600000",
+        ..make()
+    }
+    .start(|_| {});
+    let mut tcp = std::net::TcpStream::connect(server.handle.addr()).unwrap();
+    tcp.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done_tx.send(server.handle.stop()));
+    let stopped = done_rx.recv_timeout(Duration::from_secs(60));
+    assert_eq!(stopped, Ok(Ok(())));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn subscription_and_tag_caps() {
     let server = Make {
         server: "grace_s = 0\nmax_subs_per_session = 2\nmax_tags_per_sub = 3",
