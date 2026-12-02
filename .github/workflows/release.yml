@@ -451,6 +451,7 @@ jobs:
             const fs = require('fs'), pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'))
             pkg.dependencies.ciplink = pkg.version
             fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n')"
+          cp ../../LICENSE .
           npm pack
       - uses: actions/upload-artifact@v7
         with:

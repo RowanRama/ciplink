@@ -164,6 +164,35 @@ describe('ciplink nodes', function () {
     assert.deepEqual(out.map((m) => m.topic).sort(), ['dint1', 'real1'])
   })
 
+  it('subscribe: a subscribe that fails later is reported on the node, not thrown', async function () {
+    const { EventEmitter } = await import('node:events')
+    const { LogixDriver } = require('ciplink')
+    const original = LogixDriver.prototype.subscribe
+    // stands in for a subscribe the PLC refuses after the call returned (an OPC UA server out of subscriptions)
+    let sub = null
+    LogixDriver.prototype.subscribe = function () {
+      sub = new EventEmitter()
+      sub.close = () => {}
+      return sub
+    }
+    try {
+      await helper.load(ciplinkNodes, [
+        plcNode(logix.address),
+        { id: 's', type: 'ciplink subscribe', plc: 'plc', tags: 'dint1', interval: 20, wires: [['out']] },
+        { id: 'out', type: 'helper' },
+      ])
+      const errors = []
+      helper.getNode('s').on('call:error', (call) => errors.push(call.args[0]))
+      const seen = statuses('s')
+      await waitFor(() => sub, 'the subscribe')
+      sub.emit('error', new Error('refused')) // throws if nothing listens
+      await waitFor(() => errors.length === 1 && seen.includes('subscribe failed'), 'the error and status')
+      assert.equal(errors[0], 'ciplink: subscribe failed: refused')
+    } finally {
+      LogixDriver.prototype.subscribe = original
+    }
+  })
+
   it('status: connected, then disconnected and reconnecting while the link is down, then connected', async function () {
     await helper.load(ciplinkNodes, [
       plcNode(logix.address),

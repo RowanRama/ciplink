@@ -222,6 +222,12 @@ module.exports = function (RED) {
             node.send({ topic: t.tag, payload: t.value, result: t })
           }
         })
+        // a subscribe the PLC refuses (an OPC UA server out of subscriptions) fails later, as an 'error' event; with
+        // no listener it would be an uncaught exception that stops Node-RED
+        sub.on('error', (e) => {
+          node.error(`ciplink: subscribe failed: ${e.message}`)
+          node.status({ fill: 'red', shape: 'dot', text: 'subscribe failed' })
+        })
       })
     } else if (plc && tags.length === 0) {
       node.warn('ciplink: no tags to subscribe to')
