@@ -405,7 +405,8 @@ class LogixDriver(CIPDriver, _Session):
         """
         :meth:`read` for asyncio: the arguments and results are those of :meth:`read`, and awaiting does not block
         the event loop.  Reads queued while the driver is busy, from any task or thread, go out as one read.
-        Cancelling the awaiting task does not cancel the read.
+        Cancelling the awaiting task (``asyncio.wait_for`` timing out, say) takes the read back if it is still
+        queued; one already sent finishes.
         """
         if not tags:
             return []
@@ -421,7 +422,8 @@ class LogixDriver(CIPDriver, _Session):
         """
         :meth:`write` for asyncio: the arguments and results are those of :meth:`write`.  Writes run in the order
         they were made, after everything queued before them, and are never sent twice.  Cancelling the awaiting
-        task does not cancel the write.
+        task (``asyncio.wait_for`` timing out, say) takes the write back if it is still queued, so it is never
+        sent; one already sent finishes.
         """
         if not tags_values:
             return []

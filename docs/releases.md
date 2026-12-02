@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- :sparkles: Python: cancelling the task that awaits `read_async` or `write_async` (an `asyncio.wait_for` that
+  times out, say) takes the request back if it is still queued, so a write the caller gave up on is never sent
+  later; one already sent finishes. See [Sessions](sessions.md).
 - :bug: C++: `ciplink::S7` and `ciplink::OpcUa` gain `read_request`, `write_request` (cancellable requests) and
   `subscribe_pull`, which the other session drivers already had.
 - :bug: OPC UA client: after a lost connection the driver turns `Connected` as soon as the library has reconnected,

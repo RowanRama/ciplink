@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::session::{self, PySubscription};
-use crate::{IntoPy, pairs, sync_log_level, tag_results, timeout, write_items, written_results};
+use crate::{IntoPy, sync_log_level, timeout};
 
 fn kind_name(kind: S7Kind) -> &'static str {
     match kind {
@@ -162,14 +162,7 @@ impl PyS7PlusDriver {
     }
 
     fn read<'py>(&self, py: Python<'py>, tags: Vec<String>) -> PyResult<Bound<'py, PyList>> {
-        sync_log_level(py);
-        let results = py
-            .detach(|| {
-                let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-                self.inner.read(&refs)
-            })
-            .py()?;
-        tag_results(py, &results)
+        session::read(py, &self.inner, tags)
     }
 
     fn write<'py>(
@@ -177,41 +170,27 @@ impl PyS7PlusDriver {
         py: Python<'py>,
         items: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let (names, values, objects) = write_items(items)?;
-        sync_log_level(py);
-        let results = py
-            .detach(|| self.inner.write(&pairs(&names, values)))
-            .py()?;
-        written_results(py, &results, &objects)
+        session::write(py, &self.inner, items)
     }
 
-    /// Queues a read; `done(results, error)` is called on the driver's callback thread.
-    fn read_async(&self, py: Python<'_>, tags: Vec<String>, done: Py<PyAny>) {
-        sync_log_level(py);
-        let callback = session::completion(done, None);
-        py.detach(|| {
-            let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-            self.inner.read_async(&refs).on_complete(callback);
-        });
+    /// Queues a read; `done(results, error)` is called on the driver's callback thread. Returns its canceller.
+    fn read_async(
+        &self,
+        py: Python<'_>,
+        tags: Vec<String>,
+        done: Py<PyAny>,
+    ) -> session::PyCanceller {
+        session::read_async(py, &self.inner, tags, done)
     }
 
-    /// Queues a write; `done(results, error)` is called on the driver's callback thread.
+    /// Queues a write; `done(results, error)` is called on the driver's callback thread. Returns its canceller.
     fn write_async(
         &self,
         py: Python<'_>,
         items: &Bound<'_, PyAny>,
         done: Py<PyAny>,
-    ) -> PyResult<()> {
-        let (names, values, objects) = write_items(items)?;
-        let callback =
-            session::completion(done, Some(objects.into_iter().map(Bound::unbind).collect()));
-        sync_log_level(py);
-        py.detach(|| {
-            self.inner
-                .write_async(&pairs(&names, values))
-                .on_complete(callback)
-        });
-        Ok(())
+    ) -> PyResult<session::PyCanceller> {
+        session::write_async(py, &self.inner, items, done)
     }
 
     #[pyo3(signature = (tags, interval=1.0, deadband=None))]
@@ -222,14 +201,7 @@ impl PyS7PlusDriver {
         interval: f64,
         deadband: Option<f64>,
     ) -> PyResult<PySubscription> {
-        let options = session::subscribe_options(interval, deadband)?;
-        let sub = py
-            .detach(|| {
-                let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-                self.inner.subscribe(&refs, options)
-            })
-            .py()?;
-        Ok(PySubscription::new(sub))
+        session::subscribe(py, &self.inner, tags, interval, deadband)
     }
 
     /// Top-level tags (data blocks and PLC tags of I, Q and M) by name; empty before the first browse.

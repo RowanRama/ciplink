@@ -155,8 +155,12 @@ class _Session:
     async def _await_core(self, method, arg):
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
-        method(arg, functools.partial(_settle_threadsafe, loop, fut))
-        return await fut
+        canceller = method(arg, functools.partial(_settle_threadsafe, loop, fut))
+        try:
+            return await fut
+        except asyncio.CancelledError:
+            canceller.cancel()  # takes the request back if it is still queued; one already sent finishes
+            raise
 
     def _close_subscriptions(self):
         for sub in list(self._subscriptions):

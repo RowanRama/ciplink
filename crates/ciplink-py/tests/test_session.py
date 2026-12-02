@@ -468,6 +468,27 @@ def test_request_deadline_fails_a_request_that_waited_too_long(sim):
         assert plc.read("dint1").error is None  # fresh requests run
 
 
+def test_cancelling_the_awaiting_task_takes_a_queued_write_back(sim, plc):
+    before = plc.read("dint_ary[6]").value
+    sim.cmd("fault", fault={"delay_ms": 2000})  # long enough to queue and cancel the write on a slow machine
+    try:
+        async def main():
+            sent = sim.cmd("requests")
+            read = asyncio.ensure_future(plc.read_async("dint1"))
+            while sim.cmd("requests") == sent:  # until the read is in flight, held by the delay
+                await asyncio.sleep(0.005)
+            # the write waits in the queue behind the read; wait_for gives up on it
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(plc.write_async("dint_ary[6]", before + 1), 0.05)
+            return await read
+
+        read = asyncio.run(main())
+    finally:
+        sim.cmd("clear_faults")
+    assert read.error is None  # the read in flight finished
+    assert plc.read("dint_ary[6]").value == before  # the write was never sent
+
+
 # ---- closing with work pending
 
 
@@ -479,11 +500,13 @@ def test_close_fails_pending_requests(sim):
     sim.cmd("fault", fault={"delay_ms": 300})
     try:
         async def main():
+            sent = sim.cmd("requests")
             first = asyncio.ensure_future(plc.read_async("dint1"))
-            await asyncio.sleep(0.1)  # in flight on the session thread
+            while sim.cmd("requests") == sent:  # until the read is in flight, held by the delay
+                await asyncio.sleep(0.005)
             queued = [asyncio.ensure_future(plc.read_async(t)) for t in ("int1", "sint1")]
             queued.append(asyncio.ensure_future(plc.write_async("dint_ary[2]", 1)))
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0)  # the tasks queue their requests
             await asyncio.get_running_loop().run_in_executor(None, plc.close)
             return await asyncio.gather(first, *queued, return_exceptions=True)
 

@@ -146,7 +146,8 @@ the driver's other callbacks wait for them. An error raised by a callback is rep
     ```
 
     `read_async` and `write_async` take the arguments of `read` and `write` and give the same results.
-    Cancelling the awaiting task does not cancel the request. Every blocking call (`read`, iterating a
+    Cancelling the awaiting task (an `asyncio.wait_for` that times out, say) takes the request back if it is
+    still queued, so it is never sent; one already sent finishes. Every blocking call (`read`, iterating a
     subscription, `close`) waits with the GIL released, and callbacks take the GIL on the callback thread, so a
     callback can't deadlock with a thread that holds the GIL.
 

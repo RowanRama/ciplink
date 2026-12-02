@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use ciplink::Driver;
 use ciplink::cip::TagResult;
+use ciplink::session::Canceller;
 use ciplink::session::{
     Changes, ConnectionCallback, ConnectionEvent, ConnectionState, SessionOptions, SessionStats,
     SubscribeOptions, Subscription,
@@ -19,7 +21,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use crate::{make_py_err, tag_results, written_results};
+use crate::{
+    IntoPy, make_py_err, pairs, sync_log_level, tag_results, write_items, written_results,
+};
 
 /// Session options from the drivers' `reconnect` and `keep_alive` (seconds or None) arguments.
 pub(crate) fn session_options(
@@ -305,4 +309,100 @@ impl PySubscription {
     fn close(&self, py: Python<'_>) {
         py.detach(|| self.inner.close());
     }
+}
+
+// ------------------------------------------------------------------------------------------------ driver calls
+
+/// Takes back a `read_async` / `write_async` request still waiting in the driver's queue.
+#[pyclass(frozen, module = "ciplink._core", name = "Canceller")]
+pub(crate) struct PyCanceller(Canceller);
+
+#[pymethods]
+impl PyCanceller {
+    /// True if the request was still queued: it is never sent, and its `done` gets a cancelled CommError.
+    fn cancel(&self, py: Python<'_>) -> bool {
+        py.detach(|| self.0.cancel())
+    }
+}
+
+/// The `read` of every session driver.
+pub(crate) fn read<'py, D: Driver + Sync + ?Sized>(
+    py: Python<'py>,
+    d: &D,
+    tags: Vec<String>,
+) -> PyResult<Bound<'py, PyList>> {
+    sync_log_level(py);
+    let results = py
+        .detach(|| {
+            let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+            d.read(&refs)
+        })
+        .py()?;
+    tag_results(py, &results)
+}
+
+/// The `write` of every session driver.
+pub(crate) fn write<'py, D: Driver + Sync + ?Sized>(
+    py: Python<'py>,
+    d: &D,
+    items: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyList>> {
+    let (names, values, objects) = write_items(items)?;
+    sync_log_level(py);
+    let results = py.detach(|| d.write(&pairs(&names, values))).py()?;
+    written_results(py, &results, &objects)
+}
+
+/// Queues a read; `done(results, error)` is called on the driver's callback thread.
+pub(crate) fn read_async<D: Driver + Sync + ?Sized>(
+    py: Python<'_>,
+    d: &D,
+    tags: Vec<String>,
+    done: Py<PyAny>,
+) -> PyCanceller {
+    sync_log_level(py);
+    let callback = completion(done, None);
+    py.detach(|| {
+        let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+        let handle = d.read_async(&refs);
+        let canceller = handle.canceller();
+        handle.on_complete(callback);
+        PyCanceller(canceller)
+    })
+}
+
+/// Queues a write; `done(results, error)` is called on the driver's callback thread.
+pub(crate) fn write_async<D: Driver + Sync + ?Sized>(
+    py: Python<'_>,
+    d: &D,
+    items: &Bound<'_, PyAny>,
+    done: Py<PyAny>,
+) -> PyResult<PyCanceller> {
+    let (names, values, objects) = write_items(items)?;
+    let callback = completion(done, Some(objects.into_iter().map(Bound::unbind).collect()));
+    sync_log_level(py);
+    Ok(py.detach(|| {
+        let handle = d.write_async(&pairs(&names, values));
+        let canceller = handle.canceller();
+        handle.on_complete(callback);
+        PyCanceller(canceller)
+    }))
+}
+
+/// The `subscribe` of every session driver.
+pub(crate) fn subscribe<D: Driver + Sync + ?Sized>(
+    py: Python<'_>,
+    d: &D,
+    tags: Vec<String>,
+    interval: f64,
+    deadband: Option<f64>,
+) -> PyResult<PySubscription> {
+    let options = subscribe_options(interval, deadband)?;
+    let sub = py
+        .detach(|| {
+            let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+            d.subscribe(&refs, options)
+        })
+        .py()?;
+    Ok(PySubscription::new(sub))
 }

@@ -160,7 +160,8 @@ with LogixDriver("10.20.30.100") as plc:
 ```
 
 - `read_async` and `write_async` take the arguments of `read` and `write` and give the same results. Cancelling
-  the awaiting task does not cancel the request.
+  the awaiting task (an `asyncio.wait_for` that times out, say) takes the request back if it is still queued, so it
+  is never sent; one already sent finishes.
 - `subscribe` delivers only the tags that changed (the first delivery has every tag). A tag that fails is
   delivered with its `error` set, and again once it reads fine. A slow consumer gets the latest value of each
   changed tag, and `sub.dropped` counts the older changes the last delivery replaced. Keep the `Subscription`:
