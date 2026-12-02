@@ -37,6 +37,8 @@ tower-http = { version = "0.6", features = ["cors"] }
 
 [dev-dependencies]
 async-opcua = { version = "0.19", features = ["client"] }
+# the OPC UA client driver, against the server
+ciplink = { path = "../ciplink", features = ["opcua"] }
 ciplink-sim = { path = "../ciplink-sim" }
 rumqttd = { version = "0.20", default-features = false }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

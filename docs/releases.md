@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- :bug: OPC UA client: a value with an uncertain status (a gateway's `UncertainLastUsableValue` after it lost its
+  PLC) was returned as an ordinary good reading. It now keeps the value but carries an error of kind `device` naming
+  the status and the source time, in reads and subscriptions alike. See [Values](opcua-client.md#values).
 - :bug: Node.js: a subscription refused after `subscribe()` returned (an OPC UA server out of subscriptions) no
   longer throws EventEmitter's unheard `error` and stops the process: it ends with the error (`end`'s argument,
   `sub.error`), and an `error` listener still gets it. The `for await` loop no longer queues every batch while its

@@ -160,8 +160,12 @@ NodeId is that tag's `bad_request` error; an unknown one is `not_found`.
 
 ## Values
 
-Reads return the Value attribute. A good or uncertain status gives the value; a bad status is the tag's error, with
-the status name and code in the message (`BadNodeIdUnknown (0x80340000)`).
+Reads return the Value attribute. A good status gives the value; a bad status is the tag's error, with the status
+name and code in the message (`BadNodeIdUnknown (0x80340000)`). An uncertain status gives the value **and** an
+error of kind `device` naming the status and the value's source time (`UncertainLastUsableValue (0x408F0000): the
+value may not be current, source time 2026-12-02T10:15:00Z`), so the result is not ok: a gateway that lost its PLC
+(ciplink's own tag server among them) serves the last value it read this way. Subscriptions report it the same
+way, and the change back to a good value.
 
 | OPC UA built-in type | Python | Rust `Value` | `type` of the result |
 |---|---|---|---|

@@ -409,18 +409,33 @@ fn read_id(node: &NodeId, attribute: AttributeId) -> ReadValueId {
     }
 }
 
-/// A read value as a tag result: a bad status is the tag's error; good and uncertain values are values.
+/// A read value as a tag result: a bad status is the tag's error. An uncertain value (a gateway's last usable
+/// value after it lost its PLC) keeps its value but is an error too, naming the status and the source time, so it is
+/// never taken for a current reading.
 fn result_of(tag: &str, dv: &DataValue) -> TagResult {
     let status = dv.status.unwrap_or(StatusCode::Good);
     if status.is_bad() {
         return failed(tag, status_error(status));
     }
+    let uncertain = status.is_uncertain().then(|| {
+        let since = dv
+            .source_timestamp
+            .map(|t| format!(", source time {}", t.to_rfc3339()))
+            .unwrap_or_default();
+        TagError::new(
+            format!(
+                "{}: the value may not be current{since}",
+                status_text(status)
+            ),
+            ErrorKind::Device,
+        )
+    });
     match dv.value.as_ref().map(decode) {
         Some(Ok((value, data_type))) => TagResult {
             tag: tag.to_string(),
             value: Some(value),
             data_type: Some(data_type),
-            error: None,
+            error: uncertain,
         },
         Some(Err(e)) => failed(tag, e),
         None => failed(tag, TagError::new("no value", ErrorKind::Other)),
@@ -482,7 +497,7 @@ async fn read_all(
     let mut values = Vec::with_capacity(request.len());
     for chunk in request.chunks(if max == 0 { request.len().max(1) } else { max }) {
         let part = session
-            .read(chunk, TimestampsToReturn::Neither, 0.0)
+            .read(chunk, TimestampsToReturn::Source, 0.0)
             .await
             .map_err(|e| comm_error(&e))?;
         values.extend(part);
@@ -842,7 +857,7 @@ async fn create_now(session: &Arc<Session>, sub: &Arc<PushSub>) -> Result<()> {
         })
         .collect();
     let created = session
-        .create_monitored_items(id, TimestampsToReturn::Neither, items)
+        .create_monitored_items(id, TimestampsToReturn::Source, items)
         .await
         .map_err(|e| comm_error(&e))?;
     let refused = nodes

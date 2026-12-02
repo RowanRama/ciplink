@@ -479,6 +479,75 @@ async fn monitored_items_get_changes_and_quality() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ciplink_clients_see_a_stale_value_as_an_error() {
+    // good -> stale (the PLC is lost, the last value is uncertain) -> good, through ciplink's own OPC UA client
+    use ciplink::opcua::{OpcUaDriver, OpcUaOptions};
+    use ciplink::prelude::*;
+    use ciplink::session::SessionOptions;
+    let server = server("security = [\"None\"]\nanonymous = true");
+    server.connected("PLC1").await;
+    let url = format!("opc.tcp://{}/", server.handle.opcua_addr().unwrap());
+    let d = tokio::task::spawn_blocking(move || {
+        let d = OpcUaDriver::with_session(&url, OpcUaOptions::default(), SessionOptions::off())
+            .unwrap();
+        assert!(d.open().unwrap());
+        d
+    })
+    .await
+    .unwrap();
+    let d = Arc::new(d);
+    let node = format!("nsu={NAMESPACE_URI};s=PLC1/Count");
+    let read = {
+        let d = Arc::clone(&d);
+        move || {
+            let d = Arc::clone(&d);
+            let node = node.clone();
+            async move {
+                tokio::task::spawn_blocking(move || d.read(&[node.as_str()]).unwrap().remove(0))
+                    .await
+                    .unwrap()
+            }
+        }
+    };
+    let good = eventually(async || {
+        let r = read().await;
+        (r.value.is_some() && r.error.is_none()).then_some(r)
+    })
+    .await;
+    assert_eq!(good.value, Some(Value::DInt(9)));
+
+    server.fake().fail = true;
+    let stale = eventually(async || {
+        let r = read().await;
+        r.error.is_some().then_some(r)
+    })
+    .await;
+    let e = stale.error.as_ref().unwrap();
+    assert!(!stale.is_ok());
+    assert_eq!(
+        stale.value,
+        Some(Value::DInt(9)),
+        "the last usable value is kept"
+    );
+    assert_eq!(e.kind, ciplink::ErrorKind::Device);
+    assert!(
+        e.message.starts_with("UncertainLastUsableValue"),
+        "{}",
+        e.message
+    );
+    assert!(e.message.contains("source time"), "{}", e.message);
+
+    server.fake().fail = false;
+    server.fake().set("Count", Value::DInt(10));
+    let again = eventually(async || {
+        let r = read().await;
+        (r.error.is_none() && r.value == Some(Value::DInt(10))).then_some(r)
+    })
+    .await;
+    assert!(again.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn encrypted_endpoint_with_a_token() {
     let server = server("trust_client_certs = true");
     server.connected("PLC1").await;
