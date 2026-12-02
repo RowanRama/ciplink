@@ -211,6 +211,27 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+  # the Node-RED nodes (bindings/node-red) on the Node.js package built from source: their mocha suite against
+  # ciplink-sim and a headless Node-RED (node-red 5 needs Node 22.9 or later)
+  node-red:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - name: build the native addon and the TypeScript
+        working-directory: bindings/node
+        run: npm ci && npm run build
+      - name: npm test
+        working-directory: bindings/node-red
+        run: npm ci && npm test
+
   # the wiki builds without warnings: no broken links, missing pages or failed API docs
   docs:
     runs-on: ubuntu-latest

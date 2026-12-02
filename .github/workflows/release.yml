@@ -1,7 +1,7 @@
 name: release
 
 # Push a tag like v0.3.0 to build, test and publish ciplink: wheels and an sdist to PyPI, the ciplink crate to
-# crates.io, the C# binding to NuGet, the Node.js binding to npm, and a GitHub release with the C header, prebuilt C libraries and the
+# crates.io, the C# binding to NuGet, the Node.js binding and the Node-RED nodes to npm, and a GitHub release with the C header, prebuilt C libraries and the
 # ciplink-server executables.
 # See "Releasing" in CONTRIBUTING.md.
 on:
@@ -32,6 +32,7 @@ jobs:
               "Cargo.toml": tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"],
               "Ciplink.csproj": re.search(r"<Version>(.+)</Version>", open("bindings/dotnet/Ciplink/Ciplink.csproj").read())[1],
               "bindings/node/package.json": json.load(open("bindings/node/package.json"))["version"],
+              "bindings/node-red/package.json": json.load(open("bindings/node-red/package.json"))["version"],
               "crates/ciplink-server/Cargo.toml (ciplink)": tomllib.load(open("crates/ciplink-server/Cargo.toml", "rb"))["dependencies"]["ciplink"]["version"],
           }
           bad = {f: v for f, v in versions.items() if f"v{v}" != tag}
@@ -313,6 +314,42 @@ jobs:
             pkg.optionalDependencies = Object.fromEntries(fs.readdirSync('npm').map((p) => ['ciplink-' + p, pkg.version]))
             fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n')"
           npm publish --access public
+
+  # node-red-contrib-ciplink: the tarball, its `ciplink` dependency (file:../node while developing) set to this
+  # version, kept as an artifact. Published after ciplink itself, only when NPM_TOKEN is set, like the npm job.
+  node-red:
+    needs: npm
+    runs-on: ubuntu-latest
+    environment: npm
+    defaults:
+      run:
+        working-directory: bindings/node-red
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Depend on the published ciplink and pack
+        run: |
+          node -e "
+            const fs = require('fs'), pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+            pkg.dependencies.ciplink = pkg.version
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n')"
+          npm pack
+      - uses: actions/upload-artifact@v7
+        with:
+          name: node-red-contrib-ciplink
+          path: bindings/node-red/node-red-contrib-ciplink-*.tgz
+          if-no-files-found: error
+      - name: No NPM_TOKEN secret, nothing published
+        if: env.NODE_AUTH_TOKEN == ''
+        run: echo "::notice::NPM_TOKEN is not set in the npm environment; node-red-contrib-ciplink was packed but not published"
+      - name: npm publish
+        if: env.NODE_AUTH_TOKEN != ''
+        run: npm publish node-red-contrib-ciplink-*.tgz --access public
 
   github-release:
     needs: [ffi, pypi]
