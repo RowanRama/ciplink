@@ -7,6 +7,7 @@ API is documented and how its calls map to the others.
 |---|---|---|
 | Rust | [`ciplink`](https://crates.io/crates/ciplink), [`ciplink-server`](https://crates.io/crates/ciplink-server) | [docs.rs/ciplink](https://docs.rs/ciplink), [docs.rs/ciplink-server](https://docs.rs/ciplink-server) |
 | C# | [`Ciplink`](https://www.nuget.org/packages/Ciplink) on NuGet | XML documentation in the package (shown by IntelliSense) |
+| Node.js | [`ciplink`](https://www.npmjs.com/package/ciplink) on npm, napi-rs on the Rust core | [Node.js](node.md), and the TypeScript types in the package |
 | C++ | `ciplink.hpp`, header-only C++17 | the comments in [`ciplink.hpp`](https://github.com/RowanRama/ciplink/blob/main/bindings/cpp/include/ciplink.hpp) |
 | C | `ciplink.h` and the libraries in the `ciplink-ffi` archives of each [release](https://github.com/RowanRama/ciplink/releases) | the comments in [`ciplink.h`](https://github.com/RowanRama/ciplink/blob/main/crates/ciplink-ffi/include/ciplink.h) |
 | Python | [`ciplink`](https://pypi.org/project/ciplink/) on PyPI | [Python API](api-python.md) |
@@ -44,6 +45,10 @@ and the CIP drivers' connection settings, generic messages and browsing (`connec
 | `ciplink.server.TagServer` | `ciplink_server::ServerHandle` | `TagServer` | `ciplink::Server` | `ciplink_server_start` |
 | `ciplink.Adapter(inputs=..., ...)` | `adapter::Adapter::start(AdapterConfig)` | `new Adapter(AdapterConfig)` | `ciplink::Adapter(AdapterConfig)` | `ciplink_adapter_start(config_json)` |
 | `next_event(timeout)` | `next_event(Some(timeout))` | `NextEvent(timeout)` | `next_event(timeout)` | `ciplink_adapter_next_event` |
+
+Node.js uses the C# names in camelCase on promises (`await plc.read('Counter')`, `plc.write({...})`, `getPlcInfo()`, `tagList()`,
+`browsePort()`, `TagServer.start()`, `new Adapter({...})`), with events and async iterators for subscriptions; see
+[Node.js](node.md).
 
 In C# every driver is thread-safe and `IDisposable`; `ReadAsync` and `WriteAsync` queue a read or write and return a
 task that the driver completes, without a thread waiting (see [below](#async-subscriptions-and-connection-events-c)). In C++ the classes are movable RAII wrappers that throw `ciplink::Error`; `handle()` gives the raw C handle for

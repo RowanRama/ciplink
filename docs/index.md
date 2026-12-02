@@ -1,6 +1,6 @@
 # ciplink
 
-**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C# or Rust.**
+**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C#, Node.js or Rust.**
 
 ciplink is a fork of [pycomm3](https://github.com/ottowayi/pycomm3) rebuilt on a shared Rust core. Every language
 calls the same driver, so tag reads, packet packing and error handling behave the same everywhere. In Python it
@@ -11,6 +11,7 @@ flowchart LR
     PY[Python] -->|PyO3| CORE
     CPP[C / C++] -->|C ABI| CORE
     CS[C# / .NET] -->|P/Invoke| CORE
+    JS[Node.js] -->|napi-rs| CORE
     RS[Rust] --> CORE
     CORE[[ciplink core<br/>Rust]] -->|EtherNet/IP| PLC[(Logix · Micro800<br/>SLC · MicroLogix)]
 ```
@@ -38,6 +39,15 @@ flowchart LR
     ```
 
     .NET 8 or later. The package contains the native library for Windows x64, Linux x64 and macOS.
+
+=== "Node.js"
+
+    ```sh
+    npm install ciplink
+    ```
+
+    Node.js 18 or later, with TypeScript types. The prebuilt addon for Windows x64, Linux x64 and arm64, and macOS
+    arm64 comes as an optional platform package. See [Node.js](node.md).
 
 === "C++"
 
@@ -95,6 +105,19 @@ that tag's result rather than thrown, so one bad tag never fails a whole batch.
     Tag counter = plc.Read("Counter");
     Console.WriteLine(counter.IsOk ? $"{counter.Name} = {counter.Value}" : counter.Error);
     plc.Write(("Counter", 0), ("Tank.Setpoint", 75.5));
+    ```
+
+=== "Node.js"
+
+    ```ts
+    import { LogixDriver } from 'ciplink'
+
+    const plc = new LogixDriver('192.0.2.10')
+    await plc.open()
+    const counter = await plc.read('Counter')
+    console.log(counter.ok ? `${counter.tag} = ${counter.value}` : counter.error?.message)
+    await plc.write({ Counter: 0, 'Tank.Setpoint': 75.5 })
+    await plc.close()
     ```
 
 === "C++"
@@ -156,7 +179,7 @@ The C, C++ and C# examples in this wiki are fragments: put them inside `main` (C
 - Questions and bug reports: [GitHub issues](https://github.com/RowanRama/ciplink/issues)
 - Source: [github.com/RowanRama/ciplink](https://github.com/RowanRama/ciplink)
 - Packages: [PyPI](https://pypi.org/project/ciplink/), [crates.io](https://crates.io/crates/ciplink),
-  [NuGet](https://www.nuget.org/packages/Ciplink), [GitHub releases](https://github.com/RowanRama/ciplink/releases)
+  [NuGet](https://www.nuget.org/packages/Ciplink), [npm](https://www.npmjs.com/package/ciplink), [GitHub releases](https://github.com/RowanRama/ciplink/releases)
 
 ## Third-party licences
 

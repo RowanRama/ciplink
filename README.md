@@ -2,7 +2,7 @@
 
 # ciplink
 
-**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C# or Rust.**
+**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C#, Node.js or Rust.**
 
 [![CI](https://github.com/RowanRama/ciplink/actions/workflows/ci.yml/badge.svg)](https://github.com/RowanRama/ciplink/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/ciplink?logo=python&logoColor=white&label=PyPI)](https://pypi.org/project/ciplink/)
@@ -30,6 +30,7 @@ flowchart LR
     PY[Python] -->|PyO3| CORE
     CPP[C / C++] -->|C ABI| CORE
     CS[C# / .NET] -->|P/Invoke| CORE
+    JS[Node.js] -->|napi-rs| CORE
     RS[Rust] --> CORE
     CORE[[ciplink core<br/>Rust]] -->|EtherNet/IP| PLC[(Logix · Micro800<br/>SLC · MicroLogix)]
 ```
@@ -53,6 +54,7 @@ flowchart LR
 | 🐍 **Python 3.9+** | `pip install ciplink` |
 | 🦀 **Rust** | `cargo add ciplink` |
 | 🟣 **C# / .NET 8+** | `dotnet add package Ciplink` |
+| 🟢 **Node.js 18+** | `npm install ciplink` |
 | ⚙️ **C / C++** | `ciplink.h`, `ciplink.hpp` and prebuilt libraries on the [releases page](https://github.com/RowanRama/ciplink/releases) |
 
 The Python wheels and the NuGet package already contain the compiled core, so you don't need a Rust toolchain.
@@ -204,6 +206,7 @@ cargo test --workspace                # core, simulator, C ABI and the Python �
 uvx maturin build --release           # Python wheel, written to target/wheels/
 bash bindings/cpp/build_and_test.sh   # C++ binding
 dotnet test bindings/dotnet           # C# binding
+(cd bindings/node && npm ci && npm run build && npm test)   # Node.js binding
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how the parity fixtures are generated and how releases are published.
@@ -217,6 +220,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how the parity fixtures are generated
 | `crates/ciplink-py`, `ciplink/` | the Python extension module and package |
 | `crates/ciplink-ffi` | the C ABI and `ciplink.h` |
 | `bindings/cpp`, `bindings/dotnet` | the C++ and C# bindings |
+| `crates/ciplink-node`, `bindings/node` | the Node.js addon (napi-rs) and npm package |
 | `crates/ciplink-sim` | the simulated controller |
 </details>
 
