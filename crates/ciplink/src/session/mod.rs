@@ -214,17 +214,26 @@ pub(crate) trait Protocol: Send + 'static {
     fn attach_link_watch(&mut self, _watch: LinkWatch) {}
 }
 
-/// Tells the session that the link went down while nothing may be queued (a protocol whose library watches the
-/// link on its own thread): [`lost`](Self::lost) queues a no-op call, after which the session sees `connected()`
-/// false, moves to reconnecting and emits its events.
+/// Tells the session that the link went down or came back while nothing may be queued (a protocol whose library
+/// watches the link and reconnects on its own thread): [`lost`](Self::lost) queues a no-op call, after which the
+/// session sees `connected()` false, moves to reconnecting and emits its events; [`restored`](Self::restored) makes
+/// a reconnecting session try again now rather than at its next backoff step.
 #[derive(Clone)]
-pub(crate) struct LinkWatch(Arc<dyn Fn(Error) + Send + Sync>);
+pub(crate) struct LinkWatch {
+    lost: Arc<dyn Fn(Error) + Send + Sync>,
+    restored: Arc<dyn Fn() + Send + Sync>,
+}
 
+#[cfg_attr(not(feature = "opcua"), allow(dead_code))]
 impl LinkWatch {
     /// The link was lost because of `cause`. Does nothing unless the session is connected.
-    #[cfg_attr(not(feature = "opcua"), allow(dead_code))]
     pub(crate) fn lost(&self, cause: Error) {
-        (self.0)(cause);
+        (self.lost)(cause);
+    }
+
+    /// The link is back. Does nothing unless the session is reconnecting.
+    pub(crate) fn restored(&self) {
+        (self.restored)();
     }
 }
 
@@ -475,7 +484,8 @@ impl<P: Protocol> Session<P> {
             }),
         };
         let weak = Arc::downgrade(&session.shared);
-        let watch = LinkWatch(Arc::new(move |cause: Error| {
+        let restored_weak = weak.clone();
+        let lost = Arc::new(move |cause: Error| {
             let Some(shared) = weak.upgrade() else { return };
             let mut q = shared.lock_queue();
             if q.state != ConnectionState::Connected
@@ -491,7 +501,18 @@ impl<P: Protocol> Session<P> {
             q.jobs
                 .push_back(Queued::new(Job::Call(check, handle::Token::internal())));
             shared.wake.notify_one();
-        }));
+        });
+        let restored = Arc::new(move || {
+            let Some(shared) = restored_weak.upgrade() else {
+                return;
+            };
+            let mut q = shared.lock_queue();
+            if q.state == ConnectionState::Reconnecting && q.stopping.is_none() {
+                q.retry_at = Some(Instant::now());
+                shared.wake.notify_one();
+            }
+        });
+        let watch = LinkWatch { lost, restored };
         session.shared.lock_state().attach_link_watch(watch);
         session
     }

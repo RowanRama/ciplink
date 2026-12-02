@@ -788,6 +788,9 @@ async fn watch_events(
                     }
                     None => {
                         log::info!("ciplink opcua: reconnected ({mode:?})");
+                        if let Some(watch) = &state.watch {
+                            watch.restored(); // the session core follows now, not at its next backoff step
+                        }
                         tokio::spawn(refresh(
                             Arc::clone(&session),
                             Arc::clone(&state),
@@ -872,9 +875,12 @@ pub(crate) struct OpcUa {
 
 impl OpcUa {
     fn new(url: String, options: OpcUaOptions, session: &SessionOptions) -> Result<Self> {
+        // the host and port in the thread name, so the library's log lines say which server they are about
+        let endpoint = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+        let endpoint = endpoint.split('/').next().unwrap_or_default();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
-            .thread_name("ciplink-opcua")
+            .thread_name(format!("ciplink-opcua {endpoint}"))
             .enable_all()
             .build()
             .map_err(|e| {

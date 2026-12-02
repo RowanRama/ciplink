@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- :bug: OPC UA client: after a lost connection the driver turns `Connected` as soon as the library has reconnected,
+  instead of at the session's own next backoff step (up to `reconnect_max` later), when reads and writes were still
+  refused as reconnecting. The library's runtime threads are named after the server (`ciplink-opcua host:port`).
 - :bug: Tag server, MQTT: an `[mqtt]` tag list longer than `max_tags_per_sub` stops the start with a message,
   instead of a publisher that never sent a value, and `qos = 1` is refused in Sparkplug mode, where DDATA must go
   out at QoS 0. See [MQTT and Sparkplug B](server.md#mqtt-and-sparkplug-b).

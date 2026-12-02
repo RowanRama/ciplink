@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 
 use super::ConnectionState;
-use crate::Error;
+use crate::{CommKind, Error};
 
 /// A snapshot of a driver's connection diagnostics ([`Driver::stats`](crate::Driver::stats), on every driver with
 /// a session). Taking it never waits for I/O.
@@ -171,9 +171,9 @@ impl Traffic {
         self.timeouts.fetch_add(1, Relaxed);
     }
 
-    /// A receive failed with `error`: counted as a timeout if it says it timed out.
+    /// A receive failed with `error`: counted as a timeout if it is one.
     pub(crate) fn receive_failed(&self, error: &Error) {
-        if error.to_string().contains("timed out") {
+        if error.comm_kind() == Some(CommKind::Timeout) {
             self.timeout();
         }
     }
@@ -268,6 +268,7 @@ mod tests {
         t.received(&[1, 2], Duration::from_millis(2));
         t.receive_failed(&Error::comm(CommKind::Timeout, "socket timed out"));
         t.receive_failed(&Error::comm(CommKind::Lost, "socket connection broken"));
+        t.receive_failed(&Error::comm(CommKind::Lost, "lost: the peer timed out")); // only the kind counts
         let mut s = SessionStats::default();
         t.fill(&mut s);
         assert_eq!((s.requests, s.replies, s.timeouts), (2, 2, 1));

@@ -466,6 +466,37 @@ fn a_lost_connection_reconnects_and_subscriptions_resume() {
 }
 
 #[test]
+fn the_connection_state_follows_the_library_reconnect_at_once() {
+    let sim = sim();
+    let session = SessionOptions {
+        reconnect_min: Duration::from_millis(50),
+        reconnect_max: Duration::from_secs(2),
+        ..SessionOptions::default()
+    };
+    let d = OpcUaDriver::with_session(&sim.url(), options(), session).expect("driver");
+    assert!(d.open().expect("open"));
+    sim.refuse_connections(true);
+    sim.close_connections();
+    wait_for("reconnecting", || {
+        d.connection_state() == ConnectionState::Reconnecting
+    });
+    // long enough for the session core's own backoff and the library's to drift apart
+    wait_for("the backoff to grow", || {
+        d.stats().state_duration >= Duration::from_secs(6)
+    });
+    sim.refuse_connections(false);
+    wait_for("the library to reconnect", || d.connected());
+    let up = Instant::now();
+    wait_for("the session core to follow", || {
+        d.connection_state() == ConnectionState::Connected
+    });
+    // not at the core's next backoff step, up to reconnect_max away
+    assert!(up.elapsed() < Duration::from_millis(500), "{:?}", up.elapsed());
+    assert!(d.read(&[sim.node_id("Line1.Count").as_str()]).is_ok());
+    d.close().expect("close");
+}
+
+#[test]
 fn after_a_server_restart_subscriptions_are_made_again_with_their_new_ids() {
     let mut sim = sim();
     let d = OpcUaDriver::with_session(&sim.url(), options(), fast_reconnect()).expect("driver");
