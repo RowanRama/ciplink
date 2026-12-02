@@ -69,6 +69,19 @@ done; every binding also closes it when the driver is released.
     std::cout << plc.get_plc_name() << "\n";
     ```
 
+=== "Java"
+
+    ```java
+    import io.github.rowanrama.ciplink.*;
+
+    try (LogixDriver plc = new LogixDriver("192.0.2.10")) {   // close() frees it
+        plc.open();
+        System.out.println(plc.getPlcName());
+    }
+    ```
+
+    See [Java](java.md) for the rest of the Java API.
+
 === "C"
 
     ```c

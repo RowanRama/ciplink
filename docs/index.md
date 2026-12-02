@@ -38,7 +38,7 @@ flowchart LR
     dotnet add package Ciplink
     ```
 
-    .NET 8 or later. The package contains the native library for Windows x64, Linux x64 and macOS.
+    .NET 8 or later. The package contains the native library for Windows x64, Linux x64 and arm64, and macOS.
 
 === "Java"
 

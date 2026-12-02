@@ -205,8 +205,8 @@ jobs:
       - name: Check the package holds every runtime
         run: |
           unzip -l nupkg/*.nupkg | tee contents.txt
-          for lib in win-x64/native/ciplink.dll linux-x64/native/libciplink.so osx-arm64/native/libciplink.dylib \
-                     osx-x64/native/libciplink.dylib; do
+          for lib in win-x64/native/ciplink.dll linux-x64/native/libciplink.so linux-arm64/native/libciplink.so \
+                     osx-arm64/native/libciplink.dylib osx-x64/native/libciplink.dylib; do
             grep -q " runtimes/$lib$" contents.txt || { echo "missing runtimes/$lib"; exit 1; }
           done
       - uses: NuGet/login@v1
