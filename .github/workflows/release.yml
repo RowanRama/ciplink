@@ -2,7 +2,8 @@ name: release
 
 # Push a tag like v0.3.0 to build, test and publish ciplink: wheels and an sdist to PyPI, the ciplink crate to
 # crates.io, the C# binding to NuGet, the Go module tag bindings/go/vX.Y.Z (only when the GO_TAG_TOKEN secret is
-# set), and a GitHub release with the C header, prebuilt C libraries and the ciplink-server executables.
+# set), the Java binding to Maven Central (once its secrets are set), and a GitHub release with the C header,
+# prebuilt C libraries and the ciplink-server executables.
 # See "Releasing" in CONTRIBUTING.md.
 on:
   push:
@@ -31,6 +32,7 @@ jobs:
               "python/ciplink/_version.py": re.search(r'__version__ = "(.+)"', open("python/ciplink/_version.py").read())[1],
               "Cargo.toml": tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"],
               "Ciplink.csproj": re.search(r"<Version>(.+)</Version>", open("bindings/dotnet/Ciplink/Ciplink.csproj").read())[1],
+              "bindings/java/pom.xml": re.search(r"<artifactId>ciplink</artifactId>\s*<version>(.+?)</version>", open("bindings/java/pom.xml").read())[1],
               "crates/ciplink-server/Cargo.toml (ciplink)": tomllib.load(open("crates/ciplink-server/Cargo.toml", "rb"))["dependencies"]["ciplink"]["version"],
           }
           bad = {f: v for f, v in versions.items() if f"v{v}" != tag}
@@ -128,7 +130,8 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
 
-  # crates/ciplink-ffi per platform: an archive for the GitHub release, and the shared library for the NuGet package;
+  # crates/ciplink-ffi per platform: an archive for the GitHub release, and the shared library for the NuGet package
+  # and the Maven jar;
   # and the ciplink-server executable, in an archive of its own
   ffi:
     needs: version
@@ -138,6 +141,7 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, rid: linux-x64, shared: libciplink.so, static: libciplink.a }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, rid: linux-arm64, shared: libciplink.so, static: libciplink.a }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, rid: win-x64, shared: ciplink.dll, static: ciplink.lib, import: ciplink.dll.lib }
           - { os: macos-latest, target: aarch64-apple-darwin, rid: osx-arm64, shared: libciplink.dylib, static: libciplink.a }
           - { os: macos-latest, target: x86_64-apple-darwin, rid: osx-x64, shared: libciplink.dylib, static: libciplink.a }
@@ -202,8 +206,8 @@ jobs:
       - name: Check the package holds every runtime
         run: |
           unzip -l nupkg/*.nupkg | tee contents.txt
-          for lib in win-x64/native/ciplink.dll linux-x64/native/libciplink.so osx-arm64/native/libciplink.dylib \
-                     osx-x64/native/libciplink.dylib; do
+          for lib in win-x64/native/ciplink.dll linux-x64/native/libciplink.so linux-arm64/native/libciplink.so \
+                     osx-arm64/native/libciplink.dylib osx-x64/native/libciplink.dylib; do
             grep -q " runtimes/$lib$" contents.txt || { echo "missing runtimes/$lib"; exit 1; }
           done
       - uses: NuGet/login@v1
@@ -265,6 +269,62 @@ jobs:
           git push "https://x-access-token:${GO_TAG_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$tag"
           # ask the module proxy for it, so pkg.go.dev lists the version
           GOPROXY=https://proxy.golang.org go list -m "github.com/RowanRama/ciplink/bindings/go@${GITHUB_REF_NAME}"
+
+  # The Java binding: one jar with every platform's native library under JNA's resource prefixes, built and checked on
+  # every tag and kept as an artifact. Publishing to Maven Central is inert until the maintainer adds the secrets of the
+  # "maven-central" environment: MAVEN_CENTRAL_USERNAME and MAVEN_CENTRAL_PASSWORD (a Central Portal user token for the
+  # io.github.rowanrama namespace), MAVEN_GPG_PRIVATE_KEY (an armored private key whose public key is on a key server)
+  # and MAVEN_GPG_PASSPHRASE. See "Releasing" in CONTRIBUTING.md.
+  maven:
+    needs: [ffi, wheels, sdist]
+    runs-on: ubuntu-latest
+    environment: maven-central
+    env:
+      MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+    defaults:
+      run:
+        working-directory: bindings/java
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          server-id: central
+          server-username: MAVEN_CENTRAL_USERNAME
+          server-password: MAVEN_CENTRAL_PASSWORD
+          gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ffi-*
+          merge-multiple: true
+          path: ffi/
+      - name: Lay out the native libraries as JNA resource prefixes
+        run: |
+          for pair in win-x64:win32-x86-64 linux-x64:linux-x86-64 linux-arm64:linux-aarch64 osx-arm64:darwin-aarch64 osx-x64:darwin-x86-64; do
+            mkdir -p "natives/${pair#*:}"
+            cp "$GITHUB_WORKSPACE/ffi/runtimes/${pair%%:*}/native/"* "natives/${pair#*:}/"
+          done
+      - name: mvn package
+        run: mvn -B package -DskipTests -Dciplink.natives="$PWD/natives"
+      - name: Check the jar holds every native library
+        run: |
+          unzip -l target/ciplink-*[0-9].jar | tee contents.txt
+          for lib in win32-x86-64/ciplink.dll linux-x86-64/libciplink.so linux-aarch64/libciplink.so darwin-aarch64/libciplink.dylib darwin-x86-64/libciplink.dylib; do
+            grep -q " $lib$" contents.txt || { echo "missing $lib"; exit 1; }
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: maven-jar
+          path: bindings/java/target/ciplink-*.jar
+          if-no-files-found: error
+      - name: mvn deploy to Maven Central
+        if: env.MAVEN_CENTRAL_USERNAME != ''
+        run: mvn -B deploy -P release -DskipTests -Dciplink.natives="$PWD/natives"
+        env:
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
 
   github-release:
     needs: [ffi, pypi]

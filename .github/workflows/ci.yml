@@ -214,6 +214,29 @@ jobs:
             go test -race -count=1 ./...
           fi
 
+  java:
+    name: java (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # compiled for Java 11 (maven.compiler.release), run on 21
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: build the native library
+        run: cargo build --release -p ciplink-ffi
+      - name: mvn test
+        working-directory: bindings/java
+        run: mvn -B -P release "-Dgpg.skip" verify   # the tests, and the javadoc the release needs
+
   # the wiki builds without warnings: no broken links, missing pages or failed API docs
   docs:
     runs-on: ubuntu-latest

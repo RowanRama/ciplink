@@ -9,6 +9,14 @@
   and failed tags `*ciplink.TagError` values that match their status and kinds with `errors.Is`. `SetLogHandler`
   shows the log and the hex dump; the ABI version is checked when the package loads. Its versions are the tags
   `bindings/go/vX.Y.Z`. See [Go](go.md).
+- :sparkles: Java binding (`io.github.rowanrama:ciplink`, Java 11+), a thin JNA wrapper over the C library: Logix,
+  SLC, generic CIP, Modbus TCP / RTU, S7comm-plus, classic S7 and OPC UA drivers, the adapter, trends and the tag
+  server; `CompletableFuture` async calls whose `cancel` takes back a queued request, subscriptions on a daemon thread
+  delivered to listeners and as a `Flow.Publisher`, connection listeners, `SessionStats`, `maxQueue` /
+  `requestDeadline`, the log (and hex dump) through `Ciplink.setLogListener`, the ABI check on load, and a
+  `CiplinkException` subclass per status. The jar carries the native library for Windows x64, Linux x64 and arm64,
+  and macOS; the release publishes it to Maven Central once the maintainer adds the `maven-central` secrets. The
+  release's C library and ciplink-server archives and the NuGet package gain linux-arm64. See [Java](java.md).
 - :bug: Logix, SLC and `CIPDriver`: `socket_timeout` bounds each reply in all, as Modbus already did; a reply that
   trickled in, each piece within the timeout, could wait far longer. Defaults are unchanged, and None still waits
   forever. S7comm-plus keeps its per-read timeout, since a large browse reply streams in for seconds. See

@@ -1,6 +1,6 @@
 # ciplink
 
-**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C#, Go or Rust.**
+**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C#, Go, Java or Rust.**
 
 ciplink is a fork of [pycomm3](https://github.com/ottowayi/pycomm3) rebuilt on a shared Rust core. Every language
 calls the same driver, so tag reads, packet packing and error handling behave the same everywhere. In Python it
@@ -12,6 +12,7 @@ flowchart LR
     CPP[C / C++] -->|C ABI| CORE
     CS[C# / .NET] -->|P/Invoke| CORE
     GO[Go] -->|cgo| CORE
+    JV[Java] -->|JNA| CORE
     RS[Rust] --> CORE
     CORE[[ciplink core<br/>Rust]] -->|EtherNet/IP| PLC[(Logix · Micro800<br/>SLC · MicroLogix)]
 ```
@@ -38,7 +39,20 @@ flowchart LR
     dotnet add package Ciplink
     ```
 
-    .NET 8 or later. The package contains the native library for Windows x64, Linux x64 and macOS.
+    .NET 8 or later. The package contains the native library for Windows x64, Linux x64 and arm64, and macOS.
+
+=== "Java"
+
+    ```xml
+    <dependency>
+      <groupId>io.github.rowanrama</groupId>
+      <artifactId>ciplink</artifactId>
+      <version>0.3.7</version>
+    </dependency>
+    ```
+
+    Java 11 or later. The jar contains the native library for Windows x64, Linux x64 and arm64, and macOS. See
+    [Java](java.md).
 
 === "Go"
 
@@ -127,6 +141,19 @@ that tag's result rather than thrown, so one bad tag never fails a whole batch.
     _, err = plc.Write(ctx, ciplink.WriteItem{Tag: "Counter", Value: 0}, ciplink.WriteItem{Tag: "Tank.Setpoint", Value: 75.5})
     ```
 
+=== "Java"
+
+    ```java
+    import io.github.rowanrama.ciplink.*;
+
+    try (LogixDriver plc = new LogixDriver("192.0.2.10")) {
+        plc.open();
+        Tag counter = plc.read("Counter");
+        System.out.println(counter.isOk() ? counter.name() + " = " + counter.value() : counter.error());
+        plc.write(Map.entry("Counter", 0), Map.entry("Tank.Setpoint", 75.5));
+    }
+    ```
+
 === "C++"
 
     ```cpp
@@ -177,7 +204,7 @@ that tag's result rather than thrown, so one bad tag never fails a whole batch.
 | **Hardware evidence** | which models and firmware have been run on real devices, and what has only run against the simulator: [Hardware compatibility](hardware.md) |
 | **Extras** | [tag descriptions](descriptions.md), PLC clock, [device discovery and RSWho-style browsing](browsing.md), [controller-side trends](trends.md), a [tag server](server.md) for web apps, an opt-in [adapter](adapter.md) role, and a [simulated controller](simulator.md) for tests |
 
-The C, C++, C# and Go examples in this wiki are fragments: put them inside `main` (C, C++, Go, with a
+The C, C++, C#, Go and Java examples in this wiki are fragments: put them inside `main` (C, C++, Go, Java, with a
 `ctx context.Context` for Go) or a top-level program (C#). Rust examples run inside a function that returns `ciplink::Result<()>` or
 `Result<(), Box<dyn std::error::Error>>`.
 
@@ -186,11 +213,12 @@ The C, C++, C# and Go examples in this wiki are fragments: put them inside `main
 - Questions and bug reports: [GitHub issues](https://github.com/RowanRama/ciplink/issues)
 - Source: [github.com/RowanRama/ciplink](https://github.com/RowanRama/ciplink)
 - Packages: [PyPI](https://pypi.org/project/ciplink/), [crates.io](https://crates.io/crates/ciplink),
-  [NuGet](https://www.nuget.org/packages/Ciplink), [GitHub releases](https://github.com/RowanRama/ciplink/releases)
+  [NuGet](https://www.nuget.org/packages/Ciplink), [Maven Central](https://central.sonatype.com/artifact/io.github.rowanrama/ciplink),
+  [GitHub releases](https://github.com/RowanRama/ciplink/releases)
 
 ## Third-party licences
 
-ciplink is MIT licensed. The OPC UA client in the Python package and the C library (and so the C++, C# and Go
+ciplink is MIT licensed. The OPC UA client in the Python package and the C library (and so the C++, C#, Go and Java
 bindings) includes [async-opcua](https://github.com/freeopcua/async-opcua), licensed under the
 [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); its source is available from that repository and from
 [crates.io](https://crates.io/crates/async-opcua).

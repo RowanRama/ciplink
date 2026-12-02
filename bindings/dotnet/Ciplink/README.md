@@ -3,7 +3,7 @@
 Read and write tags on Allen-Bradley PLCs over EtherNet/IP from .NET.
 
 Ciplink is the .NET binding of [ciplink](https://github.com/RowanRama/ciplink), a fork of pycomm3 rebuilt on a
-shared Rust core. The native library ships inside this package for Windows x64, Linux x64 and macOS (Apple
+shared Rust core. The native library ships inside this package for Windows x64, Linux x64 and arm64, and macOS (Apple
 Silicon and Intel), so there is nothing else to install.
 
 - **Controllers:** ControlLogix, CompactLogix, GuardLogix and Micro800 (`LogixDriver`); SLC 500 and MicroLogix
