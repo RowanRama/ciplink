@@ -183,7 +183,7 @@ The C, C++ and C# examples in this wiki are fragments: put them inside `main` (C
 
 ## Third-party licences
 
-ciplink is MIT licensed. The OPC UA client in the Python package and the C library (and so the C++ and C#
-bindings) includes [async-opcua](https://github.com/freeopcua/async-opcua), licensed under the
+ciplink is MIT licensed. The OPC UA client in the Python package, the C library (and so the C++ and C#
+bindings) and the Node.js addon includes [async-opcua](https://github.com/freeopcua/async-opcua), licensed under the
 [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); its source is available from that repository and from
 [crates.io](https://crates.io/crates/async-opcua).

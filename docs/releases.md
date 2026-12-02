@@ -9,7 +9,7 @@
   cancel a queued request, `CiplinkError` with `kind` and `commKind`, `stats()`, `maxQueue` / `requestDeadline`, the
   log and hex dump through `setLogCallback`, and an ABI check when the addon loads. 64-bit integers are `bigint`, raw
   bytes `Buffer`. Prebuilt addons for win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu and darwin-arm64 as optional
-  packages. See [Node.js](node.md).
+  packages, which include async-opcua (MPL-2.0) like the other bindings. See [Node.js](node.md).
 - :bug: Logix, SLC and `CIPDriver`: `socket_timeout` bounds each reply in all, as Modbus already did; a reply that
   trickled in, each piece within the timeout, could wait far longer. Defaults are unchanged, and None still waits
   forever. S7comm-plus keeps its per-read timeout, since a large browse reply streams in for seconds. See
