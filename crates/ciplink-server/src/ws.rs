@@ -29,6 +29,10 @@ pub const PROTOCOL: u64 = 1;
 pub const FEATURES: [&str; 4] = ["info", "momentary", "readback", "errors"];
 /// Control messages a connection may have queued; one more closes it (a client that does not read).
 pub const CONTROL_MAX: usize = 1000;
+/// Their total size: a message past it closes the connection (one message alone always fits).
+pub const CONTROL_MAX_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
+/// How much of a bad message an error reply quotes.
+const QUOTE_MAX: usize = 100;
 /// Largest WebSocket message (and frame) a client may send.
 pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
 /// Client messages of one connection the service may have queued; one more closes the connection with 1008.
@@ -54,6 +58,8 @@ pub struct Outbox {
 #[derive(Default)]
 struct Queue {
     control: VecDeque<String>,
+    /// the bytes of `control`
+    control_bytes: usize,
     values: IndexMap<String, Arc<str>>,
     close: Option<(u16, &'static str)>,
 }
@@ -72,16 +78,21 @@ impl Outbox {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Queues a control message; past [`CONTROL_MAX`] the connection is closed instead.
+    /// Queues a control message; past [`CONTROL_MAX`] or [`CONTROL_MAX_BYTES`] the connection is closed instead.
     pub fn send(&self, message: Json) {
+        let text = message.to_string();
         {
             let mut queue = self.lock();
-            if queue.control.len() >= CONTROL_MAX {
+            let full = queue.control.len() >= CONTROL_MAX
+                || (!queue.control.is_empty()
+                    && queue.control_bytes + text.len() > CONTROL_MAX_BYTES);
+            if full {
                 queue
                     .close
                     .get_or_insert((1008, "too many messages queued"));
             } else {
-                queue.control.push_back(message.to_string());
+                queue.control_bytes += text.len();
+                queue.control.push_back(text);
             }
         }
         self.notify.notify_one();
@@ -118,6 +129,7 @@ impl Outbox {
                     return Next::Close(code, reason);
                 }
                 let mut out: Vec<String> = queue.control.drain(..).collect();
+                queue.control_bytes = 0;
                 if !queue.values.is_empty() {
                     let mut text = String::from(r#"{"op":"values","d":{"#);
                     for (i, (name, entry)) in
@@ -240,7 +252,11 @@ pub fn handle(service: &mut TagService, id: ClientId, outbox: &Outbox, text: &st
         }
     };
     let Json::Object(msg) = msg else {
-        outbox.send(json!({"op": "error", "id": null, "error": format!("{}: not an object", py_repr(text))}));
+        let quote = match text.char_indices().nth(QUOTE_MAX) {
+            Some((end, _)) => format!("{}...", py_repr(&text[..end])),
+            None => py_repr(text),
+        };
+        outbox.send(json!({"op": "error", "id": null, "error": format!("{quote}: not an object")}));
         return;
     };
     let msg_id = msg.get("id").cloned().unwrap_or(Json::Null);

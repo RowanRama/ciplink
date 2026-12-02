@@ -12,7 +12,7 @@ use crate::config::parse_config;
 use crate::kinds::PlcState;
 use crate::testing::{Fake, TempDir, atomic, audit_lines, wait_for};
 use crate::values::Entry;
-use crate::ws::{self, CONTROL_MAX, Next, Outbox};
+use crate::ws::{self, CONTROL_MAX, CONTROL_MAX_BYTES, Next, Outbox};
 
 fn config() -> Json {
     json!({
@@ -1007,6 +1007,27 @@ async fn a_connection_with_too_many_control_messages_queued_is_closed() {
         outbox.next().await,
         Next::Close(1008, "too many messages queued")
     );
+}
+
+#[tokio::test]
+async fn a_connection_with_too_many_control_bytes_queued_is_closed() {
+    let outbox = Outbox::default();
+    let big = "x".repeat(CONTROL_MAX_BYTES); // one message alone always goes
+    outbox.send(json!({"op": "error", "error": big}));
+    assert!(!outbox.closing());
+    outbox.send(json!({"op": "ack", "id": 1}));
+    assert_eq!(
+        outbox.next().await,
+        Next::Close(1008, "too many messages queued")
+    );
+    // what the sender took no longer counts
+    let outbox = Outbox::default();
+    let half = "x".repeat(CONTROL_MAX_BYTES / 2);
+    outbox.send(json!({"op": "error", "error": half}));
+    assert!(matches!(outbox.next().await, Next::Send(m) if m.len() == 1));
+    outbox.send(json!({"op": "error", "error": half}));
+    outbox.send(json!({"op": "ack", "id": 1}));
+    assert!(!outbox.closing());
 }
 
 #[tokio::test(start_paused = true)]

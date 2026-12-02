@@ -420,6 +420,11 @@ async fn bad_requests() {
     ws.hello("s3cret").await;
     ws.send_text("not json").await;
     assert_eq!(ws.until_op("error").await["id"], Json::Null);
+    ws.send_text("[1]").await;
+    assert_eq!(ws.until_op("error").await["error"], "'[1]': not an object");
+    ws.send_text(&format!("[{}]", "1,".repeat(1000) + "1")).await;
+    let quoted = ws.until_op("error").await["error"].as_str().unwrap().to_owned();
+    assert!(quoted.len() < 130 && quoted.ends_with("...: not an object"), "{quoted}");
     ws.send(json!({"op": "frobnicate", "id": 3})).await;
     assert_eq!(
         ws.until_op("error").await,

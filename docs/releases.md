@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- :bug: Tag server: the replies waiting for a WebSocket client that does not read are capped at 4 MiB as well as at
+  1000 messages, and an error reply quotes at most the first 100 characters of a bad message, so one connection can
+  no longer make the server hold about a gigabyte. See [Limits](server.md#limits).
 - :bug: Tag server, classic S7 PLCs: OPC UA writes to a BYTE, WORD, DWORD or LWORD tag and reads of an array of
   them failed with `BadTypeMismatch`, and a DWORD array (S7 or S7comm-plus) was shown to clients as a BOOL array.
   Only Logix holds bit strings as lists of BOOLs.

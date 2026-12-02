@@ -712,7 +712,7 @@ The server is meant to face a plant network, so one client cannot take it over:
 | client not heard from (the server pings every third of it; a pong counts) | `idle_timeout_ms` | closed with **1001**, its subscriptions released and buttons let go |
 | client does not take a message (it stopped reading) | `send_timeout_ms` | dropped, as above |
 | message or frame over 1 MiB | | closed |
-| more than 256 messages or 4 MiB waiting for the server, or 1000 replies waiting for the client | | closed with **1008** |
+| more than 256 messages or 4 MiB waiting for the server, or 1000 replies or 4 MiB of them waiting for the client | | closed with **1008** |
 | WebSockets open at once | `max_sessions` | `/ws` answers **503** |
 | HTTP connections open at once (a WebSocket stops counting once upgraded) | `max_sessions` + 64 | the next one waits to be accepted |
 | request headers (or a TLS handshake) not all sent in time, an idle keep-alive connection included | `hello_timeout_ms` | closed |
