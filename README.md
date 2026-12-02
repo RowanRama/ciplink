@@ -2,7 +2,7 @@
 
 # ciplink
 
-**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C# or Rust.**
+**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C#, Go or Rust.**
 
 [![CI](https://github.com/RowanRama/ciplink/actions/workflows/ci.yml/badge.svg)](https://github.com/RowanRama/ciplink/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/ciplink?logo=python&logoColor=white&label=PyPI)](https://pypi.org/project/ciplink/)
@@ -53,6 +53,7 @@ flowchart LR
 | 🐍 **Python 3.9+** | `pip install ciplink` |
 | 🦀 **Rust** | `cargo add ciplink` |
 | 🟣 **C# / .NET 8+** | `dotnet add package Ciplink` |
+| 🐹 **Go 1.21+** | `go get github.com/RowanRama/ciplink/bindings/go` (cgo, with the C library of a release; see [Go](https://rowanrama.github.io/ciplink/go/)) |
 | ⚙️ **C / C++** | `ciplink.h`, `ciplink.hpp` and prebuilt libraries on the [releases page](https://github.com/RowanRama/ciplink/releases) |
 
 The Python wheels and the NuGet package already contain the compiled core, so you don't need a Rust toolchain.
@@ -197,13 +198,14 @@ cargo run -p ciplink-sim -- --config tools/sim/example_controller.json --port 44
 ## Build from source
 
 You need Rust (stable). The Python package also needs Python 3.9+ with [uv](https://docs.astral.sh/uv/), and the
-C# binding needs the .NET 8+ SDK.
+C# binding needs the .NET 8+ SDK, and the Go binding Go 1.21+ with a C compiler for cgo.
 
 ```sh
 cargo test --workspace                # core, simulator, C ABI and the Python ↔ Rust parity harness
 uvx maturin build --release           # Python wheel, written to target/wheels/
 bash bindings/cpp/build_and_test.sh   # C++ binding
 dotnet test bindings/dotnet           # C# binding
+(cd bindings/go && go test ./...)     # Go binding (Windows: target/release on PATH)
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how the parity fixtures are generated and how releases are published.
@@ -216,7 +218,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how the parity fixtures are generated
 | `crates/ciplink` | the Rust driver core |
 | `crates/ciplink-py`, `ciplink/` | the Python extension module and package |
 | `crates/ciplink-ffi` | the C ABI and `ciplink.h` |
-| `bindings/cpp`, `bindings/dotnet` | the C++ and C# bindings |
+| `bindings/cpp`, `bindings/dotnet`, `bindings/go` | the C++, C# and Go bindings |
 | `crates/ciplink-sim` | the simulated controller |
 </details>
 

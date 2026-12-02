@@ -176,6 +176,44 @@ jobs:
       - name: dotnet test
         run: dotnet test bindings/dotnet
 
+  # the Go binding (cgo) against the simulators, at the go.mod minimum; with the race detector on Linux
+  go:
+    name: go (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: bindings/go
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: bindings/go/go.mod
+          cache: false  # no dependencies
+      - name: build the native library
+        working-directory: .
+        run: cargo build --release -p ciplink-ffi
+      - name: build the simulator
+        # the tests build it too; building it here keeps that compile out of go test's timeout
+        working-directory: .
+        run: cargo build -p ciplink-sim
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            # ciplink.dll is loaded from PATH
+            PATH="$(cygpath -u "$GITHUB_WORKSPACE")/target/release:$PATH" go test -count=1 ./...
+          else
+            go test -race -count=1 ./...
+          fi
+
   # the wiki builds without warnings: no broken links, missing pages or failed API docs
   docs:
     runs-on: ubuntu-latest

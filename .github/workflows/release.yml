@@ -1,8 +1,8 @@
 name: release
 
 # Push a tag like v0.3.0 to build, test and publish ciplink: wheels and an sdist to PyPI, the ciplink crate to
-# crates.io, the C# binding to NuGet, and a GitHub release with the C header, prebuilt C libraries and the
-# ciplink-server executables.
+# crates.io, the C# binding to NuGet, the Go module tag bindings/go/vX.Y.Z (only when the GO_TAG_TOKEN secret is
+# set), and a GitHub release with the C header, prebuilt C libraries and the ciplink-server executables.
 # See "Releasing" in CONTRIBUTING.md.
 on:
   push:
@@ -214,6 +214,57 @@ jobs:
         run: dotnet nuget push nupkg/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
         env:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+
+  # The Go module is the source in bindings/go, published by a tag bindings/go/vX.Y.Z (Go's rule for a module in a
+  # subdirectory of a repository); it links the C library of the ffi archives. This job builds and vets it against
+  # the released Linux library and keeps its source as an artifact; it pushes the module tag only when the
+  # GO_TAG_TOKEN secret is set (a token that may push tags to this repository), so it is inert until then.
+  go:
+    needs: [ffi, wheels, sdist]
+    runs-on: ubuntu-latest
+    environment: go
+    permissions:
+      contents: read
+    env:
+      GO_TAG_TOKEN: ${{ secrets.GO_TAG_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # else its read-only token is sent with the tag push
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: bindings/go/go.mod
+          cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ffi-linux-x64
+          path: ffi/
+      - name: Build against the released library
+        run: |
+          cmp crates/ciplink-ffi/include/ciplink.h bindings/go/include/ciplink.h
+          tar -xzf "ffi/ciplink-ffi-${GITHUB_REF_NAME}-linux-x64.tar.gz" -C ffi
+          lib="$PWD/ffi/ciplink-ffi-${GITHUB_REF_NAME}-linux-x64/lib"
+          cd bindings/go
+          export CGO_LDFLAGS="-L$lib -Wl,-rpath,$lib"
+          go vet ./...
+          go test -c -o /dev/null .
+      - name: Pack the module source
+        run: |
+          mkdir -p out
+          (cd bindings && zip -qr "../out/ciplink-go-${GITHUB_REF_NAME}.zip" go)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: go-module
+          path: out/
+          if-no-files-found: error
+      - name: Tag the Go module
+        if: env.GO_TAG_TOKEN != ''
+        run: |
+          tag="bindings/go/${GITHUB_REF_NAME}"
+          git tag "$tag" "$GITHUB_SHA"
+          git push "https://x-access-token:${GO_TAG_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$tag"
+          # ask the module proxy for it, so pkg.go.dev lists the version
+          GOPROXY=https://proxy.golang.org go list -m "github.com/RowanRama/ciplink/bindings/go@${GITHUB_REF_NAME}"
 
   github-release:
     needs: [ffi, pypi]
