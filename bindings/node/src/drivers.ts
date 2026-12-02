@@ -88,7 +88,8 @@ export abstract class CipCommon extends Driver {
 
   /**
    * {@link browsePort}, calling `found` with each node as it answers (in any order). Resolves once the scan is
-   * over; aborting `options.signal` stops it early (the promise then resolves).
+   * over; aborting `options.signal` stops it early (the promise then resolves). If `found` throws, the scan stops
+   * and the promise rejects with that error.
    */
   scanPort(
     route: string,
@@ -101,21 +102,35 @@ export abstract class CipCommon extends Driver {
     const onAbort = () => token.cancel()
     signal?.addEventListener('abort', onAbort, { once: true })
     if (signal?.aborted) token.cancel()
+    let thrown: { error: unknown } | null = null // what `found` threw: the scan stops and the promise rejects with it
     return new Promise<void>((resolve, reject) => {
-      sync(() =>
-        this.native.scanPort(route, port, options?.nodes ?? null, options?.workers ?? 16, token, (item) => {
-          if (!item.end) {
-            if (!signal?.aborted) found(item.node)
-            return
-          }
-          signal?.removeEventListener('abort', onAbort)
-          if (item.error) {
-            reject(convertError(new Error(item.error)))
-          } else {
-            resolve()
-          }
-        }),
-      )
+      try {
+        sync(() =>
+          this.native.scanPort(route, port, options?.nodes ?? null, options?.workers ?? 16, token, (item) => {
+            if (!item.end) {
+              if (signal?.aborted || thrown) return
+              try {
+                found(item.node)
+              } catch (error) {
+                thrown = { error }
+                token.cancel()
+              }
+              return
+            }
+            signal?.removeEventListener('abort', onAbort)
+            if (thrown) {
+              reject(thrown.error)
+            } else if (item.error) {
+              reject(convertError(new Error(item.error)))
+            } else {
+              resolve()
+            }
+          }),
+        )
+      } catch (e) {
+        signal?.removeEventListener('abort', onAbort)
+        throw e
+      }
     })
   }
 }

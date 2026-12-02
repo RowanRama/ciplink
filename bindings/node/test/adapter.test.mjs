@@ -81,6 +81,7 @@ test('the tag server serves until stopped', async () => {
     '[server]\naudit_log = ""\npages_file = ""\n[plc.P]\npath = "192.0.2.1"\nmock_tags = "tags.json"\n[token.t]\nsecret = "s"\n',
   )
   const server = await TagServer.start(config, { mock: true, port: 0 })
+  assert.ok(server.keepAlive.hasRef()) // a running server keeps the process alive
   assert.match(server.address, /^127\.0\.0\.1:/)
   let health = ''
   // 503, with the same body, until the PLC is connected
@@ -89,6 +90,7 @@ test('the tag server serves until stopped', async () => {
     return health.includes('"P":{"state":"connected"')
   }, 'the mock PLC to connect')
   await server.stop()
+  assert.equal(server.keepAlive, null)
   await server.stop() // twice is fine
   await assert.rejects(TagServer.start('no/such/tagserver.toml'), (e) => e.kind === 'invalid_argument')
 })

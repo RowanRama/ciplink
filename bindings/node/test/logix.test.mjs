@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
+import { Worker } from 'node:worker_threads'
 import { repo, startSim, waitFor } from './sim.mjs'
 
 const require = createRequire(import.meta.url)
@@ -356,6 +357,61 @@ describe('session', () => {
     assert.deepEqual(seen, [1, 2])
   })
 
+  test('a busy JavaScript thread gets the latest value and a drop count, not a backlog of batches', async () => {
+    const plc = await openPlc()
+    const tag = 'udint1'
+    const original = (await plc.read(tag)).value
+    await plc.write(tag, 0)
+    const sub = plc.subscribe(tag, { interval: 10 })
+    const batches = []
+    sub.on('changes', (c) => batches.push(c))
+    await waitFor(() => batches.length === 1, 'the first value')
+
+    // a worker thread keeps changing the tag while this thread is blocked: flags are [writes, stop, stopped]
+    const flags = new Int32Array(new SharedArrayBuffer(12))
+    const worker = new Worker(
+      `const { workerData: d, parentPort } = require('node:worker_threads')
+      const flags = new Int32Array(d.flags)
+      ;(async () => {
+        const w = new (require(d.lib).LogixDriver)(d.address)
+        await w.open()
+        parentPort.postMessage('ready')
+        for (let v = 1; !Atomics.load(flags, 1); v++) {
+          await w.write(d.tag, v)
+          Atomics.store(flags, 0, v)
+        }
+        await w.close()
+        Atomics.store(flags, 2, 1)
+      })()`,
+      {
+        eval: true,
+        workerData: { lib: join(repo, 'bindings', 'node', 'dist', 'index.js'), address: logix.address, tag, flags: flags.buffer },
+      },
+    )
+    await new Promise((resolve) => worker.once('message', resolve))
+    // 30 polls while the values change (bounded, so a stuck poll fails instead of hanging)
+    const polled = plc.stats().replies
+    const end = Date.now() + 10000
+    while ((plc.stats().replies < polled + 30 || Atomics.load(flags, 0) < 30) && Date.now() < end) {}
+    const blocked = { polls: plc.stats().replies - polled, writes: Atomics.load(flags, 0) }
+    Atomics.store(flags, 1, 1)
+    while (!Atomics.load(flags, 2) && Date.now() < end + 5000) {}
+    assert.ok(blocked.polls >= 30 && blocked.writes >= 30, JSON.stringify(blocked))
+    await worker.terminate()
+
+    await plc.write(tag, 4000000000)
+    await waitFor(() => batches.at(-1).results[0].value === 4000000000, 'the last write')
+    const later = batches.slice(1)
+    assert.ok(later.length < 10, `${later.length} batches after the block`)
+    assert.ok(
+      later.reduce((n, c) => n + c.dropped, 0) > 0,
+      'changes replaced while the thread was blocked are counted',
+    )
+    sub.close()
+    await plc.write(tag, original)
+    await plc.close()
+  })
+
   test('leaving a for-await loop early closes the subscription', async () => {
     const plc = await openPlc()
     const sub = plc.subscribe(['uint1'], { interval: 50 })
@@ -557,6 +613,36 @@ describe('browsing', () => {
     )
     assert.equal(first, '1734-AENTR/C')
     assert.ok(seen < 254)
+    await plc.close()
+  })
+
+  test('a scan whose callback throws rejects with that error; a refused scan leaves the signal alone', async () => {
+    const plc = await openPlc()
+    let calls = 0
+    const boom = new Error('boom')
+    const scan = plc.scanPort(
+      '',
+      1,
+      () => {
+        calls++
+        throw boom
+      },
+      { nodes: ['1', '2', '3'], workers: 1 },
+    )
+    await assert.rejects(scan, (e) => e === boom)
+    assert.equal(calls, 1)
+
+    const controller = new AbortController()
+    let listeners = 0
+    const add = controller.signal.addEventListener.bind(controller.signal)
+    const remove = controller.signal.removeEventListener.bind(controller.signal)
+    controller.signal.addEventListener = (...args) => (listeners++, add(...args))
+    controller.signal.removeEventListener = (...args) => (listeners--, remove(...args))
+    await assert.rejects(
+      plc.scanPort('', 70000, () => {}, { signal: controller.signal }),
+      (e) => e.kind === 'invalid_argument',
+    )
+    assert.equal(listeners, 0)
     await plc.close()
   })
 })

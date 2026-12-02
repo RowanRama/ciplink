@@ -296,7 +296,9 @@ type ConnectionFn = ThreadsafeFunction<Json, (), Json, Status, false, true>;
 type DeliverFn = ThreadsafeFunction<Json, (), Json, Status, false>;
 /// A batch of changes, a failed subscribe (the tagged error message), then null at the end.
 type Delivery = Option<Either<JsChanges, String>>;
-type ChangesFn = ThreadsafeFunction<Delivery, (), Delivery, Status, false>;
+/// A queue of one, called Blocking: while JavaScript is behind, the thread waits instead of draining the core
+/// subscription, which then keeps the latest value per tag and counts the replaced ones in `dropped`.
+type ChangesFn = ThreadsafeFunction<Delivery, (), Delivery, Status, false, false, 1>;
 
 #[napi]
 impl NativeDriver {
@@ -490,20 +492,20 @@ impl NativeDriver {
                         while let Some(changes) = sub.recv() {
                             callback.call(
                                 Some(Either::A(JsChanges(changes))),
-                                ThreadsafeFunctionCallMode::NonBlocking,
+                                ThreadsafeFunctionCallMode::Blocking,
                             );
                         }
                     }
                     Err(e) if !closed_since => {
                         callback.call(
                             Some(Either::B(e.reason)),
-                            ThreadsafeFunctionCallMode::NonBlocking,
+                            ThreadsafeFunctionCallMode::Blocking,
                         );
                     }
                     Err(_) => {}
                 }
                 shared.closed.store(true, Ordering::SeqCst);
-                callback.call(None, ThreadsafeFunctionCallMode::NonBlocking);
+                callback.call(None, ThreadsafeFunctionCallMode::Blocking);
             })
             .map_err(internal)?;
         Ok(NativeSubscription { state })

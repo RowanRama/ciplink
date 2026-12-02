@@ -104,9 +104,13 @@ export interface TagServerOptions {
 
 /**
  * A tag server (see ciplink-server) running in this process on threads of its own: it owns the PLC connections of
- * a config file and serves tag values to web apps over a WebSocket.
+ * a config file and serves tag values to web apps over a WebSocket. A running server keeps the process alive: stop
+ * it when done.
  */
 export class TagServer {
+  /** Keeps the event loop (and so the process) alive until {@link stop}. */
+  private keepAlive: ReturnType<typeof setInterval> | null = setInterval(() => {}, 2 ** 30)
+
   /** @internal */
   private constructor(private readonly native: NativeServer) {}
 
@@ -128,6 +132,8 @@ export class TagServer {
    * audit log flushed.
    */
   stop(): Promise<void> {
+    if (this.keepAlive) clearInterval(this.keepAlive)
+    this.keepAlive = null
     return call(() => this.native.stop())
   }
 }
