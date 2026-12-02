@@ -1326,7 +1326,10 @@ mod tests {
     fn clipped_audit_values() {
         assert_eq!(clip(&json!([1, 2])), json!([1, 2]));
         let long = "x".repeat(1000);
-        assert_eq!(clip(&json!(long)), json!(format!("{}...", &long[..AUDIT_CLIP])));
+        assert_eq!(
+            clip(&json!(long)),
+            json!(format!("{}...", &long[..AUDIT_CLIP]))
+        );
         let list = json!(vec![1; 1000]);
         assert!(clip(&list).as_str().unwrap().ends_with("1,1..."));
     }

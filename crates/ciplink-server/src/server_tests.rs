@@ -82,7 +82,7 @@ async fn always_tags_are_polled_without_subscribers() {
 // ------------------------------------------------------------------------------------------------ test_tiers.py
 
 #[tokio::test(flavor = "multi_thread")]
-async fn hub_tiers_and_grace() {
+async fn tagservice_tiers_and_grace() {
     let server = Make {
         server: "grace_s = 0.3",
         ..make()
@@ -219,7 +219,7 @@ async fn stats_counts_after_planning() {
 // ------------------------------------------------------------------------------------------------ test_groups.py
 
 #[tokio::test(flavor = "multi_thread")]
-async fn hub_groups_in_stats_and_info() {
+async fn tagservice_groups_in_stats_and_info() {
     let server = Make {
         extra: "[[plc.PLC1.group]]\nname = \"fast\"\nrate_ms = 10\nmatch = \"Speed\"\n",
         ..make()
@@ -422,9 +422,16 @@ async fn bad_requests() {
     assert_eq!(ws.until_op("error").await["id"], Json::Null);
     ws.send_text("[1]").await;
     assert_eq!(ws.until_op("error").await["error"], "'[1]': not an object");
-    ws.send_text(&format!("[{}]", "1,".repeat(1000) + "1")).await;
-    let quoted = ws.until_op("error").await["error"].as_str().unwrap().to_owned();
-    assert!(quoted.len() < 130 && quoted.ends_with("...: not an object"), "{quoted}");
+    ws.send_text(&format!("[{}]", "1,".repeat(1000) + "1"))
+        .await;
+    let quoted = ws.until_op("error").await["error"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        quoted.len() < 130 && quoted.ends_with("...: not an object"),
+        "{quoted}"
+    );
     ws.send(json!({"op": "frobnicate", "id": 3})).await;
     assert_eq!(
         ws.until_op("error").await,
@@ -2038,12 +2045,12 @@ async fn a_message_past_the_size_limit_closes_the_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_client_flooding_a_busy_hub_is_closed_1008() {
+async fn a_client_flooding_a_busy_tagservice_is_closed_1008() {
     let server = make().start(|_| {});
     let worker = server.worker("PLC1");
     let mut ws = server.ws().await;
     ws.hello("view").await;
-    let held = worker.hold_lock(); // the hub stalls at the sub: nothing it is sent is handled
+    let held = worker.hold_lock(); // the tag service stalls at the sub: nothing it is sent is handled
     ws.send(json!({"op": "sub", "id": 1, "tags": ["A"]})).await;
     for _ in 0..crate::server::MAX_INFLIGHT + 10 {
         if !ws.try_send_text(r#"{"op": "unsub", "id": 9}"#).await {
@@ -2056,7 +2063,7 @@ async fn a_client_flooding_a_busy_hub_is_closed_1008() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_client_flooding_a_busy_hub_with_big_messages_is_closed_1008() {
+async fn a_client_flooding_a_busy_tagservice_with_big_messages_is_closed_1008() {
     let server = make().start(|_| {});
     let worker = server.worker("PLC1");
     let mut ws = server.ws().await;

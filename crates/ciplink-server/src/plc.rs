@@ -388,7 +388,11 @@ fn node_of(data_type: &TypeRef, dims: Vec<u64>, member: bool, instance_id: Optio
 
 impl Plc for LogixPlc {
     fn open(&mut self) -> Result<(), String> {
-        self.driver.open().map(|_| ()).map_err(|e| e.to_string())
+        match self.driver.open() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("the PLC refused the session (Register Session)".to_owned()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn close(&mut self) {

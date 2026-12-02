@@ -907,8 +907,7 @@ impl Shared {
                 if !inner.tiers.contains_key(&tag) {
                     continue; // unsubscribed during the read
                 }
-                let old = inner.cache.get(&tag).cloned();
-                let entry = merge(old.as_ref(), &result, t);
+                let entry = merge(inner.cache.get(&tag), &result, t);
                 if entry.quality == Quality::Bad
                     && let Some(error) = &result.error
                 {
@@ -921,7 +920,7 @@ impl Shared {
                 } else {
                     inner.missing.remove(&tag);
                 }
-                if old.as_ref().is_none_or(|o| !o.same(&entry)) {
+                if inner.cache.get(&tag).is_none_or(|o| !o.same(&entry)) {
                     inner.cache.insert(tag.clone(), entry.clone());
                 } else if deadband {
                     continue;

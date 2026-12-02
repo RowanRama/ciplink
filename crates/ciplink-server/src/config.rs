@@ -1065,7 +1065,10 @@ max_tags_per_sub = 1
 "
         ))
         .unwrap_err();
-        assert!(few.contains("more than server.max_tags_per_sub (1)"), "{few}");
+        assert!(
+            few.contains("more than server.max_tags_per_sub (1)"),
+            "{few}"
+        );
         assert!(
             err(&format!(
                 "{ok}tags = []

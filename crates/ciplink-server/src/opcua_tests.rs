@@ -589,7 +589,10 @@ async fn s7_bit_strings_are_plain_integers() {
     assert_eq!(longs.values, [Variant::UInt32(7), Variant::UInt32(8)]);
 
     assert_eq!(ua.write("PLC1/SpeedWord", 6u16).await, StatusCode::Good);
-    assert_eq!(server.fake().written(), [("SpeedWord".to_owned(), json!(6))]);
+    assert_eq!(
+        server.fake().written(),
+        [("SpeedWord".to_owned(), json!(6))]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

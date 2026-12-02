@@ -215,7 +215,10 @@ mod tests {
         assert_eq!(catalog.info("Label").unwrap().kind, Kind::String);
         assert_eq!(catalog.info("Counts").unwrap().dims, vec![3]);
         let longs = catalog.info("Longs").unwrap(); // integers, not a Logix BOOL array
-        assert_eq!((longs.client_type(), longs.client_dims()), ("DWORD", vec![2]));
+        assert_eq!(
+            (longs.client_type(), longs.client_dims()),
+            ("DWORD", vec![2])
+        );
 
         let r = plc.read(&["Speed", "Label", "MW100", "Nope"]).unwrap();
         assert_eq!(r[0].tag, "Speed");
