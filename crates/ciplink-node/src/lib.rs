@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 /// The version of the contract between this addon and the package's JavaScript; the JavaScript checks it when it
 /// loads the addon. Raise it whenever a native signature the JavaScript calls changes.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// The addon's ABI version, checked by the JavaScript when it loads the addon.
 #[napi]

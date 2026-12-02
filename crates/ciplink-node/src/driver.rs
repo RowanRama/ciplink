@@ -17,14 +17,15 @@ use ciplink::session::{SessionOptions, SubscribeOptions, Subscription};
 use ciplink::slc::driver::SlcDriver;
 use ciplink::transport::tcp_connector;
 use ciplink::{CommKind, Driver, Error, Value};
-use napi::bindgen_prelude::{Buffer, PromiseRaw};
+use napi::bindgen_prelude::{Buffer, Either, PromiseRaw};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi::{Env, Result, Status};
 use napi_derive::napi;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json, json};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::extras::NativeTrend;
@@ -287,11 +288,15 @@ pub struct MessageJs {
 #[napi]
 pub struct NativeDriver {
     kind: Arc<Kind>,
+    /// How many times `close` was called: a subscription made before a close ends with it.
+    closes: Arc<AtomicU64>,
 }
 
 type ConnectionFn = ThreadsafeFunction<Json, (), Json, Status, false, true>;
 type DeliverFn = ThreadsafeFunction<Json, (), Json, Status, false>;
-type ChangesFn = ThreadsafeFunction<Option<JsChanges>, (), Option<JsChanges>, Status, false>;
+/// A batch of changes, a failed subscribe (the tagged error message), then null at the end.
+type Delivery = Option<Either<JsChanges, String>>;
+type ChangesFn = ThreadsafeFunction<Delivery, (), Delivery, Status, false>;
 
 #[napi]
 impl NativeDriver {
@@ -306,6 +311,7 @@ impl NativeDriver {
         };
         Ok(NativeDriver {
             kind: Arc::new(make(&kind, &path, &o)?),
+            closes: Arc::default(),
         })
     }
 
@@ -342,6 +348,7 @@ impl NativeDriver {
     /// Closes the link; queued requests fail, subscriptions end, reconnecting stops.
     #[napi(ts_return_type = "Promise<void>")]
     pub fn close<'e>(&self, env: &'e Env) -> Result<PromiseRaw<'e, ()>> {
+        self.closes.fetch_add(1, Ordering::SeqCst);
         self.run(env, |k| {
             match k {
                 Kind::Cip(d) => d.close(),
@@ -436,11 +443,11 @@ impl NativeDriver {
     }
 
     /// Subscribes to `tags`, polled every `interval` seconds: `callback` gets each batch of changes on the JavaScript
-    /// thread, then null once the subscription ends (closed, or the driver closed). The callback keeps the process
-    /// alive until then.
+    /// thread, then null once the subscription ends (closed, or the driver closed). If the subscribe itself fails
+    /// (it runs off the JavaScript thread: OPC UA creates the subscription on the server), `callback` gets the tagged
+    /// error message before the null. The callback keeps the process alive until then.
     #[napi(
-        ts_args_type = "tags: Array<string>, interval: number, deadband: number | undefined | null, \
-                           callback: (changes: Changes | null) => void"
+        ts_args_type = "tags: Array<string>, interval: number, deadband: number | undefined | null,                            callback: (changes: Changes | string | null) => void"
     )]
     pub fn subscribe(
         &self,
@@ -449,31 +456,57 @@ impl NativeDriver {
         deadband: Option<f64>,
         callback: ChangesFn,
     ) -> Result<NativeSubscription> {
-        let names: Vec<&str> = tags.iter().map(String::as_str).collect();
+        self.kind.session("subscribe")?;
+        if tags.is_empty() {
+            return Err(invalid("a subscription needs at least one tag"));
+        }
         let options = SubscribeOptions {
             interval: seconds(interval, "interval")?,
             deadband,
         };
-        let sub = Arc::new(
-            self.kind
-                .session("subscribe")?
-                .subscribe(&names, options)
-                .map_err(core_err)?,
-        );
-        let delivering = Arc::clone(&sub);
+        let state = Arc::new(SubState::default());
+        let shared = Arc::clone(&state);
+        let kind = Arc::clone(&self.kind);
+        let closes = Arc::clone(&self.closes);
+        let closes_before = closes.load(Ordering::SeqCst);
         std::thread::Builder::new()
             .name("ciplink-node-subscription".into())
             .spawn(move || {
-                while let Some(changes) = delivering.recv() {
-                    callback.call(
-                        Some(JsChanges(changes)),
-                        ThreadsafeFunctionCallMode::NonBlocking,
-                    );
+                let names: Vec<&str> = tags.iter().map(String::as_str).collect();
+                let made = kind
+                    .session("subscribe")
+                    .and_then(|d| d.subscribe(&names, options).map_err(core_err));
+                drop(kind); // the subscription must not keep its driver alive
+                // a close called after this subscribe (on the JavaScript thread) ends it, as if it had run first
+                let closed_since = closes.load(Ordering::SeqCst) != closes_before;
+                match made {
+                    Ok(sub) => {
+                        let sub = Arc::new(sub);
+                        *shared.sub.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(Arc::clone(&sub));
+                        if closed_since || shared.closed.load(Ordering::SeqCst) {
+                            sub.close();
+                        }
+                        while let Some(changes) = sub.recv() {
+                            callback.call(
+                                Some(Either::A(JsChanges(changes))),
+                                ThreadsafeFunctionCallMode::NonBlocking,
+                            );
+                        }
+                    }
+                    Err(e) if !closed_since => {
+                        callback.call(
+                            Some(Either::B(e.reason)),
+                            ThreadsafeFunctionCallMode::NonBlocking,
+                        );
+                    }
+                    Err(_) => {}
                 }
+                shared.closed.store(true, Ordering::SeqCst);
                 callback.call(None, ThreadsafeFunctionCallMode::NonBlocking);
             })
             .map_err(internal)?;
-        Ok(NativeSubscription { sub })
+        Ok(NativeSubscription { state })
     }
 
     // -------------------------------------------------------------------------------------------- CIP
@@ -1095,7 +1128,14 @@ pub fn discover(env: &Env, broadcast: Option<String>) -> Result<PromiseRaw<'_, J
 /// A running subscription of a [`NativeDriver`].
 #[napi]
 pub struct NativeSubscription {
-    sub: Arc<Subscription>,
+    state: Arc<SubState>,
+}
+
+/// A subscription's core handle, once its thread has made it, and whether it was closed.
+#[derive(Default)]
+struct SubState {
+    sub: Mutex<Option<Arc<Subscription>>>,
+    closed: AtomicBool,
 }
 
 #[napi]
@@ -1103,12 +1143,27 @@ impl NativeSubscription {
     /// Unsubscribes: the callback gets null after the changes already delivered.
     #[napi]
     pub fn close(&self) {
-        self.sub.close();
+        self.state.closed.store(true, Ordering::SeqCst);
+        let sub = self
+            .state
+            .sub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(sub) = sub.as_ref() {
+            sub.close();
+        }
     }
 
     /// True once unsubscribed, or the driver was closed.
     #[napi(getter)]
     pub fn closed(&self) -> bool {
-        self.sub.is_closed()
+        self.state.closed.load(Ordering::SeqCst)
+            || self
+                .state
+                .sub
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|s| s.is_closed())
     }
 }
