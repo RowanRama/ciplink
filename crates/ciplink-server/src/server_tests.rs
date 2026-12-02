@@ -2057,7 +2057,14 @@ async fn a_client_flooding_a_busy_tagservice_is_closed_1008() {
             break;
         }
     }
-    assert_eq!(ws.recv().await, Err(Closed::Code(1008)));
+    // a PLC status sent before the flood may come first
+    let closed = loop {
+        match ws.recv().await {
+            Ok(m) if m["op"] == "status" => continue,
+            other => break other,
+        }
+    };
+    assert_eq!(closed, Err(Closed::Code(1008)));
     drop(held);
     server.wait_get("/stats", |s| s["sessions"] == 0).await;
 }
@@ -2077,7 +2084,14 @@ async fn a_client_flooding_a_busy_tagservice_with_big_messages_is_closed_1008() 
             break;
         }
     }
-    assert_eq!(ws.recv().await, Err(Closed::Code(1008)));
+    // a PLC status sent before the flood may come first
+    let closed = loop {
+        match ws.recv().await {
+            Ok(m) if m["op"] == "status" => continue,
+            other => break other,
+        }
+    };
+    assert_eq!(closed, Err(Closed::Code(1008)));
     drop(held);
     server.wait_get("/stats", |s| s["sessions"] == 0).await;
 }
