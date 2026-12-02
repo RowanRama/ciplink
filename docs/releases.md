@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- :bug: Tag server, Sparkplug B: an NCMD or DCMD the broker delivers as retained is logged and ignored. A retained
+  DCMD was written again at every (re)subscribe when `write_token` was set. See
+  [MQTT and Sparkplug B](server.md#mqtt-and-sparkplug-b).
 - :warning: OPC UA client: a signed or encrypted connection now verifies the server certificate by default
   (`trust_server_certs` defaults to false in every binding): it must be in `pki_dir/trusted` and valid, and an
   unknown one is refused and left in `pki_dir/rejected` for you to check and move to `trusted/`. Accepting any

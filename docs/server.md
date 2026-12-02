@@ -691,6 +691,8 @@ published tag is written as a WebSocket client with that token would write it: t
 Values are taken by the metric's data type; a String metric is taken as it is published (plain text for a string
 tag, JSON text for a structure or array). Sparkplug has
 no reply to a command: the new value comes back as DDATA, and a refused or failed write is logged and audited.
+A command the broker delivers as retained (one left on the topic, replayed at every subscribe) is logged and
+ignored, NCMD and DCMD alike: only live commands are acted on.
 
 Not supported: the primary host `STATE` topic, templates, datasets, metric properties and historical values.
 

@@ -186,6 +186,65 @@ async fn dcmd_writes_go_through_the_token() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_retained_dcmd_is_never_written() {
+    let mut broker = Broker::start("spBv1.0/#");
+    // a command left retained on the broker before the edge node subscribes
+    let stale = Payload {
+        metrics: vec![Metric {
+            name: Some("Speed".into()),
+            value: Some(Value::FloatValue(99.5)),
+            ..Metric::default()
+        }],
+        ..Payload::default()
+    };
+    let options = rumqttc::MqttOptions::new("host", "127.0.0.1", broker.port);
+    let (client, mut events) = rumqttc::AsyncClient::new(options, 10);
+    client
+        .publish(
+            "spBv1.0/G/DCMD/N/PLC1",
+            rumqttc::QoS::AtLeastOnce,
+            true,
+            prost::Message::encode_to_vec(&stale),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            events.poll().await.unwrap(),
+            rumqttc::Event::Incoming(rumqttc::Incoming::PubAck(_))
+        ) {}
+    })
+    .await
+    .unwrap();
+
+    let rule = "[[plc.PLC1.rule]]
+match = [\"Speed\"]
+writable = true
+";
+    let server = server(
+        &broker,
+        "write_token = \"hmi1\"
+",
+        rule,
+    );
+    broker.next("DBIRTH/N/PLC1");
+    // a live command after it is written, through the rules
+    let live = Payload {
+        metrics: vec![Metric {
+            name: Some("Speed".into()),
+            value: Some(Value::FloatValue(12.5)),
+            ..Metric::default()
+        }],
+        ..Payload::default()
+    };
+    broker.publish("spBv1.0/G/DCMD/N/PLC1", &live);
+    let lines = audit_lines(&server.audit_log(), 1);
+    assert_eq!(lines[0]["ok"], true);
+    // the retained one, delivered at the subscribe before the live one, never reached the write path
+    assert_eq!(server.fake().written(), [("Speed".to_owned(), json!(12.5))]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn json_mode_retains_a_topic_per_tag() {
     let broker = Broker::start("site/#");
     let tail = format!(

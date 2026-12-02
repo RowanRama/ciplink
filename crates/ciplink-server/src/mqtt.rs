@@ -241,8 +241,8 @@ enum Net {
     Up(u64),
     /// The connection was lost.
     Down,
-    /// A message on a subscribed topic.
-    Publish(String, Vec<u8>),
+    /// A message on a subscribed topic: topic, payload, and whether the broker delivered it as retained.
+    Publish(String, Vec<u8>, bool),
 }
 
 fn qos(q: u8) -> QoS {
@@ -314,7 +314,7 @@ async fn poll(
                 let _ = net.send(Net::Up(bd_seq));
             }
             Ok(Event::Incoming(Incoming::Publish(p))) => {
-                let _ = net.send(Net::Publish(p.topic, p.payload.to_vec()));
+                let _ = net.send(Net::Publish(p.topic, p.payload.to_vec(), p.retain));
             }
             Ok(Event::Outgoing(Outgoing::Disconnect)) => return,
             Ok(_) => {}
@@ -431,7 +431,11 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
                     bd_seq = None;
                     mode.disconnected();
                 }
-                Net::Publish(topic, payload) => {
+                Net::Publish(topic, _, true) => {
+                    // a command someone left retained is replayed at every subscribe: never act on it
+                    log::warn!("mqtt: retained command on {topic} ignored");
+                }
+                Net::Publish(topic, payload, false) => {
                     let Mode::Sparkplug(edge) = &mut mode else { continue };
                     match edge.command(&topic, &payload, now_ms()) {
                         Command::Rebirth(outs) => {
