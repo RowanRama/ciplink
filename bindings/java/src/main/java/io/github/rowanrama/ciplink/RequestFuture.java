@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * The future of a read or write queued with the native library: completed from the native {@code done} callback,
  * and {@link #cancel(boolean)} takes the request back with {@code ciplink_request_cancel} while it still waits in
- * the driver's queue.
+ * the driver's queue. It keeps its driver reachable until the request is done.
  */
 final class RequestFuture extends CompletableFuture<List<Tag>> {
     private static final Map<Long, RequestFuture> PENDING = new ConcurrentHashMap<>();
@@ -26,6 +26,8 @@ final class RequestFuture extends CompletableFuture<List<Tag>> {
     // guarded by this: the native CiplinkRequest*, until done fires (then freed)
     private Pointer request;
     private boolean done;
+    // guarded by this: the driver, kept reachable until done fires so its cleaner never fails the request
+    private Object owner;
 
     /** Queues a request with {@code submit}(user, done callback, out request). */
     @FunctionalInterface
@@ -33,15 +35,16 @@ final class RequestFuture extends CompletableFuture<List<Tag>> {
         int submit(CiplinkLib.DoneCallback done, Pointer user, PointerByReference request);
     }
 
-    private RequestFuture() {
+    private RequestFuture(Object owner) {
+        this.owner = owner;
     }
 
     /**
      * Queues a request. A failure to queue is an exceptionally completed future (nothing was queued, so done is never
      * called).
      */
-    static RequestFuture start(Submit submit) {
-        RequestFuture f = new RequestFuture();
+    static RequestFuture start(Object owner, Submit submit) {
+        RequestFuture f = new RequestFuture(owner);
         long id = NEXT_ID.getAndIncrement();
         PENDING.put(id, f);
         PointerByReference out = new PointerByReference();
@@ -100,6 +103,7 @@ final class RequestFuture extends CompletableFuture<List<Tag>> {
         }
         synchronized (f) {
             f.done = true;
+            f.owner = null;
             if (f.request != null) {
                 CiplinkLib.LIB.ciplink_request_free(f.request);
                 f.request = null;

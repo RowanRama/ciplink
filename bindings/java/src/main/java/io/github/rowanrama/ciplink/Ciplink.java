@@ -70,11 +70,6 @@ public final class Ciplink {
         setLogListener(listener, LogLevel.INFO);
     }
 
-    /** Sets the native log level directly (for tests of an out-of-range level). */
-    static int setLogLevelRaw(int level) {
-        return CiplinkLib.LIB.ciplink_set_log_callback(LOG_CALLBACK, null, level);
-    }
-
     private static void onLog(Pointer user, int level, Pointer target, Pointer message) {
         try {
             LogListener listener = logListener;

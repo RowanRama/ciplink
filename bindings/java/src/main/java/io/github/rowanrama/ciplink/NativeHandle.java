@@ -83,6 +83,11 @@ final class NativeHandle implements Runnable {
         return Json.parse(jsonText(call));
     }
 
+    /** How many calls use the pointer now (for tests). */
+    synchronized int users() {
+        return users;
+    }
+
     synchronized boolean isClosed() {
         return closed;
     }

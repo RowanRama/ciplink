@@ -21,19 +21,25 @@ import java.util.function.Consumer;
  * calls the listeners, one batch at a time, in order. Listeners may call the driver (blocking calls included); an
  * exception a listener throws is logged ({@link System.Logger}) and dropped. A slow listener never makes the
  * library buffer grow: the library keeps the latest result of each tag and counts what it replaced
- * ({@link SubscriptionBatch#dropped()}).
+ * ({@link SubscriptionBatch#dropped()}). A subscription keeps its driver reachable, so the garbage collector never
+ * frees a driver under a live subscription.
  *
  * <p>As a {@link Flow.Publisher}, each subscriber first gets the latest result of every tag seen so far, then the
  * changes; while it has no demand its changes are merged (the latest per tag), so a slow subscriber is never
- * behind and never buffers more than one result per tag. {@link #close()} or the driver's
- * {@link Driver#disconnect()} / {@link Driver#close()} ends the subscription: subscribers then get
- * {@code onComplete}.
+ * behind and never buffers more than one result per tag. A subscriber's signals come one at a time and never under
+ * a lock: on the subscription's thread, or on the thread that calls {@code subscribe} or {@code request} while
+ * changes are pending. {@link #close()} or the driver's {@link Driver#disconnect()} / {@link Driver#close()} ends the
+ * subscription: subscribers then get {@code onComplete}.
  */
 public final class Subscription implements AutoCloseable, Flow.Publisher<SubscriptionBatch> {
     private static final System.Logger LOG = System.getLogger(Subscription.class.getName());
-    // the longest single native wait, so the thread sees close() soon
-    private static final long SLICE_MS = 250;
+    // the longest single native wait, so the thread sees close() soon (and a PullSubscription's next)
+    static final long SLICE_MS = 250;
+    // true on every subscription's thread: a close() from there never joins (two could join each other)
+    private static final ThreadLocal<Boolean> ON_THREAD = ThreadLocal.withInitial(() -> false);
 
+    // keeps the driver reachable, so its cleaner never frees it under a live subscription
+    private final Driver driver;
     private final List<String> tags;
     private final Pointer handle;
     private final Thread thread;
@@ -44,7 +50,8 @@ public final class Subscription implements AutoCloseable, Flow.Publisher<Subscri
     private boolean ended;
     private volatile boolean closed;
 
-    Subscription(List<String> tags, Pointer handle, Consumer<SubscriptionBatch> listener) {
+    Subscription(Driver driver, List<String> tags, Pointer handle, Consumer<SubscriptionBatch> listener) {
+        this.driver = driver;
         this.tags = tags;
         this.handle = handle;
         if (listener != null) {
@@ -93,20 +100,23 @@ public final class Subscription implements AutoCloseable, Flow.Publisher<Subscri
                 subscribers.add(s);
             }
         }
-        subscriber.onSubscribe(s);
         if (over) {
             s.complete();
         }
+        // nothing reaches the subscriber before onSubscribe returns: until start() drain() does nothing
+        subscriber.onSubscribe(s);
+        s.start();
     }
 
     /**
      * Unsubscribes and waits for the subscription's thread (at most a quarter of a second, plus a listener call in
-     * progress). Once it returns no listener runs again, unless it is called from a listener. Idempotent.
+     * progress). Once it returns no listener runs again, unless it is called from a listener (of any subscription:
+     * it then does not wait). Idempotent.
      */
     @Override
     public void close() {
         closed = true;
-        if (Thread.currentThread() != thread) {
+        if (!ON_THREAD.get()) {
             boolean interrupted = false;
             while (thread.isAlive()) {
                 try {
@@ -122,6 +132,7 @@ public final class Subscription implements AutoCloseable, Flow.Publisher<Subscri
     }
 
     private void run() {
+        ON_THREAD.set(true);
         try {
             PointerByReference out = new PointerByReference();
             while (!closed) {
@@ -179,14 +190,19 @@ public final class Subscription implements AutoCloseable, Flow.Publisher<Subscri
         subscribers.remove(s);
     }
 
-    /** One {@link Flow.Subscriber}: its demand and its merged pending changes. */
+    /**
+     * One {@link Flow.Subscriber}: its demand and its merged pending changes. The monitor guards only the fields: the
+     * subscriber is called outside it, by one thread at a time (the one that set {@code draining}).
+     */
     private final class FlowSubscription implements Flow.Subscription {
         private final Flow.Subscriber<? super SubscriptionBatch> subscriber;
         // guarded by this
         private final LinkedHashMap<String, Tag> pending = new LinkedHashMap<>();
         private long pendingDropped;
         private long demand;
+        private boolean started;
         private boolean complete;
+        private Throwable error;
         private boolean done;
         private boolean draining;
 
@@ -194,68 +210,100 @@ public final class Subscription implements AutoCloseable, Flow.Publisher<Subscri
             this.subscriber = subscriber;
         }
 
-        synchronized void merge(List<Tag> changed, long dropped) {
-            for (Tag t : changed) {
-                if (pending.put(t.name(), t) != null) {
-                    pendingDropped++;
+        void merge(List<Tag> changed, long dropped) {
+            synchronized (this) {
+                for (Tag t : changed) {
+                    if (pending.put(t.name(), t) != null) {
+                        pendingDropped++;
+                    }
+                }
+                pendingDropped += dropped;
+            }
+            drain();
+        }
+
+        void complete() {
+            synchronized (this) {
+                complete = true;
+            }
+            drain();
+        }
+
+        // after onSubscribe returned
+        void start() {
+            synchronized (this) {
+                started = true;
+            }
+            drain();
+        }
+
+        @Override
+        public void request(long n) {
+            synchronized (this) {
+                if (done) {
+                    return;
+                }
+                if (n <= 0) {
+                    error = new IllegalArgumentException("request(" + n + "): demand must be positive");
+                } else {
+                    demand = demand + n < 0 ? Long.MAX_VALUE : demand + n;
                 }
             }
-            pendingDropped += dropped;
-            drain();
-        }
-
-        synchronized void complete() {
-            complete = true;
             drain();
         }
 
         @Override
-        public synchronized void request(long n) {
-            if (done) {
-                return;
-            }
-            if (n <= 0) {
+        public void cancel() {
+            synchronized (this) {
                 done = true;
-                forget(this);
-                subscriber.onError(new IllegalArgumentException("request(" + n + "): demand must be positive"));
-                return;
+                pending.clear();
             }
-            demand = demand + n < 0 ? Long.MAX_VALUE : demand + n;
-            drain();
-        }
-
-        @Override
-        public synchronized void cancel() {
-            done = true;
-            pending.clear();
             forget(this);
         }
 
-        // holds the monitor; a request() from inside onNext only adds demand, which this loop then uses
+        // emits until nothing is left; a call while another thread emits leaves its work to that thread's loop
         private void drain() {
-            if (draining) {
-                return;
+            synchronized (this) {
+                if (draining || !started) {
+                    return;
+                }
+                draining = true;
             }
-            draining = true;
-            try {
-                while (!done && demand > 0 && !pending.isEmpty()) {
-                    SubscriptionBatch batch = new SubscriptionBatch(List.copyOf(pending.values()), pendingDropped);
-                    pending.clear();
-                    pendingDropped = 0;
-                    demand--;
-                    try {
-                        subscriber.onNext(batch);
-                    } catch (Throwable e) {
-                        LOG.log(System.Logger.Level.WARNING, "ciplink: a Flow subscriber threw", e);
-                        cancel();
+            while (true) {
+                SubscriptionBatch batch = null;
+                Throwable failure = null;
+                synchronized (this) {
+                    if (done) {
+                        draining = false;
+                        return;
+                    } else if (error != null) {
+                        failure = error;
+                        done = true;
+                    } else if (demand > 0 && !pending.isEmpty()) {
+                        batch = new SubscriptionBatch(List.copyOf(pending.values()), pendingDropped);
+                        pending.clear();
+                        pendingDropped = 0;
+                        demand--;
+                    } else if (complete && pending.isEmpty()) {
+                        done = true;
+                    } else {
+                        draining = false;
+                        return;
                     }
                 }
-                if (complete && !done && pending.isEmpty()) {
-                    done = true;
-                    subscriber.onComplete();
+                try {
+                    if (failure != null) {
+                        forget(this);
+                        subscriber.onError(failure);
+                    } else if (batch != null) {
+                        subscriber.onNext(batch);
+                    } else {
+                        subscriber.onComplete();
+                    }
+                } catch (Throwable e) {
+                    LOG.log(System.Logger.Level.WARNING, "ciplink: a Flow subscriber threw", e);
+                    cancel();
                 }
-            } finally {
-                draining = false;
             }
         }
     }

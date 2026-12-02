@@ -187,7 +187,8 @@ write.cancel(true);                                     // never sent if it was 
 every tag. A subscription has a daemon thread of its own that takes the batches from the library
 (`ciplink_subscription_next`) and calls its listeners; it is also a `java.util.concurrent.Flow.Publisher`, whose
 subscribers get the latest result of every tag first, then the changes. Close it to unsubscribe;
-`disconnect()` and `close()` of the driver end it (Flow subscribers get `onComplete`).
+`disconnect()` and `close()` of the driver end it (Flow subscribers get `onComplete`). A subscription, like a pending
+async request, keeps its driver reachable, so the garbage collector never frees a driver under it.
 
 ```java
 try (Subscription sub = plc.subscribe(List.of("Counter", "Tank.Level"), Duration.ofMillis(500),
@@ -272,8 +273,15 @@ referenced until it is replaced; `setLogListener(null, LogLevel.OFF)` turns logg
   block for long (the driver's other callbacks wait).
 - Async results complete their futures on the common `ForkJoinPool`, never on the callback thread, so dependent
   stages cannot hold the driver up.
-- Subscription listeners and Flow subscribers run on the subscription's own daemon thread, one batch at a time. An
-  exception they throw is logged through `System.Logger` and dropped.
+- Subscription listeners run on the subscription's own daemon thread, one batch at a time. A listener may call
+  the driver, close any subscription or disconnect the driver; a close from a listener does not wait for threads.
+- A Flow subscriber's signals come one at a time and never under a lock: on the subscription's thread, or on the
+  thread that calls `subscribe` or `request` while changes are pending. A slow subscriber on another thread never
+  holds up the listeners.
+- An exception a listener or Flow subscriber throws is logged through `System.Logger` and dropped (a Flow subscriber
+  is then cancelled).
+- A subscription or a pending async request keeps its driver reachable: a driver is only freed by the garbage
+  collector once neither is left.
 
 ## How the native library is found
 
@@ -300,6 +308,7 @@ cd bindings/java && mvn -B test              # JUnit 5 against ciplink-sim
 The tests start the [simulators](simulator.md) of `tools/sim` (Logix, SLC, Modbus TCP and RTU over TCP, classic S7,
 S7comm-plus, OPC UA) on free ports, as the C# tests do, and never contact a real device.
 
-JSON from the C ABI is read by a small parser in the binding rather than a JSON library: the shapes are plain JSON
-plus the `$bytes` and `$float` objects, and the parser keeps structure members in order and tells integers from
-floats exactly, with no dependency besides JNA.
+JSON from the C ABI is read and written by a small parser in the binding (`Json.java`) to keep JNA the only
+runtime dependency. Jackson's streaming `jackson-core` would also work (it keeps member order and tells integers from
+floats); the binding's parser does the same for the shapes the C ABI returns, plain JSON plus the `$bytes` and
+`$float` objects.

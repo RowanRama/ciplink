@@ -281,7 +281,7 @@ public abstract class Driver implements AutoCloseable {
     public CompletableFuture<List<Tag>> readAsync(List<String> tags) {
         try {
             String[] names = names(tags);
-            return handle.use(p -> RequestFuture.start((done, user, out) ->
+            return handle.use(p -> RequestFuture.start(this, (done, user, out) ->
                 CiplinkLib.LIB.ciplink_read_async(p, names, CiplinkLib.size(names.length), done, user, out)));
         } catch (RuntimeException e) {
             return CompletableFuture.failedFuture(e);
@@ -316,7 +316,7 @@ public abstract class Driver implements AutoCloseable {
     public CompletableFuture<List<Tag>> writeAsync(List<? extends Map.Entry<String, ?>> items) {
         try {
             String json = writeItems(items);
-            return handle.use(p -> RequestFuture.start((done, user, out) ->
+            return handle.use(p -> RequestFuture.start(this, (done, user, out) ->
                 CiplinkLib.LIB.ciplink_write_async(p, json, done, user, out)));
         } catch (RuntimeException e) {
             return CompletableFuture.failedFuture(e);
@@ -339,14 +339,7 @@ public abstract class Driver implements AutoCloseable {
     public Subscription subscribe(List<String> tags, Duration interval, Double deadband,
         Consumer<SubscriptionBatch> listener) {
         String[] names = names(tags);
-        String options = subscribeOptions(interval, deadband);
-        Pointer native_ = handle.use(p -> {
-            PointerByReference out = new PointerByReference();
-            CiplinkLib.check(CiplinkLib.LIB.ciplink_subscribe(p, names, CiplinkLib.size(names.length), options, null,
-                null, out));
-            return out.getValue();
-        });
-        Subscription s = new Subscription(List.of(names), native_, listener);
+        Subscription s = new Subscription(this, List.of(names), subscribeNative(names, interval, deadband), listener);
         subscriptions.removeIf(Subscription::isClosed);
         subscriptions.add(s);
         return s;
@@ -368,14 +361,7 @@ public abstract class Driver implements AutoCloseable {
      */
     public PullSubscription subscribePull(List<String> tags, Duration interval, Double deadband) {
         String[] names = names(tags);
-        String options = subscribeOptions(interval, deadband);
-        Pointer native_ = handle.use(p -> {
-            PointerByReference out = new PointerByReference();
-            CiplinkLib.check(CiplinkLib.LIB.ciplink_subscribe(p, names, CiplinkLib.size(names.length), options, null,
-                null, out));
-            return out.getValue();
-        });
-        return new PullSubscription(native_, List.of(names));
+        return new PullSubscription(this, subscribeNative(names, interval, deadband), List.of(names));
     }
 
     /** {@link #subscribePull(List, Duration, Double)} without a deadband. */
@@ -383,12 +369,18 @@ public abstract class Driver implements AutoCloseable {
         return subscribePull(tags, interval, null);
     }
 
-    private static String subscribeOptions(Duration interval, Double deadband) {
+    private Pointer subscribeNative(String[] names, Duration interval, Double deadband) {
         Objects.requireNonNull(interval, "interval");
         Map<String, Object> o = new LinkedHashMap<>();
         o.put("interval", DriverOptions.seconds(interval));
         o.put("deadband", deadband);
-        return Json.write(o);
+        String options = Json.write(o);
+        return handle.use(p -> {
+            PointerByReference out = new PointerByReference();
+            CiplinkLib.check(CiplinkLib.LIB.ciplink_subscribe(p, names, CiplinkLib.size(names.length), options, null,
+                null, out));
+            return out.getValue();
+        });
     }
 
     private void endSubscriptions() {

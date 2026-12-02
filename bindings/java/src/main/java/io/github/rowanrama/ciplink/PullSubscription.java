@@ -8,16 +8,17 @@ import java.util.List;
 /**
  * A subscription without a thread of its own, from {@link Driver#subscribePull}: take its changes with
  * {@link #next(Duration)}. It holds one pending result per tag, the latest, so a slow caller always gets the current
- * state of every tag and learns from {@link SubscriptionBatch#dropped()} how many changes it missed. Thread-safe.
+ * state of every tag and learns from {@link SubscriptionBatch#dropped()} how many changes it missed. It keeps its
+ * driver reachable until closed. Thread-safe.
  */
 public final class PullSubscription implements AutoCloseable {
-    // the longest single native wait, so a waiting next() sees close() soon
-    private static final long SLICE_MS = 250;
-
-    private final NativeHandle handle;
+    // keeps the driver reachable, so its cleaner never frees it under a live subscription
+    private final Driver driver;
+    final NativeHandle handle;
     private final List<String> tags;
 
-    PullSubscription(Pointer pointer, List<String> tags) {
+    PullSubscription(Driver driver, Pointer pointer, List<String> tags) {
+        this.driver = driver;
         this.handle = new NativeHandle("subscription", pointer, CiplinkLib.LIB::ciplink_subscription_free, null);
         this.tags = tags;
     }
@@ -40,11 +41,11 @@ public final class PullSubscription implements AutoCloseable {
         long start = System.nanoTime();
         while (true) {
             long elapsed = (System.nanoTime() - start) / 1_000_000;
-            long left = timeout == null ? SLICE_MS : Math.max(0, total - elapsed);
-            // waits in slices so close() ends it; the handle stays alive during a slice
+            long left = timeout == null ? Subscription.SLICE_MS : Math.max(0, total - elapsed);
+            // waits in slices so close() ends it soon; the handle stays alive during a slice
             String text = handle.use(p -> {
                 PointerByReference out = new PointerByReference();
-                int status = CiplinkLib.LIB.ciplink_subscription_next(p, Math.min(left, SLICE_MS), out);
+                int status = CiplinkLib.LIB.ciplink_subscription_next(p, Math.min(left, Subscription.SLICE_MS), out);
                 String json = CiplinkLib.takeString(out.getValue());
                 if (status == Status.TIMEOUT.ordinal()) {
                     return null;

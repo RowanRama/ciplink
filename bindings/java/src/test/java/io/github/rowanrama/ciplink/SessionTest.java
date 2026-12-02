@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.ref.WeakReference;
 import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -18,6 +19,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -56,6 +58,14 @@ class SessionTest {
 
     private static <T> T get(CompletableFuture<T> f) throws Exception {
         return f.get(Sim.LONG.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    private static <T> T get0(CompletableFuture<T> f) {
+        try {
+            return get(f);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static Throwable failure(CompletableFuture<?> f) {
@@ -179,6 +189,7 @@ class SessionTest {
             PullSubscription sub = plc.subscribePull(List.of("dint_ary[4]"), Duration.ofMillis(20));
             assertNotNull(sub.next(Sim.LONG));
             CompletableFuture<SubscriptionBatch> waiting = CompletableFuture.supplyAsync(() -> sub.next(null));
+            Sim.waitFor(() -> sub.handle.users() == 1, "next waiting in the library");
             sub.close();
             assertInstanceOf(IllegalStateException.class, failure(waiting));
         }
@@ -204,7 +215,7 @@ class SessionTest {
             assertTrue(plc.read("dint1").isOk());
         }
         assertEquals(count, lines.size());
-        assertEquals(Status.INVALID_ARGUMENT.ordinal(), Ciplink.setLogLevelRaw(9));
+        assertEquals(Status.INVALID_ARGUMENT.ordinal(), CiplinkLib.LIB.ciplink_set_log_callback(null, null, 9));
     }
 
     @Test
@@ -326,6 +337,137 @@ class SessionTest {
 
             plc.open(); // the driver can be opened again
             assertTrue(get(plc.readAsync("uint1")).get(0).isOk());
+        }
+    }
+
+    @Test
+    void aFlowSubscriberBlockedOnAnotherThreadNeverHoldsUpTheListeners() throws Exception {
+        try (LogixDriver plc = openPlc()) {
+            plc.write("uint1", 1);
+            BlockingQueue<Long> heard = new LinkedBlockingQueue<>();
+            try (Subscription sub = plc.subscribe(List.of("uint1"), Duration.ofMillis(20),
+                b -> heard.add(b.tags().get(0).longValue()))) {
+                assertEquals(1L, heard.poll(10, TimeUnit.SECONDS));
+                CompletableFuture<Flow.Subscription> subscribed = new CompletableFuture<>();
+                CountDownLatch inOnNext = new CountDownLatch(1);
+                CountDownLatch release = new CountDownLatch(1);
+                sub.subscribe(new Flow.Subscriber<SubscriptionBatch>() {
+                    @Override
+                    public void onSubscribe(Flow.Subscription subscription) {
+                        subscribed.complete(subscription);
+                    }
+
+                    @Override
+                    public void onNext(SubscriptionBatch item) {
+                        inOnNext.countDown();
+                        try {
+                            release.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+
+                    @Override
+                    public void onError(Throwable throwable) {
+                    }
+
+                    @Override
+                    public void onComplete() {
+                    }
+                });
+                // the snapshot is pending, so onNext runs on the requesting pool thread and blocks there
+                CompletableFuture<Void> requester = CompletableFuture.runAsync(() -> get0(subscribed).request(1));
+                assertTrue(inOnNext.await(10, TimeUnit.SECONDS));
+                plc.write("uint1", 2);
+                assertEquals(2L, heard.poll(10, TimeUnit.SECONDS));
+                plc.write("uint1", 3);
+                assertEquals(3L, heard.poll(10, TimeUnit.SECONDS));
+                release.countDown();
+                get(requester);
+            }
+        }
+    }
+
+    @Test
+    void aFlowSubscriberCanCloseTheSubscriptionFromOnNext() throws Exception {
+        try (LogixDriver plc = openPlc()) {
+            BlockingQueue<SubscriptionBatch> first = new LinkedBlockingQueue<>();
+            Subscription sub = plc.subscribe(List.of("uint1"), Duration.ofMillis(20), first::add);
+            assertNotNull(first.poll(10, TimeUnit.SECONDS));
+            BlockingQueue<Object> seen = new LinkedBlockingQueue<>();
+            sub.subscribe(new Flow.Subscriber<SubscriptionBatch>() {
+                @Override
+                public void onSubscribe(Flow.Subscription subscription) {
+                    seen.add("subscribed");
+                    subscription.request(1);
+                }
+
+                @Override
+                public void onNext(SubscriptionBatch item) {
+                    seen.add("next");
+                    sub.close();
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                    seen.add(throwable);
+                }
+
+                @Override
+                public void onComplete() {
+                    seen.add("complete");
+                }
+            });
+            assertEquals("subscribed", seen.poll(10, TimeUnit.SECONDS));
+            assertEquals("next", seen.poll(10, TimeUnit.SECONDS));
+            assertEquals("complete", seen.poll(10, TimeUnit.SECONDS));
+            assertTrue(sub.isClosed());
+        }
+    }
+
+    private Subscription subscribeOnADroppedDriver(List<WeakReference<LogixDriver>> ref, BlockingQueue<Long> heard) {
+        LogixDriver plc = openPlc();
+        ref.add(new WeakReference<>(plc));
+        return plc.subscribe(List.of("uint1"), Duration.ofMillis(20), b -> heard.add(b.tags().get(0).longValue()));
+    }
+
+    private PullSubscription pullOnADroppedDriver(List<WeakReference<LogixDriver>> ref) {
+        LogixDriver plc = openPlc();
+        ref.add(new WeakReference<>(plc));
+        return plc.subscribePull(List.of("uint1"), Duration.ofMillis(20));
+    }
+
+    @Test
+    void subscriptionsKeepTheirDriverReachable() throws Exception {
+        try (LogixDriver writer = openPlc()) {
+            writer.write("uint1", 1);
+            List<WeakReference<LogixDriver>> refs = new ArrayList<>();
+            BlockingQueue<Long> heard = new LinkedBlockingQueue<>();
+            Subscription sub = subscribeOnADroppedDriver(refs, heard);
+            PullSubscription pull = pullOnADroppedDriver(refs);
+            try {
+                assertEquals(1L, heard.poll(10, TimeUnit.SECONDS));
+                assertNotNull(pull.next(Sim.LONG));
+                for (int i = 0; i < 3; i++) {
+                    System.gc();
+                }
+                writer.write("uint1", 2);
+                assertEquals(2L, heard.poll(10, TimeUnit.SECONDS));
+                Sim.waitFor(() -> {
+                    SubscriptionBatch b = pull.next(Sim.LONG);
+                    return b != null && b.tags().get(0).longValue() == 2;
+                }, "the pull subscription's change");
+                assertFalse(sub.isClosed());
+            } finally {
+                sub.close();
+                pull.close();
+                for (WeakReference<LogixDriver> r : refs) {
+                    LogixDriver plc = r.get();
+                    if (plc != null) {
+                        plc.close();
+                    }
+                }
+            }
         }
     }
 

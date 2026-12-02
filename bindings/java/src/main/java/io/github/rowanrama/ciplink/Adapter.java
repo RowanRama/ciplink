@@ -53,7 +53,13 @@ public final class Adapter implements AutoCloseable {
         CiplinkLib.check(CiplinkLib.LIB.ciplink_adapter_start(config.toJson(), out));
         handle = new NativeHandle("adapter", out.getValue(), CiplinkLib.LIB::ciplink_adapter_free,
             CiplinkLib.LIB::ciplink_adapter_stop);
-        Map<?, ?> addresses = (Map<?, ?>) handle.json(CiplinkLib.LIB::ciplink_adapter_addresses);
+        Map<?, ?> addresses;
+        try {
+            addresses = (Map<?, ?>) handle.json(CiplinkLib.LIB::ciplink_adapter_addresses);
+        } catch (RuntimeException e) {
+            handle.close();
+            throw e;
+        }
         address = (String) addresses.get("address");
         ioAddress = (String) addresses.get("io_address");
     }
