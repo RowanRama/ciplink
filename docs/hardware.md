@@ -46,14 +46,17 @@ time of every step. It exits non-zero if any step failed.
 
     ```sh
     python tools/hw/readonly_parity.py --address 192.0.2.10    # Logix: frames compared with the reference driver
-    python tools/hw/s7plus_readonly.py --address 192.0.2.20    # S7: CPU info, browse, a sample of reads
+    python tools/hw/s7plus_readonly.py --address 192.0.2.20    # S7comm-plus: CPU info, browse, a sample of reads
+    python tools/hw/s7_readonly.py --address 192.0.2.50 --slot 2 --read DB1.DBW0:INT MW10   # classic S7
     python tools/hw/modbus_readonly.py --address tcp://192.0.2.30 --read "hr0{10}" "ir0{4}"
     python tools/hw/slc_readonly.py --address 192.0.2.40 --read "N7:0{10}" F8:0 B3:0
+    python tools/hw/opcua_readonly.py --address opc.tcp://192.0.2.60:4840 --read "ns=2;s=Line1.Speed"
     ```
 
-    The S7, Modbus and SLC runners also take `--soak SECONDS` (repeat the reads that long and record errors,
-    reconnects and latency) and `--watch [SECONDS]` (poll and log every connection event with a timestamp while
-    you pull the cable or download the PLC; Ctrl+C ends it).
+    Every runner also takes `--soak SECONDS` (repeat the reads that long and record errors, reconnects and
+    latency) and `--watch [SECONDS]` (poll and log every connection event with a timestamp while you pull the
+    cable or download the PLC; Ctrl+C ends it). The Logix runner does them after its comparison, with the tag
+    table version in the watch log.
 
 2. Append the run to `docs/hardware/results.jsonl`; this also regenerates this page. `--model` is required and
    must contain the model name listed under *No hardware results yet* (e.g. "ControlLogix 5580", "SLC 500 5/05"),

@@ -19,7 +19,9 @@ for d in ("hw", "sim"):
     sys.path.insert(0, os.path.join(ROOT, "tools", d))
 import hwlib  # noqa: E402
 import modbus_readonly  # noqa: E402
+import opcua_readonly  # noqa: E402
 import readonly_parity  # noqa: E402
+import s7_readonly  # noqa: E402
 import s7plus_readonly  # noqa: E402
 import slc_readonly  # noqa: E402
 from check_python_against_sim import Sim  # noqa: E402
@@ -67,10 +69,21 @@ def check_summary(data, family):
     assert data["result"] == "pass" and all(s["ok"] and s["ms"] >= 0 for s in data["steps"])
 
 
-@pytest.mark.parametrize("module", [readonly_parity, s7plus_readonly, modbus_readonly, slc_readonly])
+class UaSim(Sim):
+    """the simulator serving an OPC UA config; it prints its endpoint and namespace index after the address"""
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.url = self.proc.stdout.readline().split()[-1]
+        self.ns = int(self.proc.stdout.readline().split()[-1])
+
+
+@pytest.mark.parametrize("module", [readonly_parity, s7plus_readonly, modbus_readonly, slc_readonly, s7_readonly,
+                                    opcua_readonly])
 def test_the_address_is_required(module, capsys):
     with pytest.raises(SystemExit) as exit_:
-        module.main(["--read", "N7:0"] if module in (modbus_readonly, slc_readonly) else [])
+        module.main(["--read", "N7:0"] if module in (modbus_readonly, slc_readonly, s7_readonly, opcua_readonly)
+                    else [])
     assert exit_.value.code == 2 and "--address" in capsys.readouterr().err
 
 
@@ -121,6 +134,43 @@ def test_slc_runner(tmp_path):
     assert data["protocol"] == "EtherNet/IP (PCCC)"
     assert data["device"]["product_name"] == "1747-L552/C D/16" and data["device"]["firmware"] == "3.1"
     assert "0051c505" not in json.dumps(data)  # never the serial number
+
+
+@needs_sim
+def test_s7_runner(tmp_path):
+    with Sim("example_s7.json") as sim:
+        argv = ["--address", sim.address, "--out", str(tmp_path), "--read", "DB1.DBD0:REAL", "MW10", "I0.1"]
+        assert s7_readonly.main(argv) == 0
+    run_dir, data = summary(tmp_path)
+    check_summary(data, "Siemens S7 (classic)")
+    assert data["device"] == {"vendor": "Siemens", "product_name": "CPU SIM-2 PN/DP",
+                              "product_code": "6ES7 000-0SIM0-0AB0", "firmware": "V3.2.6"}
+    assert data["steps"][1]["pdu_size"] == 480
+    text = json.dumps(data)
+    assert "SIM000000042" not in text and "Line_CPU" not in text and "Line_Station" not in text
+
+
+@needs_sim
+def test_opcua_runner_with_soak(tmp_path):
+    with UaSim({"opcua": {"variables": [{"name": "Line1.Speed", "type": "Double", "value": 1.5},
+                                        {"name": "Line1.Count", "type": "Int32", "value": 3}]}}) as sim:
+        argv = ["--address", sim.url, "--out", str(tmp_path), "--soak", "0.2",
+                "--read", f"ns={sim.ns};s=Line1.Speed", f"ns={sim.ns};s=Line1.Count"]
+        assert opcua_readonly.main(argv) == 0
+    _, data = summary(tmp_path)
+    check_summary(data, "OPC UA")
+    steps = {s["name"]: s for s in data["steps"]}
+    assert list(steps) == ["connect", "build_info", "browse", "read_nodes", "read_nodes_again", "soak", "close"]
+    assert data["soak"]["errors"] == 0
+
+
+@needs_sim
+def test_logix_parity_runner_with_soak(tmp_path):
+    with Sim("example_controller.json") as sim:
+        assert readonly_parity.main(["--address", sim.address, "--out", str(tmp_path), "--soak", "0.2"]) == 0
+    _, data = summary(tmp_path)
+    assert [s["name"] for s in data["steps"]][-3:] == ["soak_open", "soak", "soak_close"]
+    assert data["soak"]["cycles"] >= 1 and data["soak"]["errors"] == 0
 
 
 @needs_sim
@@ -185,19 +235,23 @@ class Watch:
 
 
 @needs_sim
-@pytest.mark.parametrize("runner", ["s7plus", "modbus", "slc"])
+@pytest.mark.parametrize("runner", ["s7plus", "modbus", "slc", "s7", "logix"])
 def test_watch_logs_a_dropped_link(runner, tmp_path):
     sim, module, extra = {
         "s7plus": (lambda: S7Sim(S7_CONFIG), s7plus_readonly, []),
         "modbus": (lambda: Sim("example_modbus.json"), modbus_readonly, ["--read", "hr0{2}"]),
         "slc": (lambda: Sim("example_slc.json"), slc_readonly, ["--read", "N7:0{2}"]),
+        "s7": (lambda: Sim("example_s7.json"), s7_readonly, ["--read", "MW10"]),
+        "logix": (lambda: Sim("example_controller.json"), readonly_parity, []),
     }[runner]
     with sim() as sim:
         address = f"tcp://{sim.address}" if runner == "modbus" else sim.address
         watch = Watch(module, ["--address", address, "--out", str(tmp_path), "--watch", "--interval", "0.05",
                                *extra])
         try:
-            assert wait_for(lambda: any(line.endswith("read ok") or "read ok;" in line for line in watch.lines()))
+            # the Logix runner first runs its parity comparison
+            assert wait_for(lambda: any(line.endswith("read ok") or "read ok;" in line for line in watch.lines()),
+                            timeout=120)
             sim.cmd("fault", fault={"close_connections": True})
 
             def recovered():

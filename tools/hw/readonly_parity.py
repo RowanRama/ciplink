@@ -8,6 +8,7 @@ sent: Write Tag (fragmented), Read-Modify-Write, Set_Attribute*, wall clock set,
 other unknown service.
 
     python tools/hw/readonly_parity.py --address 192.0.2.10 [--wheel target/wheels/ciplink-...whl] [--out DIR]
+                                       [--soak SECONDS] [--watch [SECONDS]]
     python tools/hw/readonly_parity.py --self-test-guard        # proves the guard blocks writes, no network
 
 Internally it runs itself as ``--run ref|rust`` in a subprocess per implementation (both packages are named
@@ -20,6 +21,10 @@ pass/fail and timings per step).  It exits 1 if any step's frames or results dif
 any step (an unreachable controller fails both drivers the same way).  Values that differ are counted, not failed
 (a live controller changes between the two runs), and so are scalar bit strings, which the reference took for BOOL
 arrays (fixed in 0.3.4).
+
+After the comparison, ``--soak`` and ``--watch`` (see hwlib.py) repeat the scalar and array reads with this
+interpreter's ``ciplink`` (write-guarded too) and add their steps to summary.json; ``--watch`` also logs the
+tag table version, so a download during the poll shows up.
 """
 
 import argparse
@@ -133,6 +138,18 @@ def _result(tag):
             "kind": None if error is None else tag.error_kind.value}
 
 
+def read_set(plc):
+    """the scalar tags and the whole one-dimensional arrays (up to 2000 elements) of an opened driver"""
+    scalars, arrays = [], []
+    for name in sorted(plc.tags):
+        t = plc.tags[name]
+        if not t["dim"]:
+            scalars.append(name)
+        elif t["dim"] == 1 and t["dimensions"][0] <= 2000:
+            arrays.append(f"{name}{{{t['dimensions'][0]}}}")
+    return scalars, arrays
+
+
 def run(impl, address):
     if impl == "ref":
         sys.path.insert(0, os.path.join(ROOT, "tools", "reference"))
@@ -184,17 +201,7 @@ def run(impl, address):
     step("info", lambda: {k: plc.info[k] for k in ("vendor", "product_type", "product_code", "revision",
                                                    "serial", "product_name", "keyswitch", "name")})
 
-    def names(kind):
-        picked = []
-        for name in tags:
-            t = plc.tags[name]
-            if kind == "scalar" and not t["dim"]:
-                picked.append(name)
-            elif kind == "array" and t["dim"] == 1 and t["dimensions"][0] <= 2000:
-                picked.append(f"{name}{{{t['dimensions'][0]}}}")
-        return picked
-
-    scalars, arrays = names("scalar"), names("array")
+    scalars, arrays = read_set(plc)
     step("read_scalars", lambda: [_result(r) for r in plc.read(*scalars)] if scalars else [])
     step("read_arrays", lambda: [_result(r) for r in plc.read(*arrays)] if arrays else [])
     step("read_scalars_again", lambda: [_result(r) for r in plc.read(*scalars)] if scalars else [])
@@ -325,8 +332,36 @@ def info_of(rust):
     return next(s["value"] for s in rust["steps"] if s["name"] == "info") or {}
 
 
-def summarize(report, rust, out):
-    """summary.json of the comparison: the device without its serial or name, each step passed per step_ok"""
+def soak_and_watch(run_, args):
+    """--soak and --watch: the read steps' scalars and arrays that read without an error, with this interpreter's
+    ciplink behind the guard"""
+    from ciplink import LogixDriver
+
+    plc = LogixDriver(args.address)
+    original = plc._send
+
+    def guarded(message):
+        guard(message)
+        original(message)
+
+    plc._send = guarded
+    if run_.step("soak_open", plc.open, check=lambda ok: None if ok else "the controller refused the connection"):
+        names = [n for group in read_set(plc) for n in group]
+        first = plc.read(*names) if names else []
+        first = first if isinstance(first, list) else [first]
+        names = [n for n, t in zip(names, first) if t.error is None]  # not the tags the controller refuses
+        read = lambda: plc.read(*names)  # noqa: E731
+        if args.soak:
+            hwlib.soak(run_, plc, read, args.soak)
+        if args.watch is not None:
+            hwlib.watch(run_, plc, read, args.watch, args.interval,
+                        describe=lambda: f"tag table version {plc._tag_table_version}")
+    run_.step("soak_close", plc.close)
+
+
+def summarize(report, rust, out, more=None):
+    """summary.json of the comparison: the device without its serial or name, each step passed per step_ok;
+    more(run) adds steps (the soak and watch)"""
     info = info_of(rust)
     run = hwlib.Run("Logix", "EtherNet/IP (CIP)")
     run.extra["scope"] = "read-only parity with the reference driver"
@@ -340,6 +375,8 @@ def summarize(report, rust, out):
                   "value_only_differences": report["value_only_differences"],
                   "known_differences": report["known_differences"],
                   "frame_mismatch_steps": [m["step"] for m in report["frame_mismatch_steps"]]}
+    if more:
+        more(run)
     run.write(out, {"vendor": info.get("vendor"), "product_name": info.get("product_name"),
                     "product_code": info.get("product_code"),
                     "firmware": hwlib.firmware(info.get("revision"))}, rust.get("version"))
@@ -351,6 +388,12 @@ def main(argv=None):
     parser.add_argument("--address", help="the controller to read (required: there is no default)")
     parser.add_argument("--wheel", help="the ciplink wheel to test (default: this interpreter's ciplink)")
     parser.add_argument("--out", default=hwlib.OUT)
+    parser.add_argument("--soak", type=float, metavar="SECONDS",
+                        help="after the comparison, repeat the reads this long (this interpreter's ciplink)")
+    parser.add_argument("--watch", type=float, metavar="SECONDS", nargs="?", const=0.0,
+                        help="after the comparison, poll the reads and log connection events and the tag table "
+                             "version (no value or 0: until Ctrl+C)")
+    parser.add_argument("--interval", type=float, default=0.5, help="seconds between watch polls")
     parser.add_argument("--run", choices=("ref", "rust"))
     parser.add_argument("--self-test-guard", action="store_true")
     args = parser.parse_args(argv)
@@ -390,7 +433,8 @@ def main(argv=None):
               + (f"  ref_err={s['ref_error']}" if s["ref_error"] else "") + (f"  rust_err={s['rust_error']}" if s["rust_error"] else ""))
     print(json.dumps({k: report[k] for k in ("result_mismatches", "value_only_differences", "known_differences")}),
           f"frame-mismatch steps: {[m['step'] for m in report['frame_mismatch_steps']]}")
-    return 0 if summarize(report, runs["rust"], args.out) else 1
+    more = (lambda r: soak_and_watch(r, args)) if args.soak or args.watch is not None else None
+    return 0 if summarize(report, runs["rust"], args.out, more) else 1
 
 
 if __name__ == "__main__":
