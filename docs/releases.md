@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- :bug: Tag server, OPC UA: a monitored item of a tag past what the polling can hold (`max_subs_per_session` x
+  `max_tags_per_sub` for all sessions together) was answered Good and never got a value. It is now refused with
+  `BadTooManyMonitoredItems`, and a polling subscribe that fails is sent again at the next change of demand.
 - :bug: OPC UA client: a value with an uncertain status (a gateway's `UncertainLastUsableValue` after it lost its
   PLC) was returned as an ordinary good reading. It now keeps the value but carries an error of kind `device` naming
   the status and the source time, in reads and subscriptions alike. See [Values](opcua-client.md#values).

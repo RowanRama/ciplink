@@ -608,7 +608,8 @@ element 2. An index past the end is `BadIndexRangeNoData`.
 
 - OPC UA sessions at once: `max_sessions` (counted apart from the WebSockets).
 - Monitored items per subscription: `max_tags_per_sub`. The tags polled for all OPC UA clients together:
-  `max_subs_per_session` x `max_tags_per_sub`.
+  `max_subs_per_session` x `max_tags_per_sub`; a monitored item of one more tag is refused with
+  `BadTooManyMonitoredItems` (items of a tag already polled are not limited), and served once room is freed.
 - Writes waiting for the PLC, per token: `max_writes_per_session`.
 - At most 100,000 nodes per PLC and 32 levels of structure nesting; tags past that are left out (and logged).
 - No history, events, alarms or methods; writes of other attributes than Value are refused.

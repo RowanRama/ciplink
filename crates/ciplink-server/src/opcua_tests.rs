@@ -165,6 +165,16 @@ impl Ua {
 
     /// Monitors a tag; its data changes go to the receiver. Returns the subscription and the item IDs.
     async fn monitor(&self, name: &str) -> (u32, u32, mpsc::UnboundedReceiver<DataValue>) {
+        let (status, subscription, item, rx) = self.monitor_status(name).await;
+        assert_eq!(status, StatusCode::Good);
+        (subscription, item, rx)
+    }
+
+    /// [`monitor`](Self::monitor), with the item's status instead of asserting it is Good.
+    async fn monitor_status(
+        &self,
+        name: &str,
+    ) -> (StatusCode, u32, u32, mpsc::UnboundedReceiver<DataValue>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let subscription = self
             .session
@@ -209,8 +219,8 @@ impl Ua {
             )
             .await
             .unwrap();
-        assert_eq!(results[0].result.status_code, StatusCode::Good);
-        (subscription, results[0].result.monitored_item_id, rx)
+        let r = &results[0].result;
+        (r.status_code, subscription, r.monitored_item_id, rx)
     }
 }
 
@@ -545,6 +555,37 @@ async fn ciplink_clients_see_a_stale_value_as_an_error() {
     })
     .await;
     assert!(again.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn monitored_items_past_the_polling_capacity_are_refused() {
+    // the polling client holds one subscription of one tag: a second tag cannot be served
+    let server = Make {
+        server: "grace_s = 0\nmax_subs_per_session = 1\nmax_tags_per_sub = 1\n\n[opcua]\nport = 0\n\
+                 security = [\"None\"]\nanonymous = true\n",
+        extra: WRITABLE,
+        ..Make::default()
+    }
+    .start(|f| crate::testing::plant(&mut f["PLC1"].lock()));
+    server.connected("PLC1").await;
+    let one = connect(&server, SecurityPolicy::None, IdentityToken::Anonymous).await;
+    let two = connect(&server, SecurityPolicy::None, IdentityToken::Anonymous).await;
+    browsable(&one).await;
+    let (sub_one, _, mut first) = one.monitor("PLC1/Count").await;
+    until(&mut first, |v| v.value.is_some()).await;
+    // another session, another tag: refused, not Good with no data ever
+    let (status, refused, _, _) = two.monitor_status("PLC1/Speed").await;
+    assert_eq!(status, StatusCode::BadTooManyMonitoredItems);
+    two.session.delete_subscription(refused).await.unwrap();
+    // the same tag shares the polling: served
+    let (sub_two, _, mut shared) = two.monitor("PLC1/Count").await;
+    until(&mut shared, |v| v.value.is_some()).await;
+    // once nobody monitors the first tag, the other one is served
+    one.session.delete_subscription(sub_one).await.unwrap();
+    two.session.delete_subscription(sub_two).await.unwrap();
+    let (_, _, mut speed) = two.monitor("PLC1/Speed").await;
+    until(&mut speed, |v| v.value.is_some()).await;
+    assert_eq!(server.worker("PLC1").tiers().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

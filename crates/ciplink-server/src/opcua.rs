@@ -10,7 +10,7 @@
 //! [`TagService`]: crate::tagservice::TagService
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -463,9 +463,17 @@ pub(crate) struct State {
     writers: Mutex<HashMap<Option<String>, ClientId>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<WriteResult>>>>,
     next_write: AtomicU64,
+    /// a polling subscribe failed: the next sync sends every chunk again
+    resync: Arc<AtomicBool>,
 }
 
 impl State {
+    /// How many tags the polling client can hold: `max_subs_per_session` subscriptions of `max_tags_per_sub`.
+    fn capacity(&self) -> usize {
+        let c = &self.shared.config;
+        c.max_subs_per_session.saturating_mul(c.max_tags_per_sub)
+    }
+
     fn ns(&self) -> u16 {
         self.ns.load(Ordering::Relaxed)
     }
@@ -484,18 +492,25 @@ impl State {
             .is_some_and(|w| w.state() == PlcState::Connected)
     }
 
-    /// Tells the service what to poll, if that changed: the monitored tags and the ones read lately.
+    /// Tells the service what to poll, if that changed (or a subscribe failed): the monitored tags and the ones
+    /// read lately, as many as the polling client can hold, monitored ones first.
     fn sync(&self, demand: &mut Demand) {
         let now = Instant::now();
         demand.leases.retain(|_, until| *until > now);
-        let wanted: BTreeSet<String> = demand
-            .counts
-            .keys()
-            .chain(demand.leases.keys())
-            .cloned()
-            .collect();
-        if wanted == demand.subscribed {
+        let capacity = self.capacity();
+        let mut wanted: BTreeSet<String> = demand.counts.keys().take(capacity).cloned().collect();
+        for name in demand.leases.keys() {
+            if wanted.len() >= capacity {
+                break;
+            }
+            wanted.insert(name.clone());
+        }
+        let resync = self.resync.swap(false, Ordering::Relaxed);
+        if wanted == demand.subscribed && !resync {
             return;
+        }
+        if resync {
+            demand.chunks.clear();
         }
         demand.have.retain(|n| wanted.contains(n));
         let max = self.shared.config.max_tags_per_sub;
@@ -507,9 +522,11 @@ impl State {
                 continue;
             }
             let chunk = chunk.clone();
+            let resync = Arc::clone(&self.resync);
             let _ = self.tx.send(Msg::Call(Box::new(move |service| {
                 if let Err(err) = service.subscribe(reader, &i.to_string(), Some(&chunk), 1, None) {
                     log::warn!("OPC UA: cannot subscribe: {err}");
+                    resync.store(true, Ordering::Relaxed);
                 }
             })));
         }
@@ -982,11 +999,21 @@ impl InMemoryNodeManagerImpl for TagNodes {
             .map(|i| self.state.var(&i.item_to_monitor().node_id).map(|v| v.name))
             .collect();
         let mut wanted: Vec<&str> = Vec::new();
+        // items of a new tag past what the polling client can hold: refused, so a client never waits for nothing
+        let mut refused = vec![false; items.len()];
         {
             let mut demand = lock(&self.state.demand);
-            for (item, name) in items.iter().zip(&names) {
+            let capacity = self.state.capacity();
+            for ((item, name), refused) in items.iter().zip(&names).zip(&mut refused) {
                 if let Some(name) = name {
                     let sampling = item.monitoring_mode() != MonitoringMode::Disabled;
+                    if sampling
+                        && !demand.counts.contains_key(name)
+                        && demand.counts.len() >= capacity
+                    {
+                        *refused = true;
+                        continue;
+                    }
                     demand
                         .monitored
                         .insert(item.handle(), (name.clone(), sampling));
@@ -1000,7 +1027,11 @@ impl InMemoryNodeManagerImpl for TagNodes {
         }
         let missing = self.state.want(&wanted, false).await;
         let space = address_space.read();
-        for (item, name) in items.iter_mut().zip(&names) {
+        for ((item, name), refused) in items.iter_mut().zip(&names).zip(refused) {
+            if refused {
+                item.set_status(StatusCode::BadTooManyMonitoredItems);
+                continue;
+            }
             let value = match name.as_ref().and_then(|n| missing.get(n)) {
                 Some(status) => no_value(*status),
                 None => space.read(
@@ -1252,6 +1283,7 @@ pub(crate) fn start(
         writers: Mutex::default(),
         pending,
         next_write: AtomicU64::new(1),
+        resync: Arc::default(),
     });
     let nodes_state = Arc::clone(&state);
     let nodes =
