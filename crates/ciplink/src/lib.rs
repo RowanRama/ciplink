@@ -7,6 +7,7 @@ pub mod adapter;
 pub mod browse;
 pub mod cip;
 pub mod codes;
+mod cotp;
 mod driver;
 pub mod epath;
 mod error;

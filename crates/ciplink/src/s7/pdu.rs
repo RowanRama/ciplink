@@ -98,42 +98,19 @@ pub enum Confirm {
 
 /// The CC or DR of a whole TPKT frame; anything else is an error.
 pub fn parse_confirm(frame: &[u8]) -> Result<Confirm, WireError> {
-    let li = usize::from(*frame.get(4).ok_or(WireError("COTP header missing"))?);
+    frame.get(4).ok_or(WireError("COTP header missing"))?;
     match frame.get(5).map(|b| b & 0xF0) {
         Some(0x80) => Ok(Confirm::Refused),
-        Some(0xD0) => {
-            let params = frame.get(11..(5 + li).min(frame.len())).unwrap_or_default();
-            let mut tpdu = 1024;
-            let mut i = 0;
-            while let (Some(&code), Some(&len)) = (params.get(i), params.get(i + 1)) {
-                if code == 0xC0
-                    && len == 1
-                    && let Some(&n) = params.get(i + 2)
-                {
-                    tpdu = (1usize << n.clamp(7, 13)).min(1024);
-                }
-                i += 2 + usize::from(len);
-            }
-            Ok(Confirm::Accepted { tpdu })
-        }
+        Some(0xD0) => Ok(Confirm::Accepted {
+            tpdu: crate::cotp::confirmed_tpdu(frame, 1024),
+        }),
         _ => Err(WireError("COTP answer is neither CC nor DR")),
     }
 }
 
 /// DT frames carrying `pdu`, at most `tpdu` bytes each (TPKT and DT header included), EOT on the last.
 pub fn dt_frames(pdu: &[u8], tpdu: usize) -> Vec<u8> {
-    let payload = tpdu.saturating_sub(TPKT_HEADER + DT_HEADER).max(1);
-    let mut out = Vec::with_capacity(pdu.len() + 7);
-    let mut chunks = pdu.chunks(payload).peekable();
-    while let Some(chunk) = chunks.next() {
-        let len = (chunk.len() + TPKT_HEADER + DT_HEADER) as u16;
-        out.extend_from_slice(&[0x03, 0x00]);
-        out.extend_from_slice(&len.to_be_bytes());
-        let eot = if chunks.peek().is_none() { 0x80 } else { 0x00 };
-        out.extend_from_slice(&[0x02, 0xF0, eot]);
-        out.extend_from_slice(chunk);
-    }
-    out
+    crate::cotp::dt_frames(pdu, tpdu.saturating_sub(TPKT_HEADER + DT_HEADER))
 }
 
 /// The TPKT length of a 4-byte header: the whole frame's bytes. Err for a version other than 3 or a length
