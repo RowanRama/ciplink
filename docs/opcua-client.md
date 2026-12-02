@@ -242,7 +242,8 @@ effect.
 - A read or write longer than the server's `MaxNodesPerRead` / `MaxNodesPerWrite` (read once per connection) is
   sent as several requests.
 - The Rust driver is behind the `opcua` cargo feature of the `ciplink` crate (it pulls in the async-opcua library,
-  MPL-2.0, and tokio); the Python package, the C library and the C++ and C# bindings ship it. Its source is at
+  MPL-2.0, and tokio); the Python package, the C library, the C++, C#, Go and Java bindings, the Node.js addon and
+  `ciplink-server` ship it. Its source is at
   <https://github.com/freeopcua/async-opcua> (see [Third-party licences](index.md#third-party-licences)).
 - The [hardware compatibility](hardware.md) page lists OPC UA as simulator only until a dated run on a real server.
 

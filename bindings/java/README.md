@@ -11,7 +11,7 @@ published jar carries the native library for Windows x64, Linux x64 and arm64, a
 <dependency>
   <groupId>io.github.rowanrama</groupId>
   <artifactId>ciplink</artifactId>
-  <version>0.3.7</version>
+  <version>X.Y.Z</version>
 </dependency>
 ```
 
@@ -41,4 +41,6 @@ libraries of every platform into the jar with `-Dciplink.natives=dir`, a folder 
 (`win32-x86-64/ciplink.dll`, `linux-x86-64/libciplink.so`, `linux-aarch64/libciplink.so`,
 `darwin-aarch64/libciplink.dylib`, `darwin-x86-64/libciplink.dylib`).
 
-Licence: MIT. JNA is Apache-2.0 / LGPL-2.1 dual licensed (used under Apache-2.0).
+Licence: MIT. JNA is Apache-2.0 / LGPL-2.1 dual licensed (used under Apache-2.0). The bundled C library includes
+[async-opcua](https://github.com/freeopcua/async-opcua) under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/);
+its source is available from that repository and from [crates.io](https://crates.io/crates/async-opcua).
