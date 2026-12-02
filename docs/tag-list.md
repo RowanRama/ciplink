@@ -31,6 +31,7 @@ before reading.
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::logix::driver::{LogixDriver, LogixOptions};
 
     let plc = LogixDriver::new("192.0.2.10", LogixOptions::default())?;
@@ -138,6 +139,7 @@ controllers even when their programs match.
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     let first = LogixDriver::new("192.0.2.10", LogixOptions::default())?;
     first.open()?;
     let second = LogixDriver::new("192.0.2.10", LogixOptions { init_tags: false, ..LogixOptions::default() })?;
@@ -151,7 +153,7 @@ In C, C++ and C#, give each driver the same `tag_cache_file` instead.
 
 | | Python | Rust | C# | C++ | C |
 |---|---|---|---|---|---|
-| Info read on open (product, revision, serial, keyswitch, program name) | `plc.info` | `get_plc_info()`, `name()` | `Info()` | `info_json()` | `ciplink_info` |
+| Info read on open (product, revision, serial, keyswitch, program name) | `plc.info` | `info()` (a `ControllerInfo`) | `Info()` | `info_json()` | `ciplink_info` |
 | Program name | `get_plc_name()` | `get_plc_name()` | `GetPlcName()` | `get_plc_name()` | `ciplink_get_plc_name` |
 | Identity and keyswitch, read now | `get_plc_info()` | `get_plc_info()` | `GetPlcInfo()` | `get_plc_info()` | `ciplink_get_plc_info` |
 | Read the clock | `get_plc_time()` | `get_plc_time()` | `GetPlcTime()` | `get_plc_time()` | `ciplink_get_plc_time` |

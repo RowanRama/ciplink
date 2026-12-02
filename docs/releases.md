@@ -1,5 +1,337 @@
 # Release History
 
+## Unreleased
+
+- :bug: Tag server: a classic S7 or Modbus `keep_alive` (or Modbus `socket_timeout`) too long for a duration
+  (`1e300`) panicked the PLC's worker. The `[plc.X.s7]` and `[plc.X.modbus]` tables are now checked as the config
+  loads, so such a value (or an unknown key) stops the start with a message.
+- :bug: Tag server, MQTT JSON mode: a tag message the client's full queue refused (a slow broker, the replay after a
+  reconnect) was dropped, leaving the old retained value while `status` said `online`. The newest refused message of
+  each topic is now tried again, and `online` is published after the values, once none waits.
+- :bug: Tag server, OPC UA: a monitored item of a tag past what the polling can hold (`max_subs_per_session` x
+  `max_tags_per_sub` for all sessions together) was answered Good and never got a value. It is now refused with
+  `BadTooManyMonitoredItems`, and a polling subscribe that fails is sent again at the next change of demand.
+- :bug: OPC UA client: a value with an uncertain status (a gateway's `UncertainLastUsableValue` after it lost its
+  PLC) was returned as an ordinary good reading. It now keeps the value but carries an error of kind `device` naming
+  the status and the source time, in reads and subscriptions alike. See [Values](opcua-client.md#values).
+- :bug: Node.js: a subscription refused after `subscribe()` returned (an OPC UA server out of subscriptions) no
+  longer throws EventEmitter's unheard `error` and stops the process: it ends with the error (`end`'s argument,
+  `sub.error`), and an `error` listener still gets it. The `for await` loop no longer queues every batch while its
+  body is busy: each tag keeps its latest result and `dropped` counts the ones replaced. Leaving the loop settles a
+  pending step. See [Subscriptions](node.md#subscriptions).
+- :bug: Tag server, OPC UA: a write to one element of an array (an index range) wrote the wrong element of an
+  S7comm-plus array whose lower bound is not 0 (`Array[1..3]`: index 1 wrote element 1, not 2), and failed on a
+  classic S7 array tag (`Counts[1]` was not found). OPC UA indexes now map to the PLC's own element, an index past
+  the end is `BadIndexRangeNoData`, and a classic S7 array tag's elements are named `Counts[0]`, `Counts[1]`...
+- :construction_worker: CI: the Node-RED suite runs as two jobs (node-red 5 on Node 24, node-red 3 on Node 18) that
+  each report, on a simulator built in its own step (`CIPLINK_SIM`), so the build no longer runs out mocha's hook
+  timeout.
+- :bug: Node.js: a whole `number` beyond `Number.MAX_SAFE_INTEGER` (which may already have lost precision) is no
+  longer written to an integer tag: the tag's error says to pass a `bigint`, which is exact. REAL and LREAL tags
+  still take it. Modbus integer registers likewise take a float only up to ±(2^53 - 1). See
+  [Values](node.md#values-bigint-and-buffer).
+- :bug: Tag server, Sparkplug B: an NCMD or DCMD the broker delivers as retained is logged and ignored. A retained
+  DCMD was written again at every (re)subscribe when `write_token` was set. See
+  [MQTT and Sparkplug B](server.md#mqtt-and-sparkplug-b).
+- :warning: OPC UA client: a signed or encrypted connection now verifies the server certificate by default
+  (`trust_server_certs` defaults to false in every binding): it must be in `pki_dir/trusted` and valid, and an
+  unknown one is refused and left in `pki_dir/rejected` for you to check and move to `trusted/`. Accepting any
+  certificate is an explicit, development-only opt-in: `trust_server_certs=True` (Go `TrustServerCerts`, which
+  replaces `NoTrustServerCerts`). See [Security and identity](opcua-client.md#security-and-identity).
+- :bug: OPC UA client: a write split at the server's `MaxNodesPerWrite` whose later request gets no answer (a lost
+  connection, the timeout) returns the statuses the server already confirmed, marks the writes of the request in
+  flight "the write may have been applied" and the rest "not sent", instead of failing the whole call. See
+  [Limits](opcua-client.md#limits).
+- :bug: S7: a write whose first request is sent but gets no reply reports its items as "the write may have been
+  applied" and the rest "not sent", instead of failing the whole call as if nothing had been sent. See
+  [S7](s7.md).
+- :bug: Node-RED: a subscribe node whose subscription the PLC refuses after the call returned (an OPC UA server
+  out of subscriptions) reports the error on the node, instead of an uncaught exception that stopped Node-RED. See
+  [ciplink subscribe](node-red.md#ciplink-subscribe).
+- :bug: Node.js: while the JavaScript thread is busy a subscription no longer queues every batch in memory; each
+  tag keeps its latest value and `dropped` counts the replaced changes, as in the other bindings. A running
+  `TagServer` keeps the process alive until `stop()`, like the adapter. `scanPort` rejects with the error its
+  callback throws, and a refused scan no longer leaves a listener on the abort signal. See
+  [Node.js](node.md#subscriptions).
+- :bug: Go: a failed call reports its own message when other goroutines fail calls on the same driver at the same
+  time, instead of possibly another call's.
+- :bug: Java: when the native library cannot be found, `TagServer`, `Adapter` and `Ciplink.setLogListener` report
+  JNA's search report instead of an ABI version mismatch.
+- :sparkles: Tag server: the MQTT publisher's broker link is in the diagnostics: `mqtt` in `/stats` (connected,
+  connects, disconnects, messages not sent, the last error), `ciplink_mqtt_*` in `/metrics`, and a line on
+  `/status`. See [Diagnostics](server.md#diagnostics).
+- :sparkles: Python: cancelling the task that awaits `read_async` or `write_async` (an `asyncio.wait_for` that
+  times out, say) takes the request back if it is still queued, so a write the caller gave up on is never sent
+  later; one already sent finishes. See [Sessions](sessions.md).
+- :bug: C++: `ciplink::S7` and `ciplink::OpcUa` gain `read_request`, `write_request` (cancellable requests) and
+  `subscribe_pull`, which the other session drivers already had.
+- :bug: OPC UA client: after a lost connection the driver turns `Connected` as soon as the library has reconnected,
+  instead of at the session's own next backoff step (up to `reconnect_max` later), when reads and writes were still
+  refused as reconnecting. The library's runtime threads are named after the server (`ciplink-opcua host:port`).
+- :bug: Tag server, MQTT: an `[mqtt]` tag list longer than `max_tags_per_sub` stops the start with a message,
+  instead of a publisher that never sent a value, and `qos = 1` is refused in Sparkplug mode, where DDATA must go
+  out at QoS 0. See [MQTT and Sparkplug B](server.md#mqtt-and-sparkplug-b).
+- :bug: Tag server: page learning is capped (1000 pages, paths up to 256 bytes, `max_tags_per_sub` tags per page,
+  100,000 in all) and a page subscription gets at most `max_tags_per_sub` tags, so a client can no longer grow
+  `pages_file` without end. A momentary release of a button the connection did not press now counts toward
+  `max_writes_per_session`, and a refused write's tag and value are cut to 256 characters in the audit log. See
+  [Tiers and pages](server.md#tiers-and-pages) and [Writes](server.md#writes).
+- :bug: Tag server: the replies waiting for a WebSocket client that does not read are capped at 4 MiB as well as at
+  1000 messages, and an error reply quotes at most the first 100 characters of a bad message, so one connection can
+  no longer make the server hold about a gigabyte. See [Limits](server.md#limits).
+- :bug: Tag server, classic S7 PLCs: OPC UA writes to a BYTE, WORD, DWORD or LWORD tag and reads of an array of
+  them failed with `BadTypeMismatch`, and a DWORD array (S7 or S7comm-plus) was shown to clients as a BOOL array.
+  Only Logix holds bit strings as lists of BOOLs.
+- :bug: Tag server: a client that sent half a request could stop the server from ever stopping (no NDEATH, pressed
+  buttons not released, the audit log not flushed). HTTP connections now get `hello_timeout_ms` to send a request's
+  headers, at most `max_sessions` + 64 are open at once (TLS handshakes included), and on a stop the requests in
+  progress get 5 s to finish. See [Limits](server.md#limits).
+- :sparkles: Go binding: the package `github.com/RowanRama/ciplink/bindings/go` (cgo over the C library, Go 1.21+)
+  with every driver (Logix, SLC, plain CIP, Modbus TCP and RTU, S7comm-plus, classic S7, OPC UA), the adapter,
+  trends and the tag server. `Read` and `Write` take a `context.Context` (a cancelled context takes back a request
+  still queued), subscriptions and connection events arrive on channels, failed calls are `*ciplink.Error` values
+  and failed tags `*ciplink.TagError` values that match their status and kinds with `errors.Is`. `SetLogHandler`
+  shows the log and the hex dump; the ABI version is checked when the package loads. Its versions are the tags
+  `bindings/go/vX.Y.Z`. See [Go](go.md).
+- :sparkles: Java binding (`io.github.rowanrama:ciplink`, Java 11+), a thin JNA wrapper over the C library: Logix,
+  SLC, generic CIP, Modbus TCP / RTU, S7comm-plus, classic S7 and OPC UA drivers, the adapter, trends and the tag
+  server; `CompletableFuture` async calls whose `cancel` takes back a queued request, subscriptions on a daemon thread
+  delivered to listeners and as a `Flow.Publisher`, connection listeners, `SessionStats`, `maxQueue` /
+  `requestDeadline`, the log (and hex dump) through `Ciplink.setLogListener`, the ABI check on load, and a
+  `CiplinkException` subclass per status. The jar carries the native library for Windows x64, Linux x64 and arm64,
+  and macOS; the release publishes it to Maven Central once the maintainer adds the `maven-central` secrets. The
+  release's C library and ciplink-server archives and the NuGet package gain linux-arm64. See [Java](java.md).
+- :sparkles: Node-RED: the npm package `node-red-contrib-ciplink`, on the Node.js binding. A `ciplink-plc` config
+  node (Logix, SLC, Modbus TCP, S7comm-plus, classic S7 or OPC UA; address and driver options; one shared
+  connection, closed on redeploy) and the `ciplink read`, `ciplink write` and `ciplink subscribe` nodes, with
+  per-tag errors in `msg.errors` and the connection state as each node's status. See [Node-RED](node-red.md).
+- :sparkles: Node.js binding: the npm package `ciplink` (Node 18+, TypeScript types), a napi-rs addon on the Rust core
+  (`crates/ciplink-node`). Every driver (`LogixDriver`, `SlcDriver`, `CipDriver`, `ModbusDriver`, `S7PlusDriver`,
+  `S7Driver`, `OpcUaDriver`), trends, `TagServer` and `Adapter`; promises for every call that waits (never blocking
+  the event loop), `connection` events, subscriptions as `changes` events and async iterators, `AbortSignal` to
+  cancel a queued request, `CiplinkError` with `kind` and `commKind`, `stats()`, `maxQueue` / `requestDeadline`, the
+  log and hex dump through `setLogCallback`, and an ABI check when the addon loads. 64-bit integers are `bigint`, raw
+  bytes `Buffer`. Prebuilt addons for win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu and darwin-arm64 as optional
+  packages, which include async-opcua (MPL-2.0) like the other bindings. See [Node.js](node.md).
+- :bug: Logix, SLC and `CIPDriver`: `socket_timeout` bounds each reply in all, as Modbus already did; a reply that
+  trickled in, each piece within the timeout, could wait far longer. Defaults are unchanged, and None still waits
+  forever. S7comm-plus keeps its per-read timeout, since a large browse reply streams in for seconds. See
+  [Socket timeout](sessions.md#socket-timeout).
+- :boom: Rust: the methods the drivers share moved to two traits, written once: `ciplink::Driver` (open, close,
+  stop, read, write, their `_async` forms, subscribe, connected, connection state, stats, the connection callback;
+  Logix, SLC, Modbus, S7comm-plus, classic S7 and OPC UA) and `ciplink::Cip` (connection size, socket timeout, generic and raw
+  messages, module identity, browsing; `CipDriver`, Logix and SLC). The calls are the same, but existing Rust code
+  must add `use ciplink::prelude::*;` to bring them into scope. Python, C, C++ and C# are unchanged.
+- :boom: other changes that can break existing code or deployments (each is described in its own entry below):
+  Rust `SessionOptions` has new public fields (`max_queue`, `request_deadline`, `hex_dump`), so a full struct
+  literal needs `..SessionOptions::default()`; Rust `packets::Reply::parse` and `parse_multi_service_reply` take
+  `impl Into<Cow<[u8]>>` (pass `&x[..]` for another byte container); Rust `packets::CONNECTION_MANAGER` is a `u16`;
+  the `ciplink_server::hub` module is gone (use `tagservice` and `ws`); `ciplink-server` refuses a config with an
+  unknown key or an empty token secret (remove the key, set a secret); `GET /health` answers 503 while any PLC is
+  down (point a check that wants 200 at `/stats`); S7comm-plus `data_types` keys are TIA names instead of type IDs
+  such as `0x91000005`, and a whole FB instance reads as a dict of its members.
+- :sparkles: C: `ciplink_abi_version()` and `#define CIPLINK_ABI_VERSION` (now 1) in `ciplink.h`. The number goes up
+  by one with every breaking change of the C ABI; additions keep it. The C++ and C# wrappers check it on their first
+  constructor and fail with `ciplink.dll ABI N, wrapper expects M` on a mismatch. C++ `ciplink::abi_version()`, C#
+  `Library.AbiVersion` and `Library.WrapperAbiVersion`. See [Other languages](api.md#using-the-c-library).
+- :loud_sound: C, C++ and C# can see the library's log, the `hex_dump` frames included: C
+  `ciplink_set_log_callback(callback, user, level)` (a NULL callback turns it off), C++ `ciplink::set_log_callback`,
+  C# `Library.SetLogCallback`. See [Logging](logging.md) and
+  [Connection diagnostics](diagnostics.md#traffic-hex-dump).
+- :sparkles: pull subscriptions for languages without safe native callbacks (Go, Java through JNA): C
+  `ciplink_subscribe` with a NULL callback, then `ciplink_subscription_next(sub, timeout_ms, &json)` returns the next
+  batch `{"results": [...], "dropped": n}` or `CIPLINK_STATUS_TIMEOUT`. The buffer keeps one pending result per tag,
+  the latest; an older change replaced before it was taken is dropped and counted in the next batch's `dropped`
+  (Rust `Changes::dropped`, Python `Subscription.dropped`). Callback subscriptions are unchanged. C++
+  `subscribe_pull` and `Subscription::next`, C# `SubscribePull` and `PullSubscription.Next`. See [Other languages](api.md#async-calls-subscriptions-and-connection-events-c-and-c).
+- :sparkles: cancel a request still waiting in the driver's queue: it is never sent and completes with a comm error
+  of kind `cancelled`; a request already sent finishes normally. C `ciplink_request_cancel` (and the new status
+  `CIPLINK_STATUS_CANCELLED`), C++ `read_request` / `write_request` returning a `ciplink::Request` with `cancel()`,
+  C# the `CancellationToken` of `ReadAsync` / `WriteAsync` (it used to cancel the task only), Rust
+  `Handle::cancel` and `Handle::canceller`. See [Other languages](api.md#async-calls-subscriptions-and-connection-events-c-and-c).
+- :sparkles: classic S7comm driver for Siemens S7-300 / S7-400, and S7-1200 / S7-1500 with PUT/GET access enabled
+  (ISO-on-TCP, port 102): absolute addresses (`DB1.DBX0.0`, `DB1.DBW2:INT`, `DB1.DBD4:REAL{10}`, `MW10`, `I0.1`,
+  `Q1.0`, `DB2.DBB0:STRING[20]`, `T5`, `C3`) over the I, Q, M, DB, timer and counter areas, every elementary type,
+  STRING / WSTRING and the date and time types; rack / slot or TSAP options; reads and writes packed into as few
+  requests as the negotiated PDU size allows; item return codes as per-tag errors; CPU identity from the SZL. On
+  the session core (async, subscriptions, reconnect, keep-alive, stats). Python `S7Driver`, Rust `ciplink::s7`,
+  C `ciplink_s7_new` / `ciplink_s7_pdu_size`, C++ `ciplink::S7`, C# `S7Driver`, tag server `protocol = "s7"` with
+  `[plc.X.s7.tags]`, and a classic S7 simulator (`"s7"` configs). Tested against the simulator only. See
+  [Siemens S7 (classic S7comm)](s7.md).
+- :sparkles: an OPC UA client: `OpcUaDriver` reads, writes, browses and subscribes to any OPC UA server over
+  `opc.tcp` (security None, Basic256Sha256, Aes128_Sha256_RsaOaep or Aes256_Sha256_RsaPss with Sign or
+  SignAndEncrypt; anonymous or username/password; NodeId strings such as `ns=2;s=Line1.Speed` or
+  `nsu=urn:example;s=Line1.Speed`). Subscriptions are OPC UA monitored items, and a lost connection reconnects by
+  reactivating the session (subscriptions the server lost, after a restart say, are made again). Requests are split
+  at the server's MaxNodesPerRead / MaxNodesPerWrite, and the client certificate lives in a per-user PKI directory.
+  Python `ciplink.OpcUaDriver`, Rust `ciplink::opcua` (cargo feature `opcua`, built on
+  async-opcua), C `ciplink_opcua_new` and `ciplink_opcua_browse`, C++ `ciplink::OpcUa`, C# `OpcUaDriver`. The
+  simulator serves an OPC UA server for a config with an `"opcua"` key. See [OPC UA client](opcua-client.md).
+- :boom: Rust: the core no longer builds Python objects. `PyObj` and `LogixDriver::tags_py`, `data_types_py`,
+  `tag_list_py`, `get_tag_info_py` and `info_py` are gone: the tag model (`TagDef`, `DataType`, `MemberInfo`,
+  `TagDefinition`) implements serde, and `WithProbes::new(&defs.tags, &defs.probes)` (with
+  `defs = driver.definitions()`) adds the AOI probes. `LogixDriver::info()` returns a typed `ControllerInfo`
+  (identity, keyswitch, program name, programs, tasks, modules). Python and C return the same dicts and JSON as
+  before.
+- :boom: Rust: `Error::Comm` is now a struct variant (`Error::Comm { kind, message }`), `Error::comm` takes the
+  kind first, and `TagError` has a new public field `comm` (struct literals need it, or use `TagError::new` /
+  `TagError::comm`).
+- :boom: C: `ciplink_info`'s `status` is now `{"$bytes": "<hex>"}` like `ciplink_get_plc_info`'s (it was a list of
+  the two bytes).
+- :sparkles: communication failures say what failed: a `CommKind` (`connect`, `refused`, `dns`, `timeout`, `lost`,
+  `not_connected`, `reconnecting`, `closed`, `tls`, `protocol`, `queue_full`, `deadline`, `cancelled`, `internal`,
+  `other`) on Python `CommError.comm_kind`, `TagError.comm` and `ConnectionEvent.comm`, Rust `Error::Comm { kind, .. }` and
+  `TagError::comm`, the `comm` key of C tag errors and connection events, C++ `TagError::comm` and
+  `ConnectionEvent::comm`, C# `Tag.CommKind` and `ConnectionEventArgs.CommKind`. Messages are unchanged. See
+  [Errors](errors.md#communication-failure-kinds).
+- :recycle: Rust: the public value, result, error, session, option, identity, S7comm-plus and Modbus types implement
+  serde, and the C ABI and the tag server's session stats produce their JSON from them (one codec). The C JSON is
+  unchanged except that floats are formatted by `serde_json` (`1e100` is now `1e+100`, the same number).
+- :sparkles: tag server OPC UA server (off by default; an `[opcua]` table turns it on): SCADA and MES clients
+  browse one folder per PLC with its tags as variables (`ns=<urn:ciplink-server:tags>;s=<plc>/<tag>`, structure
+  members as children), read, monitor and write them. Tags are polled only while an OPC UA client monitors them
+  or read them in the last 10 s, quality maps to `Good` / `UncertainLastUsableValue` / `Bad_*` status codes, and
+  writes go through the same tag settings, token write patterns and audit log as WebSocket writes (user name =
+  token name, password = its secret; anonymous sessions only read). Security policies `None` and
+  `Basic256Sha256`, with a self-signed certificate made on the first start. Built on the async-opcua crates
+  (MPL-2.0). See [The tag server](server.md#opc-ua).
+- :sparkles: the tag server publishes to MQTT: an optional `[mqtt]` table makes it an Eclipse Sparkplug B edge
+  node with a device per PLC (NBIRTH/NDEATH with `bdSeq` and the NDEATH as the MQTT will, DBIRTH with every metric,
+  DDATA by exception with `seq` wrapping at 255, DDEATH when a PLC disconnects, rebirth on NCMD
+  `Node Control/Rebirth`), or plain JSON (a retained topic per tag). DCMD writes are off unless `write_token` names a
+  token, whose write patterns and the usual write checks and audit log then apply. Broker URL `mqtt://` or
+  `mqtts://` (TLS with a CA file or the system's roots), client id, credentials, keep-alive and the QoS of data.
+  See [The tag server](server.md#mqtt-and-sparkplug-b).
+- :sparkles: tag server diagnostics: `GET /metrics` serves the server's and each PLC's counters in the Prometheus
+  text format (labelled by PLC name, never the address), and `GET /status` is a self-refreshing status page for
+  technicians (connection state and how long it has been up or down, last error, reconnects, cycle times, missing tags, clients,
+  version, uptime). `/stats` gains per PLC `state`, `state_s`, `last_error`, `last_error_ts`, `cycles`,
+  `avg_cycle_ms`, `max_cycle_ms`, `tags_polled`, `read_errors`, `tag_errors`, `writes_ok`, `writes_failed`,
+  `missing`, `missing_tags` and the driver's `session` stats, and `version`, `uptime_s` and `now_ms`. `/metrics` and
+  `/status` take the `stats_token` like `/stats`, which now also accepts it as `?token=`.
+  See [The tag server](server.md#diagnostics).
+- :sparkles: `stats()` and `reset_stats()` on every session driver (Logix, SLC, Modbus, S7comm-plus, classic S7, OPC UA) in every
+  binding: requests and replies sent and received, errors, timeouts, rejected requests, reconnects and the last
+  reconnect cause, the last error and its time, round trip last / mean / max per request frame, queue depth and the
+  age of the oldest queued request, bytes, and Modbus CRC errors and bad frames. Never waits for I/O. Python
+  `stats()` (a dict), C `ciplink_stats` (JSON), C++ `ciplink::SessionStats`, C# `SessionStats`.
+  See [Connection diagnostics](diagnostics.md).
+- :loud_sound: opt-in `hex_dump` session option (off by default): every request and reply frame as hex at debug
+  level, naming the endpoint, on the `ciplink::traffic` log target (Python logger `ciplink.traffic`).
+- :loud_sound: an S7comm-plus receive that times out now fails with `S7comm-plus receive timed out: ...` (it said
+  `S7comm-plus connection broken while receiving: ...`).
+- :zap: Logix reads and writes copy less: a received reply buffer is kept without copying it, a read with one waiting caller gets
+  its results moved instead of cloned, and a write no longer copies its value to encode it or the whole array into
+  every chunk of a write past 65535 elements (a 200,000-element DINT write took about 45% less time against the
+  simulator). Rust: `packets::Reply::parse` and `parse_multi_service_reply` now take
+  `impl Into<Cow<[u8]>>`, so a `Vec` can be passed by value; a caller passing another byte container (a
+  `&Box<[u8]>`, `&mut Vec<u8>`) passes `&x[..]`.
+- :recycle: Rust: the CIP and EtherNet/IP codes (encapsulation commands and statuses, packet items, services,
+  classes, general and extended statuses) are defined once in the new `ciplink::codes` module, which the drivers,
+  the adapter and the simulator share; `ciplink::packets` re-exports its service and status constants from it, and
+  `packets::CONNECTION_MANAGER` is now a `u16` like the other class codes. No change on the wire.
+  See [CIP reference](cip-reference.md).
+- :recycle: Python: the status and identity tables (`ciplink.cip.status_info`: `SERVICE_STATUS`, `EXTEND_CODES`,
+  `VENDORS`, `PRODUCT_TYPES`...), the status helpers of `ciplink.packets.util` (`get_service_status`,
+  `get_extended_status`, `get_extended_status_code`, `status_kind`), `generic_message` reply parsing and
+  `LogixMetadataCredentials.bundled()` now come from the Rust core instead of copies of the reference driver's
+  Python code; the names, import paths and values are unchanged. `get_extended_status` of a truncated reply now
+  returns None instead of raising, so `generic_message` of an error reply with a truncated extended status now
+  returns a Tag whose error is the general status text (it used to raise). See [Python API](api-python.md#lookup-tables-and-low-level-modules).
+- :recycle: tag server: the hub is split into a protocol-neutral tag service (subscriptions, writes, momentary
+  buttons, page learning, the audit log) and the WebSocket protocol on top of it, so more northbound protocols can
+  be added; connection states, qualities and error kinds are enums inside the server, tag paths have one parser.
+  No change to the WebSocket protocol, the HTTP endpoints, the limits, the audit log or `pages.json`. Rust: the
+  `ciplink_server::hub` module is replaced by `tagservice` (`TagService`, `Sink`) and `ws`.
+  See [The tag server](server.md).
+- :fire: Python: removed the internal modules `ciplink.socket_` (the Rust core does the transport; nothing used
+  it), `ciplink._logix_bundle_codec` and `ciplink._logix_metadata_bundle` (the bundle is sealed into the core).
+  They were importable but never documented. `examples/bundle_logix_metadata.py` runs against the reference
+  driver only.
+- :white_check_mark: [Hardware compatibility](hardware.md): a wiki page of the dated runs on real devices (a
+  GuardLogix 5580 at firmware 37.13, frame-identical to the reference driver; an S7-1500 F-CPU at V3.1) and of the
+  supported families that have only run against the simulator, generated from `docs/hardware/results.jsonl` (CI
+  checks it is in sync). New read-only runners for S7comm-plus, Modbus and SLC/MicroLogix
+  (`tools/hw/*_readonly.py`, with `--soak` and `--watch`); they and `tools/hw/readonly_parity.py` write
+  `target/hw/<date>_<product>/summary.json` and exit non-zero when a step fails or frames differ, and
+  `tools/hw/append_result.py` adds a run to the page.
+- :white_check_mark: read-only hardware runners for classic S7 (`tools/hw/s7_readonly.py`: CPU info, PDU size,
+  reads) and OPC UA (`tools/hw/opcua_readonly.py`: build info, browse, reads), and `--soak` / `--watch` on the
+  Logix runner `readonly_parity.py` too (after its comparison, logging the tag table version, so a download
+  during the poll shows). See [Hardware compatibility](hardware.md#adding-a-run).
+- :bug: a successful Forward Open reply too short to hold the target connection ID now fails the open with a
+  `ResponseError` instead of opening with a truncated ID.
+- :bug: a TCP connect that fails keeps the OS error: `Failed to open socket to host:port: <reason>` (refused,
+  timed out, no route, name not found) for Modbus and S7comm-plus. Logix and SLC keep the reference driver's
+  `failed to open a connection` for `open()`, log the cause at warning level, and give it as the `reconnecting`
+  event's error.
+- :sparkles: `reconnecting` connection events carry the error that keeps the link down (the loss for attempt 1,
+  then the previous attempt's failure, `reconnect refused by the target` for a refusal) in every binding: the
+  `error` of Python's `ConnectionEvent`, the C JSON and C++ `ConnectionEvent`, `ConnectionEventArgs.Error` in C#.
+  A lost link and failed or refused reconnects are logged at warning level, naming the endpoint.
+- :sparkles: optional `max_queue` (a request beyond it fails at once) and `request_deadline` (a request that waited
+  longer in the queue fails without being sent) on every session driver, in every binding; both off by default.
+  Subscription polls take no place in the queue limit.
+  See [Async, subscriptions and reconnect](sessions.md#queue-limit-and-request-deadline).
+- :zap: accessors that do no I/O (`tags`, `data_types`, `name`, `info`, `socket_timeout`, `connection_size`,
+  `tags_version`, the driver's text) read a snapshot the session updates after every request, so they no longer
+  wait behind a reconnect, a browse or a tag upload: Logix (the C, C++ and C# `tags` and `data_types` included),
+  SLC, Modbus and S7comm-plus.
+- :loud_sound: each session thread is named `ciplink-session <host:port>` and each callback thread
+  `ciplink-callbacks <host:port>`, and their log lines name the endpoint.
+- :lock: the adapter serves at most 64 TCP sessions at once (`max_sessions`) and closes a TCP session silent for
+  120 s (`idle_timeout`) once it has no live class 3 connection, or one that reads no reply that long, in every
+  binding; before, every client got a thread and a silent one held it forever.
+  See [Adapter](adapter.md#network-notes).
+- :bug: `ciplink-server`: a write whose value holds a null inside a list or struct (`[null]`, `{"x": null}`) is
+  refused with `bad_value`; it used to write `false`.
+- :bug: `ciplink-server` refuses a config with an unknown key in `[server]`, `[plc.X]` or `[token.X]` or an
+  unknown top-level table (a typo like `[plcs.X]`), an empty or repeated token secret (an empty one let an empty
+  `hello` in), `momentary_timeout_ms = 0` or a negative `grace_s`, naming the key.
+- :lock: `ciplink-server` limits what one client can do: a `hello` timeout, pings with an idle timeout (a
+  half-open connection is dropped and its subscriptions released), a send timeout for clients that stop reading,
+  1 MiB messages, caps on connections (503), subscriptions, tags per subscription and queued writes per
+  connection (`busy`), and a connection flooding the server (over 256 messages or 4 MiB waiting) is closed with
+  1008.  A page learns only tags the PLC has, and the PLC thread runs at most four queued writes between
+  packets, so writes never stop the polling.  See [The tag server](server.md#limits).
+- :sparkles: `ciplink-server` serves HTTPS and `wss://` when `[server]` names a `tls_cert` and `tls_key` (PEM);
+  plain HTTP stays the default.  See [The tag server](server.md#tls).
+- :sparkles: `ciplink-server`: `GET /health` answers 503 while any PLC is not connected (the body is unchanged),
+  and an optional `stats_token` in `[server]` makes `GET /stats` need it as a Bearer token.
+- :zap: `ciplink-server` serializes each changed value once for all the connections showing it, and tag settings
+  are shared from a cache that forgets one entry at a time instead of clearing itself at 10,000.
+- :zap: `ciplink-server` keeps the audit log open instead of opening it for every line (rotate it by copy and
+  truncate, or move it and restart the server); lines it cannot write are counted in `/stats` `audit_errors`.
+- :bug: a Logix tag name whose index ends in a character of more than one byte, such as `Tag[😀`, no longer
+  panics the Rust core: as in Python, the last character (meant to be the `]`) is dropped, so this is a bad index
+  (`RequestError`).
+- :arrow_up: the Rust crates need Rust 1.88 or newer (`rust-version`), the first release with the let chains they
+  use; 1.85 never built them.
+- :construction_worker: CI also checks that `tools/reference/ciplink_ref` is still v0.2.0's driver and passes its
+  tests, that every fixture, `tables.rs` and `ciplink.h` regenerate unchanged (`tools/fixtures/gen_all.py`,
+  cbindgen), the minimum Rust version, the Python suites on macOS and the C++ suite under ASan and UBSan; the
+  differential test fails instead of skipping when it cannot start the reference (`CIPLINK_DIFF_REQUIRED=1`). The
+  aarch64 manylinux wheel is built and tested on an arm runner.
+- :white_check_mark: fuzz targets (`fuzz/`, run for a minute each in CI) for the CIP, S7comm-plus and Modbus
+  decoders and for paths and tag names, and property tests of the S7comm-plus and Modbus codecs. Tests that
+  counted keep-alives in fixed windows or assumed a request was in flight after a sleep now poll or hold the
+  request in the simulator (`S7PlusSimulator::on_request` is new).
+- :fire: removed `tox.ini` (unused) and `examples/lgx_gui_test.py`; every example is compile-checked.
+- :sparkles: S7comm-plus: a whole array of structures the CPU refuses as too large (item error -47) is read
+  element by element and returned whole, and a whole FB instance reads as a dict of its members by name (it
+  came back as numbered elements).  See [Siemens S7-1500 and S7-1200](s7plus.md).
+- :sparkles: S7comm-plus: PLC data types have their TIA names in `data_types` and type names (if any UDT cannot
+  be matched for sure, all keep their type IDs), and a data block's comment is its `description` in `tags`, in every
+  binding and in `ciplink-server`.
+- :sparkles: S7comm-plus: `tags_version` is in every binding (`tags_version` in Python, `TagsVersion` in C#,
+  `tags_version()` in C++, `ciplink_s7plus_tags_version` in C).
+- :sparkles: `ciplink-sim` S7comm-plus: `fbs` (FB instances), a `comment` per data block and
+  `max_struct_array_bytes`.  See [Simulator](simulator.md).
+- :boom: Rust: `S7Tag`, `S7Type`, `S7Symbol`, `CpuInfo` and `S7PlusOptions` are `#[non_exhaustive]`; build options
+  with `S7PlusOptions::default().with_init_tags(..)` and the other `with_*` methods (or set the fields).
+- :bug: S7comm-plus: the resolved-name cache is capped (at 100,000 names), and a reply naming an item that was not requested is a
+  CommError instead of a panic.
+
 ## ciplink 0.3.7
 
 - The v0.3.6 tag's release build failed (the aarch64 manylinux wheel), so 0.3.6 was not published; 0.3.7 is

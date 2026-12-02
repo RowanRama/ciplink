@@ -218,6 +218,17 @@ fn adapter_config(o: &Map<String, Json>) -> FfiResult<AdapterConfig> {
         rpi_min: seconds(o, "rpi_min", d.rpi_min)?,
         rpi_max: seconds(o, "rpi_max", d.rpi_max)?,
         mac,
+        max_sessions: uint(
+            o,
+            "max_sessions",
+            d.max_sessions as u64,
+            u64::from(u32::MAX),
+        )? as usize,
+        idle_timeout: match o.get("idle_timeout") {
+            Some(Json::Null) => None,
+            Some(_) => Some(seconds(o, "idle_timeout", Duration::ZERO)?).filter(|d| !d.is_zero()),
+            None => d.idle_timeout,
+        },
     })
 }
 
@@ -263,7 +274,8 @@ fn event_json(e: &Event) -> Json {
 /// "product_name"}`), `app_name`, `app_version`, `eds` (`{"$bytes": hex}`) or `eds_file` (a path), `eds_name`, `bind`
 /// (the local IPv4 address, default `"0.0.0.0"`), `port` (44818) and `io_port` (2222; 0 picks a free port),
 /// `rpi_min` and `rpi_max` (seconds, default 0.002 and 3.2), `input_only_heartbeat` (238), `listen_only_heartbeat`
-/// (237) and `mac` (6 numbers).
+/// (237), `mac` (6 numbers), `max_sessions` (most TCP sessions at once, 64) and `idle_timeout` (seconds a TCP
+/// session may stay silent before it is closed, 120; null or 0 for never).
 ///
 /// # Safety
 /// `config_json` is NULL or NUL-terminated; `out` is writable.
@@ -586,6 +598,26 @@ mod tests {
         // SAFETY: as above.
         unsafe { ciplink_bytes_free(out, len) };
         data
+    }
+
+    #[test]
+    fn session_cap_and_idle_timeout_options() {
+        let parse = |text: &str| {
+            let json: Json = serde_json::from_str(text).unwrap();
+            adapter_config(json.as_object().unwrap()).ok().unwrap()
+        };
+        let d = parse("{}");
+        assert_eq!(
+            (d.max_sessions, d.idle_timeout),
+            (64, Some(Duration::from_secs(120)))
+        );
+        let set = parse(r#"{"max_sessions": 3, "idle_timeout": 2.5}"#);
+        assert_eq!(
+            (set.max_sessions, set.idle_timeout),
+            (3, Some(Duration::from_millis(2500)))
+        );
+        assert_eq!(parse(r#"{"idle_timeout": null}"#).idle_timeout, None);
+        assert_eq!(parse(r#"{"idle_timeout": 0}"#).idle_timeout, None);
     }
 
     const STATION: &str = r#"{"inputs": {"100": 8}, "outputs": {"150": 4}, "configs": {"199": 0},

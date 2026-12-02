@@ -305,7 +305,9 @@ impl LogixMetadataCredentials {
             return Err(Error::request("Malformed metadata authentication grants"));
         }
         let grants: Vec<(u16, u32)> = data[2..]
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .map(|g| {
                 (
                     u16::from_le_bytes([g[0], g[1]]),

@@ -15,6 +15,7 @@ use ciplink::cip::TagResult;
 use indexmap::IndexMap;
 
 use crate::plc::{Catalog, Kind, Node, Plc, atomic_size};
+use crate::tagpath;
 
 /// One read service (~1.35 ms) costs about as much packet time as this many reply bytes.
 pub const BYTES_PER_READ: u64 = 450;
@@ -62,64 +63,34 @@ struct Token {
 
 /// The tokens of a tag name; None for what is never grouped: bit access (`X.5`), `X{3}`, odd syntax.
 fn tokenize(name: &str) -> Option<Vec<Token>> {
-    let (prefix, rest) = match name.get(..8) {
-        Some(head) if head.eq_ignore_ascii_case("program:") => {
-            let dot = name.find('.')?;
-            (&name[..=dot], &name[dot + 1..])
-        }
-        _ => ("", name),
-    };
-    let bytes = rest.as_bytes();
-    let mut tokens: Vec<Token> = Vec::new();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let start = pos;
-        if bytes[pos] == b'[' {
-            let end = pos + rest[pos..].find(']')?;
-            let index = rest[pos + 1..end]
-                .split(',')
-                .map(|i| {
-                    if i.is_empty() || !i.bytes().all(|b| b.is_ascii_digit()) {
-                        None
-                    } else {
-                        i.parse::<usize>().ok()
-                    }
-                })
-                .collect::<Option<Vec<_>>>()?;
-            pos = end + 1;
-            let key = match index.as_slice() {
+    let (prefix, rest) = tagpath::program_split(name);
+    if !prefix.is_empty() && !prefix.ends_with('.') {
+        return None; // a program without a tag
+    }
+    let (segments, trailing) = tagpath::segments(rest);
+    if !trailing.is_empty() {
+        return None;
+    }
+    let mut tokens: Vec<Token> = Vec::with_capacity(segments.len());
+    for (i, segment) in segments.iter().enumerate() {
+        let key = if segment.text.starts_with('[') {
+            if !segment.sep.is_empty() {
+                return None;
+            }
+            match segment.index()?.as_slice() {
                 [one] => Tok::Index(*one),
-                _ => Tok::Multi(index),
-            };
-            tokens.push(Token {
-                text: rest[start..pos].to_owned(),
-                key,
-            });
-            continue;
-        }
-        let dotted = bytes[pos] == b'.';
-        if dotted != (pos > 0) {
-            return None; // the first name has no dot, the others need one
-        }
-        if dotted {
-            pos += 1;
-        }
-        if !bytes
-            .get(pos)
-            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-        {
-            return None;
-        }
-        let name_start = pos;
-        while bytes
-            .get(pos)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        {
-            pos += 1;
-        }
+                many => Tok::Multi(many.to_vec()),
+            }
+        } else {
+            // the first name has no dot, the others need one
+            if segment.sep != if i == 0 { "" } else { "." } || !segment.is_name() {
+                return None;
+            }
+            Tok::Name(segment.text.to_owned())
+        };
         tokens.push(Token {
-            text: rest[start..pos].to_owned(),
-            key: Tok::Name(rest[name_start..pos].to_owned()),
+            text: format!("{}{}", segment.sep, segment.text),
+            key,
         });
     }
     let first = tokens.first_mut()?;
@@ -167,11 +138,9 @@ fn request_size(name: &str, catalog: &Catalog) -> usize {
         Some(i) if i >= 65536 => 6,
         _ => 4,
     };
-    if base
-        .get(..8)
-        .is_some_and(|h| h.eq_ignore_ascii_case("program:"))
-    {
-        size += padded(base.split('.').next().unwrap_or_default());
+    let (prefix, _) = tagpath::program_split(base);
+    if !prefix.is_empty() {
+        size += padded(prefix.trim_end_matches('.'));
     }
     for token in &tokens[1..] {
         size += match &token.key {
@@ -194,20 +163,9 @@ fn reply_size(node: Option<&Node>) -> usize {
     }
 }
 
-/// `A[3]{5}` as `("A[3]", 5)`.
-fn range(name: &str) -> Option<(&str, usize)> {
-    let digits = name.strip_suffix('}')?;
-    let brace = digits.rfind('{')?;
-    let (base, count) = (&digits[..brace], &digits[brace + 1..]);
-    if base.is_empty() || count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some((base, count.parse().ok()?))
-}
-
 /// Estimated (request, reply) sizes of a read of `name` as [`plan`] writes it, `A[3]{5}` included.
 fn read_size(name: &str, catalog: &Catalog) -> (usize, usize) {
-    let Some((base, count)) = range(name) else {
+    let Some((base, count)) = tagpath::split_count(name) else {
         return (request_size(name, catalog), reply_size(catalog.info(name)));
     };
     let array = catalog.info(base);
@@ -310,6 +268,17 @@ struct Run<'a> {
     index: HashMap<&'a str, usize>,
 }
 
+impl Run<'_> {
+    /// (first index, element count) of the run's read that serves `members`.
+    fn span(&self, members: &[String]) -> (usize, usize) {
+        let indexes = members
+            .iter()
+            .filter_map(|t| self.index.get(t.as_str()).copied());
+        let start = indexes.clone().min().unwrap_or(0);
+        (start, indexes.max().unwrap_or(start) - start + 1)
+    }
+}
+
 /// A merge of the reads under one key.
 struct Merged {
     reads: Vec<Pending>,
@@ -318,180 +287,207 @@ struct Merged {
     name: String,
 }
 
-/// The reads for `tags` in packet order. `catalog` holds the tag definitions; names in `no_group` (lowercase)
-/// are not read whole; `budget` is bytes per packet; `together(struct path)` is true if the requested tags under
-/// that struct are always read in one read.
-pub fn plan(
-    tags: &[String],
-    catalog: &Catalog,
-    whole_max_bytes: u64,
-    no_group: &HashSet<String>,
-    budget: usize,
-    together: Option<&dyn Fn(&str) -> bool>,
-) -> Vec<Read> {
-    let mut parsed: HashMap<&str, Vec<Token>> = HashMap::new();
-    let mut ancestors: Vec<(&str, Vec<String>)> = Vec::new(); // structs above a tag that read whole, deepest first
-    let mut depth: HashMap<&str, HashMap<String, usize>> = HashMap::new(); // tag -> key -> tokens of that struct
-    let mut names: HashMap<String, String> = HashMap::new(); // struct key -> read name
-    let mut sizes: IndexMap<String, u64> = IndexMap::new(); // struct key -> structure size
-    let mut levels: HashMap<String, usize> = HashMap::new(); // struct key -> number of tokens
-    let mut whole: HashMap<String, &str> = HashMap::new(); // key -> requested tag that is itself that struct
-    let mut elements: IndexMap<String, Vec<(usize, &str)>> = IndexMap::new(); // array key -> requested elements
-    let mut arrays: HashMap<String, (String, usize)> = HashMap::new(); // array key -> (name, element size)
-    let mut seen = HashSet::new();
-    for tag in tags {
-        let Some(tokens) = tokenize(tag) else {
-            continue;
+/// The requested elements of the 1-D atomic arrays, by lowercase array path.
+#[derive(Default)]
+struct Elements<'a> {
+    /// array key -> (index, tag) of the requested elements
+    requested: IndexMap<String, Vec<(usize, &'a str)>>,
+    /// array key -> (array path, element size)
+    arrays: HashMap<String, (String, usize)>,
+}
+
+/// What [`plan`] knows of the requested tags: the structs above them that can be read whole and the runs of array
+/// elements, each under a key (a lowercase struct path; a run's key also holds a `{`, which no struct key does).
+struct Groups<'a> {
+    catalog: &'a Catalog,
+    /// tag -> its tokens
+    parsed: HashMap<&'a str, Vec<Token>>,
+    /// tag -> struct key -> tokens of that struct
+    depth: HashMap<&'a str, HashMap<String, usize>>,
+    /// struct key -> read name
+    names: HashMap<String, String>,
+    /// struct key -> structure size, in the order found
+    sizes: IndexMap<String, u64>,
+    /// struct key -> number of tokens
+    levels: HashMap<String, usize>,
+    /// struct keys that are themselves a requested tag
+    whole: HashSet<String>,
+    /// key -> the requested tags its read can serve
+    under: HashMap<String, HashSet<&'a str>>,
+    /// run key -> the run
+    runs: HashMap<String, Run<'a>>,
+}
+
+impl<'a> Groups<'a> {
+    /// Step 1: the structs above each tag (and the tag itself) that can be read whole, deepest first, and the
+    /// requested elements of atomic arrays.
+    fn find(
+        catalog: &'a Catalog,
+        tags: &'a [String],
+        no_group: &HashSet<String>,
+    ) -> (Self, Elements<'a>) {
+        let mut groups = Groups {
+            catalog,
+            parsed: HashMap::new(),
+            depth: HashMap::new(),
+            names: HashMap::new(),
+            sizes: IndexMap::new(),
+            levels: HashMap::new(),
+            whole: HashSet::new(),
+            under: HashMap::new(),
+            runs: HashMap::new(),
         };
-        if !seen.insert(tag.to_lowercase()) {
-            continue;
-        }
-        let n = tokens.len();
-        let last = &tokens[n - 1].key;
-        let Some(info) = catalog.info(tag) else {
-            continue;
-        };
-        if !info.dims.is_empty() && matches!(last, Tok::Name(_)) {
-            continue; // an array read without an index (its first element only)
-        }
-        if let (true, Tok::Index(i)) = (n > 1, last) {
-            let array = join(&tokens[..n - 1]);
-            let akey = array.to_lowercase();
-            if let Some(size) = element_size(catalog.info(&array)) {
-                if !no_group.contains(&akey) {
+        let mut elements = Elements::default();
+        let mut seen = HashSet::new();
+        for tag in tags {
+            let Some(tokens) = tokenize(tag) else {
+                continue;
+            };
+            if !seen.insert(tag.to_lowercase()) {
+                continue;
+            }
+            let n = tokens.len();
+            let last = &tokens[n - 1].key;
+            let Some(info) = catalog.info(tag) else {
+                continue;
+            };
+            if !info.dims.is_empty() && matches!(last, Tok::Name(_)) {
+                continue; // an array read without an index (its first element only)
+            }
+            if let (true, Tok::Index(i)) = (n > 1, last) {
+                let array = join(&tokens[..n - 1]);
+                let akey = array.to_lowercase();
+                if let Some(size) = element_size(catalog.info(&array))
+                    && !no_group.contains(&akey)
+                {
                     elements
+                        .requested
                         .entry(akey.clone())
                         .or_default()
                         .push((*i, tag.as_str()));
-                    arrays.insert(akey, (array, size));
+                    elements.arrays.insert(akey, (array, size));
                 }
             }
-        }
-        let mut found = Vec::new();
-        for k in (1..=n).rev() {
-            if k < n {
-                // the slice gains token k: a name, or an index of an array that is not BOOLs
-                match &tokens[k].key {
-                    Tok::Multi(_) => break,
-                    Tok::Index(_) => {
-                        if !catalog.info(&join(&tokens[..k])).is_some_and(|a| !bools(a)) {
-                            break;
+            for k in (1..=n).rev() {
+                if k < n {
+                    // the slice gains token k: a name, or an index of an array that is not BOOLs
+                    match &tokens[k].key {
+                        Tok::Multi(_) => break,
+                        Tok::Index(_) => {
+                            if !catalog.info(&join(&tokens[..k])).is_some_and(|a| !bools(a)) {
+                                break;
+                            }
                         }
+                        Tok::Name(_) => {}
                     }
-                    Tok::Name(_) => {}
+                }
+                let prefix = join(&tokens[..k]);
+                let key = prefix.to_lowercase();
+                if no_group.contains(&key) {
+                    continue;
+                }
+                let Some(size) = struct_size(catalog, catalog.info(&prefix), &tokens[k - 1].key)
+                else {
+                    continue;
+                };
+                groups
+                    .depth
+                    .entry(tag.as_str())
+                    .or_default()
+                    .insert(key.clone(), k);
+                groups.names.entry(key.clone()).or_insert(prefix);
+                groups.sizes.insert(key.clone(), size);
+                groups.levels.insert(key.clone(), k);
+                if k == n {
+                    groups.whole.insert(key.clone());
+                }
+                groups.under.entry(key).or_default().insert(tag.as_str());
+            }
+            groups.parsed.insert(tag.as_str(), tokens);
+        }
+        (groups, elements)
+    }
+
+    /// Step 2: the struct keys worth trying: those serving two tags or more that are a requested tag themselves or
+    /// at most `whole_max_bytes`.
+    fn candidates(&self, whole_max_bytes: u64) -> BTreeSet<String> {
+        self.under
+            .iter()
+            .filter(|(key, served)| {
+                served.len() >= 2
+                    && (self.whole.contains(*key)
+                        || self.sizes.get(*key).is_some_and(|s| *s <= whole_max_bytes))
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Step 3: the runs of requested elements, split where bridging the gap alone would break the cost rule;
+    /// returns their keys.
+    fn add_runs(&mut self, mut elements: Elements<'a>) -> Vec<String> {
+        let mut keys = Vec::new();
+        for (akey, items) in &mut elements.requested {
+            items.sort_unstable();
+            let (array, size) = &elements.arrays[akey];
+            let mut clusters: Vec<Vec<(usize, &str)>> = Vec::new();
+            for &(index, tag) in items.iter() {
+                let gap = clusters.last().and_then(|c| c.last()).map(|&(prev, _)| {
+                    index
+                        .saturating_sub(prev)
+                        .saturating_sub(1)
+                        .saturating_mul(*size)
+                });
+                if gap.is_none_or(|g| g as u64 > BYTES_PER_READ) {
+                    clusters.push(Vec::new());
+                }
+                if let Some(c) = clusters.last_mut() {
+                    c.push((index, tag));
                 }
             }
-            let prefix = join(&tokens[..k]);
-            let key = prefix.to_lowercase();
-            if no_group.contains(&key) {
-                continue;
-            }
-            let Some(size) = struct_size(catalog, catalog.info(&prefix), &tokens[k - 1].key) else {
-                continue;
-            };
-            depth
-                .entry(tag.as_str())
-                .or_default()
-                .insert(key.clone(), k);
-            names.entry(key.clone()).or_insert(prefix);
-            sizes.insert(key.clone(), size);
-            levels.insert(key.clone(), k);
-            if k == n {
-                whole.insert(key, tag.as_str());
-            } else {
-                found.push(key);
+            for (c, cluster) in clusters.iter().enumerate() {
+                if cluster.len() >= 2 {
+                    let key = format!("{akey}{{{c}"); // a "{" is never in a struct key
+                    self.under
+                        .insert(key.clone(), cluster.iter().map(|&(_, t)| t).collect());
+                    self.runs.insert(
+                        key.clone(),
+                        Run {
+                            array: array.clone(),
+                            size: *size,
+                            index: cluster.iter().map(|&(i, t)| (t, i)).collect(),
+                        },
+                    );
+                    keys.push(key);
+                }
             }
         }
-        ancestors.push((tag.as_str(), found));
-        parsed.insert(tag.as_str(), tokens);
+        keys
     }
 
-    let mut under: HashMap<String, HashSet<&str>> = HashMap::new(); // key -> the tags it can serve
-    for (tag, found) in &ancestors {
-        for key in found {
-            under.entry(key.clone()).or_default().insert(tag);
-        }
-    }
-    for (key, tag) in &whole {
-        under.entry(key.clone()).or_default().insert(tag);
-    }
-    let mut candidates: BTreeSet<String> = under
-        .iter()
-        .filter(|(key, served)| {
-            served.len() >= 2
-                && (whole.contains_key(*key)
-                    || sizes.get(*key).is_some_and(|s| *s <= whole_max_bytes))
-        })
-        .map(|(key, _)| key.clone())
-        .collect();
-
-    // array runs: the requested elements, split where bridging the gap alone would break the cost rule
-    let mut runs: HashMap<String, Run> = HashMap::new();
-    for (akey, items) in &mut elements {
-        items.sort_unstable();
-        let (array, size) = &arrays[akey];
-        let mut clusters: Vec<Vec<(usize, &str)>> = Vec::new();
-        for &(index, tag) in items.iter() {
-            let gap = clusters.last().and_then(|c| c.last()).map(|&(prev, _)| {
-                index
-                    .saturating_sub(prev)
-                    .saturating_sub(1)
-                    .saturating_mul(*size)
-            });
-            if gap.is_none_or(|g| g as u64 > BYTES_PER_READ) {
-                clusters.push(Vec::new());
-            }
-            if let Some(c) = clusters.last_mut() {
-                c.push((index, tag));
-            }
-        }
-        for (c, cluster) in clusters.iter().enumerate() {
-            if cluster.len() >= 2 {
-                let key = format!("{akey}{{{c}"); // a "{" is never in a struct key
-                under.insert(key.clone(), cluster.iter().map(|&(_, t)| t).collect());
-                runs.insert(
-                    key.clone(),
-                    Run {
-                        array: array.clone(),
-                        size: *size,
-                        index: cluster.iter().map(|&(i, t)| (t, i)).collect(),
-                    },
-                );
-                candidates.insert(key);
-            }
-        }
-    }
-
-    let start_of = |run: &Run, members: &[String]| -> (usize, usize) {
-        let indexes = members
-            .iter()
-            .filter_map(|t| run.index.get(t.as_str()).copied());
-        let start = indexes.clone().min().unwrap_or(0);
-        (start, indexes.max().unwrap_or(start) - start + 1)
-    };
-    // the read name and sizes of the read of `key` that serves `members`
-    let group = |key: &str, members: &[String]| -> (String, (usize, usize)) {
-        match runs.get(key) {
+    /// The read name and sizes of the read of `key` that serves `members`.
+    fn group(&self, key: &str, members: &[String]) -> (String, (usize, usize)) {
+        match self.runs.get(key) {
             None => {
-                let name = names.get(key).cloned().unwrap_or_default();
-                let reply = to_usize(sizes.get(key).copied().unwrap_or(0)).saturating_add(10);
-                let request = request_size(&name, catalog);
+                let name = self.names.get(key).cloned().unwrap_or_default();
+                let reply = to_usize(self.sizes.get(key).copied().unwrap_or(0)).saturating_add(10);
+                let request = request_size(&name, self.catalog);
                 (name, (request, reply))
             }
             Some(run) => {
-                let (start, count) = start_of(run, members);
+                let (start, count) = run.span(members);
                 let element = format!("{}[{start}]", run.array);
                 let reply = count.saturating_mul(run.size).saturating_add(8);
                 (
                     format!("{element}{{{count}}}"),
-                    (request_size(&element, catalog), reply),
+                    (request_size(&element, self.catalog), reply),
                 )
             }
         }
-    };
-    // the reads with the ones all under `key` merged at the first one's place, None if fewer than two
-    let merge = |key: &str, reads: &[Pending]| -> Option<Merged> {
-        let served = under.get(key)?;
+    }
+
+    /// The reads with the ones all under `key` merged at the first one's place, None if fewer than two.
+    fn merge(&self, key: &str, reads: &[Pending]) -> Option<Merged> {
+        let served = self.under.get(key)?;
         let covered: Vec<usize> = (0..reads.len())
             .filter(|&i| reads[i].members.iter().all(|t| served.contains(t.as_str())))
             .collect();
@@ -502,7 +498,7 @@ pub fn plan(
             .iter()
             .flat_map(|&i| reads[i].members.iter().cloned())
             .collect();
-        let (name, size) = group(key, &members);
+        let (name, size) = self.group(key, &members);
         let before: usize = covered.iter().map(|&i| reads[i].size.1).sum();
         let extra = size.1 as i128 - before as i128;
         let mut new = Vec::with_capacity(reads.len() + 1 - covered.len());
@@ -524,120 +520,168 @@ pub fn plan(
             extra,
             name,
         })
-    };
-    let sizes_of =
-        |reads: &[Pending]| -> Vec<(usize, usize)> { reads.iter().map(|r| r.size).collect() };
+    }
 
-    // start plain, sized as chunks() sizes them
-    let mut reads: Vec<Pending> = tags
-        .iter()
+    /// Step 5: the `together` structs read whole, outermost first, ignoring whole_max_bytes and the cost rule but
+    /// fitting one packet; they are candidates no more.
+    fn merge_together(
+        &self,
+        reads: &mut Vec<Pending>,
+        candidates: &mut BTreeSet<String>,
+        together: &dyn Fn(&str) -> bool,
+        budget: usize,
+    ) {
+        let fits = budget.saturating_sub(8 + VERSION_REPLY);
+        let mut keys: Vec<&String> = self
+            .sizes
+            .iter()
+            .filter(|(k, s)| {
+                self.under.get(*k).is_some_and(|u| u.len() >= 2)
+                    && to_usize(**s).saturating_add(10) <= fits
+            })
+            .map(|(k, _)| k)
+            .collect();
+        keys.sort_by_key(|k| self.levels.get(*k).copied().unwrap_or(0)); // stable: upload order within a level
+        for key in keys {
+            if together(self.names.get(key).map_or("", String::as_str)) {
+                if let Some(merged) = self.merge(key, reads) {
+                    *reads = merged.reads;
+                }
+                candidates.remove(key);
+            }
+        }
+    }
+
+    /// Step 6: the best candidate merged, again and again: lowest extra bytes per read saved, then most reads
+    /// saved, then key; each only within the cost rule and never adding a packet over the plain reads.
+    fn merge_best(
+        &self,
+        reads: &mut Vec<Pending>,
+        mut candidates: BTreeSet<String>,
+        no_group: &HashSet<String>,
+        budget: usize,
+    ) {
+        let limit = packets(&sizes_of(reads), budget);
+        loop {
+            let mut best: Option<(String, Merged)> = None;
+            for key in &candidates {
+                let Some(merged) = self.merge(key, reads) else {
+                    continue;
+                };
+                if merged.extra > i128::from(BYTES_PER_READ) * merged.saved as i128
+                    || no_group.contains(&merged.name.to_lowercase())
+                    || packets(&sizes_of(&merged.reads), budget) > limit
+                {
+                    continue;
+                }
+                let better = best.as_ref().is_none_or(|(_, b)| {
+                    (merged.extra * b.saved as i128)
+                        .cmp(&(b.extra * merged.saved as i128))
+                        .then(b.saved.cmp(&merged.saved))
+                        == Ordering::Less
+                });
+                if better {
+                    best = Some((key.clone(), merged));
+                }
+            }
+            let Some((key, merged)) = best else { break };
+            *reads = merged.reads;
+            candidates.remove(&key);
+        }
+    }
+
+    /// Step 7: each read with the paths that slice its tags out of the value read.
+    fn finish(&self, reads: Vec<Pending>) -> Vec<Read> {
+        reads
+            .into_iter()
+            .map(|r| {
+                let members = match &r.key {
+                    None => vec![(r.name.clone(), None)],
+                    Some(key) => match self.runs.get(key) {
+                        Some(run) => {
+                            let (start, _) = run.span(&r.members);
+                            r.members
+                                .iter()
+                                .map(|t| {
+                                    let i = run.index.get(t.as_str()).copied().unwrap_or(start);
+                                    (t.clone(), Some(vec![Key::Index(i - start)]))
+                                })
+                                .collect()
+                        }
+                        None => r
+                            .members
+                            .iter()
+                            .map(|t| (t.clone(), self.path(t, key)))
+                            .collect(),
+                    },
+                };
+                Read {
+                    name: r.name,
+                    members,
+                }
+            })
+            .collect()
+    }
+
+    /// The keys that slice `tag` out of the read of struct `key`, None when the read is the tag itself.
+    fn path(&self, tag: &str, key: &str) -> Option<Vec<Key>> {
+        let tokens = self.parsed.get(tag).map_or(&[][..], Vec::as_slice);
+        let k = self
+            .depth
+            .get(tag)
+            .and_then(|d| d.get(key))
+            .copied()
+            .unwrap_or(tokens.len());
+        (k < tokens.len()).then(|| {
+            tokens[k..]
+                .iter()
+                .map(|tok| match &tok.key {
+                    Tok::Name(n) => Key::Member(n.clone()),
+                    Tok::Index(i) => Key::Index(*i),
+                    // never in a path: find() stops slicing at a multi-dimensional index
+                    Tok::Multi(v) => Key::Index(v.first().copied().unwrap_or(0)),
+                })
+                .collect()
+        })
+    }
+}
+
+fn sizes_of(reads: &[Pending]) -> Vec<(usize, usize)> {
+    reads.iter().map(|r| r.size).collect()
+}
+
+/// Step 4: one plain read per tag, sized as [`chunks`] sizes them.
+fn plain_reads(tags: &[String], catalog: &Catalog) -> Vec<Pending> {
+    tags.iter()
         .map(|tag| Pending {
             key: None,
             members: vec![tag.clone()],
             size: read_size(tag, catalog),
             name: tag.clone(),
         })
-        .collect();
-    if let Some(together) = together {
-        // outermost first; ignores whole_max_bytes and the cost rule, but must fit one packet
-        let fits = budget.saturating_sub(8 + VERSION_REPLY);
-        let mut keys: Vec<&String> = sizes
-            .iter()
-            .filter(|(k, s)| {
-                under.get(*k).is_some_and(|u| u.len() >= 2)
-                    && to_usize(**s).saturating_add(10) <= fits
-            })
-            .map(|(k, _)| k)
-            .collect();
-        keys.sort_by_key(|k| levels.get(*k).copied().unwrap_or(0)); // stable: upload order within a level
-        for key in keys {
-            if together(names.get(key).map_or("", String::as_str)) {
-                if let Some(merged) = merge(key, &reads) {
-                    reads = merged.reads;
-                }
-                candidates.remove(key);
-            }
-        }
-    }
-    let limit = packets(&sizes_of(&reads), budget);
-    loop {
-        // best: lowest extra bytes per read saved, then most reads saved, then key
-        let mut best: Option<(String, Merged)> = None;
-        for key in &candidates {
-            let Some(merged) = merge(key, &reads) else {
-                continue;
-            };
-            if merged.extra > i128::from(BYTES_PER_READ) * merged.saved as i128
-                || no_group.contains(&merged.name.to_lowercase())
-                || packets(&sizes_of(&merged.reads), budget) > limit
-            {
-                continue;
-            }
-            let better = best.as_ref().is_none_or(|(_, b)| {
-                (merged.extra * b.saved as i128)
-                    .cmp(&(b.extra * merged.saved as i128))
-                    .then(b.saved.cmp(&merged.saved))
-                    == Ordering::Less
-            });
-            if better {
-                best = Some((key.clone(), merged));
-            }
-        }
-        let Some((key, merged)) = best else { break };
-        reads = merged.reads;
-        candidates.remove(&key);
-    }
-
-    reads
-        .into_iter()
-        .map(|r| {
-            let members = match &r.key {
-                None => vec![(r.name.clone(), None)],
-                Some(key) => match runs.get(key) {
-                    Some(run) => {
-                        let (start, _) = start_of(run, &r.members);
-                        r.members
-                            .iter()
-                            .map(|t| {
-                                let i = run.index.get(t.as_str()).copied().unwrap_or(start);
-                                (t.clone(), Some(vec![Key::Index(i - start)]))
-                            })
-                            .collect()
-                    }
-                    None => r
-                        .members
-                        .iter()
-                        .map(|t| {
-                            let tokens = parsed.get(t.as_str()).map_or(&[][..], Vec::as_slice);
-                            let k = depth
-                                .get(t.as_str())
-                                .and_then(|d| d.get(key))
-                                .copied()
-                                .unwrap_or(tokens.len());
-                            let path = (k < tokens.len()).then(|| {
-                                tokens[k..]
-                                    .iter()
-                                    .map(|tok| match &tok.key {
-                                        Tok::Name(n) => Key::Member(n.clone()),
-                                        Tok::Index(i) => Key::Index(*i),
-                                        // never in a path: plan() stops slicing at a multi-dimensional index
-                                        Tok::Multi(v) => {
-                                            Key::Index(v.first().copied().unwrap_or(0))
-                                        }
-                                    })
-                                    .collect()
-                            });
-                            (t.clone(), path)
-                        })
-                        .collect(),
-                },
-            };
-            Read {
-                name: r.name,
-                members,
-            }
-        })
         .collect()
+}
+
+/// The reads for `tags` in packet order. `catalog` holds the tag definitions; names in `no_group` (lowercase)
+/// are not read whole; `budget` is bytes per packet; `together(struct path)` is true if the requested tags under
+/// that struct are always read in one read.
+pub fn plan(
+    tags: &[String],
+    catalog: &Catalog,
+    whole_max_bytes: u64,
+    no_group: &HashSet<String>,
+    budget: usize,
+    together: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<Read> {
+    let (mut groups, elements) = Groups::find(catalog, tags, no_group);
+    let mut candidates = groups.candidates(whole_max_bytes);
+    candidates.extend(groups.add_runs(elements));
+    let mut reads = plain_reads(tags, catalog);
+    if let Some(together) = together {
+        groups.merge_together(&mut reads, &mut candidates, together, budget);
+    }
+    groups.merge_best(&mut reads, candidates, no_group, budget);
+    groups.finish(reads)
 }
 
 /// `reads` (a plan) split into lists of about one packet each, packed as [`packets`] counts them.
@@ -747,55 +791,19 @@ pub fn execute(
 
 #[cfg(test)]
 mod tests {
-    //! Ports of ciplink-tagserver's tests/test_planner.py, on the same fake controller (its conftest.py).
+    //! Ports of ciplink-tagserver's tests/test_planner.py, on the same fake controller (crate::testing, its
+    //! conftest.py).
 
     use std::cell::RefCell;
     use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
 
     use ciplink::{ErrorKind, TagError};
-    use regex::Regex;
-    use serde_json::Value as Json;
 
     use super::*;
-    use crate::plc::{Aoi, TypeDef};
+    use crate::plc::TypeDef;
+    use crate::testing::{Fake, atomic, plant, st, station, strct, udt};
 
-    // -------------------------------------------------------------------------------------------- catalog
-
-    fn atomic(t: &str, dims: &[u64]) -> Node {
-        Node {
-            type_name: t.into(),
-            kind: Kind::Atomic,
-            dims: dims.to_vec(),
-            member: false,
-            instance_id: None,
-            structure_size: None,
-        }
-    }
-
-    fn strct(t: &str, size: u64, dims: &[u64]) -> Node {
-        Node {
-            kind: Kind::Struct,
-            structure_size: Some(size),
-            ..atomic(t, dims)
-        }
-    }
-
-    fn udt(size: u64, members: Vec<(&str, Node)>, whole_read: Option<bool>) -> TypeDef {
-        TypeDef {
-            public: members.iter().map(|(m, _)| (*m).to_owned()).collect(),
-            members: members
-                .into_iter()
-                .map(|(m, n)| (m.to_owned(), Node { member: true, ..n }))
-                .collect(),
-            structure_size: size,
-            aoi: whole_read.map(|whole_read| Aoi {
-                whole_read,
-                readable: Vec::new(),
-            }),
-            whole_readable: true,
-        }
-    }
+    // -------------------------------------------------------------------------------------------- controller
 
     fn dints(size: u64) -> TypeDef {
         udt(
@@ -805,90 +813,61 @@ mod tests {
         )
     }
 
-    fn base_types() -> Vec<(&'static str, TypeDef)> {
-        let bools = |names: &[&'static str]| {
-            names
-                .iter()
-                .map(|n| (*n, atomic("BOOL", &[])))
-                .collect::<Vec<_>>()
-        };
-        let valve = bools(&["EnableIn", "EnableOut", "Open", "Cmd"]);
-        let mut pump = bools(&["EnableIn", "EnableOut", "Run"]);
-        pump.push(("Speed", atomic("REAL", &[])));
-        let real = || atomic("REAL", &[]);
-        let dint = || atomic("DINT", &[]);
-        let motor = vec![
-            ("Speed", real()),
-            ("Current", real()),
-            ("Running", atomic("BOOL", &[])),
-            ("Count", dint()),
-        ];
-        let station = vec![
-            ("Motor", strct("Motor", 40, &[])),
-            ("Ready", atomic("BOOL", &[])),
-            ("Data", atomic("DINT", &[4])),
-            ("Bits", atomic("DWORD", &[1])), // a BOOL[32] member
-        ];
-        // Cell holds an AOI that can't be read whole
-        let cell = vec![
-            ("Valve", strct("Valve_AOI", 60, &[])),
-            ("Mode", dint()),
-            ("Step", dint()),
-        ];
-        let tank = vec![
-            ("Level", real()),
-            ("Temp", real()),
-            ("Valve", atomic("BOOL", &[])),
-        ];
-        vec![
-            ("Motor", udt(40, motor, None)),
-            ("Station", udt(200, station, None)),
-            ("Big", dints(4000)),
-            ("Valve_AOI", udt(60, valve, Some(false))),
-            ("Pump_AOI", udt(40, pump, Some(true))),
-            ("Cell", udt(300, cell, None)),
-            ("Tank", udt(12, tank, None)),
-        ]
+    /// conftest.py's plant plus the arrays and the Tank struct of test_planner.py, and these tags and types.
+    fn fake_with(tags: Vec<(&str, Node)>, types: Vec<(&str, TypeDef)>) -> Fake {
+        let fake = Fake::default();
+        {
+            let mut f = fake.lock();
+            plant(&mut f);
+            let real = || atomic("REAL", &[]);
+            let tank = vec![
+                ("Level", real()),
+                ("Temp", real()),
+                ("Valve", atomic("BOOL", &[])),
+            ];
+            let more_types = [("Tank", udt(12, tank, None))].into_iter().chain(types);
+            for (name, t) in more_types {
+                f.types.insert(name.to_owned(), t);
+            }
+            let more_tags = [
+                ("Trend", atomic("REAL", &[16])),
+                ("Long", atomic("REAL", &[1000])),
+                ("BoolArr", atomic("DWORD", &[32])), // ciplink's BOOL[32]
+                ("Tank", strct("Tank", 12, &[4])),
+                ("Grid", atomic("DINT", &[4, 4])),
+            ];
+            for (name, node) in more_tags.into_iter().chain(tags) {
+                f.tags.insert(name.to_owned(), node);
+            }
+            let b = Value::Bool;
+            let tank = |i: i32| {
+                st(vec![
+                    ("Level", Value::Real(i as f32 * 10.0)),
+                    ("Temp", Value::Real(20.0 + i as f32)),
+                    ("Valve", b(i % 2 == 0)),
+                ])
+            };
+            let trend = (0..16).map(|i| Value::Real(i as f32 / 2.0));
+            f.set("Trend", Value::Array(trend.collect()));
+            f.set(
+                "Long",
+                Value::Array((0..1000).map(|i| Value::Real(i as f32)).collect()),
+            );
+            f.set(
+                "BoolArr",
+                Value::Array((0..32).map(|i| b(i % 3 == 0)).collect()),
+            );
+            f.set("Tank", Value::Array((0..4).map(tank).collect()));
+        }
+        fake
     }
 
-    fn base_tags() -> Vec<(&'static str, Node)> {
-        let string = Node {
-            kind: Kind::String,
-            ..strct("STRING", 88, &[])
-        };
-        vec![
-            ("Line1", strct("Station", 200, &[])),
-            ("Line2", strct("Station", 200, &[])),
-            ("Arr", strct("Station", 200, &[5])),
-            ("Program:Station1.Motor", strct("Motor", 40, &[])),
-            ("Big1", strct("Big", 4000, &[])),
-            ("Valve1", strct("Valve_AOI", 60, &[])),
-            ("Pump1", strct("Pump_AOI", 40, &[])),
-            ("Cell1", strct("Cell", 300, &[])),
-            ("Name1", string),
-            ("Speed", atomic("REAL", &[])),
-            ("Count", atomic("DINT", &[])),
-            ("Flags", atomic("DINT", &[])),
-            ("Trend", atomic("REAL", &[16])),
-            ("Long", atomic("REAL", &[1000])),
-            ("BoolArr", atomic("DWORD", &[32])), // ciplink's BOOL[32]
-            ("Tank", strct("Tank", 12, &[4])),
-            ("Grid", atomic("DINT", &[4, 4])),
-        ]
+    fn planner_fake() -> Fake {
+        fake_with(vec![], vec![])
     }
 
     fn catalog_with(tags: Vec<(&str, Node)>, types: Vec<(&str, TypeDef)>) -> Catalog {
-        let tags = base_tags()
-            .into_iter()
-            .chain(tags)
-            .map(|(k, v)| (k.to_owned(), v))
-            .collect();
-        let types = base_types()
-            .into_iter()
-            .chain(types)
-            .map(|(k, v)| (k.to_owned(), v))
-            .collect();
-        Catalog::new(Json::Null, tags, types)
+        fake_with(tags, types).lock().catalog()
     }
 
     fn catalog() -> Catalog {
@@ -902,240 +881,9 @@ mod tests {
         )
     }
 
-    // -------------------------------------------------------------------------------------------- values
-
-    fn st(members: Vec<(&str, Value)>) -> Value {
-        Value::Struct(
-            members
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v))
-                .collect(),
-        )
-    }
-
-    fn motor(speed: f32) -> Value {
-        st(vec![
-            ("Speed", Value::Real(speed)),
-            ("Current", Value::Real(speed / 10.0)),
-            ("Running", Value::Bool(true)),
-            ("Count", Value::DInt(0b101101)),
-        ])
-    }
-
-    fn station(n: i32) -> Value {
-        st(vec![
-            ("Motor", motor(n as f32 * 1.5)),
-            ("Ready", Value::Bool(n % 2 == 0)),
-            ("Data", Value::Array((n..n + 4).map(Value::DInt).collect())),
-            ("Bits", Value::Array(vec![Value::Bool(true); 32])),
-        ])
-    }
-
-    fn values() -> HashMap<String, Value> {
-        let b = Value::Bool;
-        let tank = |i: i32| {
-            st(vec![
-                ("Level", Value::Real(i as f32 * 10.0)),
-                ("Temp", Value::Real(20.0 + i as f32)),
-                ("Valve", b(i % 2 == 0)),
-            ])
-        };
-        let pump = vec![
-            ("EnableIn", b(true)),
-            ("EnableOut", b(true)),
-            ("Run", b(true)),
-            ("Speed", Value::Real(12.5)),
-        ];
-        let cell = vec![
-            (
-                "Valve",
-                st(vec![
-                    ("EnableIn", b(true)),
-                    ("EnableOut", b(false)),
-                    ("Open", b(true)),
-                ]),
-            ),
-            ("Mode", Value::DInt(2)),
-            ("Step", Value::DInt(30)),
-        ];
-        let pairs = vec![
-            ("Line1", station(1)),
-            ("Line2", station(2)),
-            ("Arr", Value::Array((0..5).map(station).collect())),
-            ("Program:Station1.Motor", motor(7.5)),
-            (
-                "Big1",
-                st(vec![("A", Value::DInt(1)), ("B", Value::DInt(2))]),
-            ),
-            // Cmd is local: not readable
-            (
-                "Valve1",
-                st(vec![
-                    ("EnableIn", b(true)),
-                    ("EnableOut", b(true)),
-                    ("Open", b(false)),
-                ]),
-            ),
-            ("Pump1", st(pump)),
-            ("Cell1", st(cell)),
-            ("Name1", Value::String("hello".into())),
-            ("Speed", Value::Real(3.5)),
-            ("Count", Value::DInt(9)),
-            ("Flags", Value::DInt(0b1010)),
-            (
-                "Trend",
-                Value::Array((0..16).map(|i| Value::Real(i as f32 / 2.0)).collect()),
-            ),
-            (
-                "Long",
-                Value::Array((0..1000).map(|i| Value::Real(i as f32)).collect()),
-            ),
-            (
-                "BoolArr",
-                Value::Array((0..32).map(|i| b(i % 3 == 0)).collect()),
-            ),
-            ("Tank", Value::Array((0..4).map(tank).collect())),
-        ];
-        pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
-    }
-
-    // -------------------------------------------------------------------------------------------- fake PLC
-
-    #[derive(Debug, PartialEq)]
-    enum Event {
-        Read(Vec<String>),
-        Between(Vec<String>),
-    }
-
-    /// The fake driver of conftest.py: values by tag; member paths, bits and ranges are read out of them.
-    struct Fake {
-        catalog: Catalog,
-        values: HashMap<String, Value>,
-        errors: HashMap<String, String>,
-        log: Arc<Mutex<Vec<Event>>>,
-    }
-
-    impl Fake {
-        fn new(catalog: Catalog) -> Self {
-            Fake {
-                catalog,
-                values: values(),
-                errors: HashMap::new(),
-                log: Arc::default(),
-            }
-        }
-
-        fn reads(&self) -> Vec<Vec<String>> {
-            let log = self.log.lock().expect("log");
-            log.iter()
-                .filter_map(|e| match e {
-                    Event::Read(names) => Some(names.clone()),
-                    Event::Between(_) => None,
-                })
-                .collect()
-        }
-
-        fn value(&self, name: &str) -> Option<Value> {
-            if let Some(v) = self.values.get(name) {
-                return Some(v.clone());
-            }
-            let (prefix, rest) = if name.to_lowercase().starts_with("program:") {
-                let (p, r) = name.split_once('.')?;
-                (format!("{p}."), r)
-            } else {
-                (String::new(), name)
-            };
-            let re = Regex::new(r"[^.\[\]]+|\[\d+\]").expect("regex");
-            let parts: Vec<&str> = re.find_iter(rest).map(|m| m.as_str()).collect();
-            let base = format!("{prefix}{}", parts.first()?);
-            let mut value = self
-                .values
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&base))
-                .map(|(_, v)| v.clone())?;
-            for part in &parts[1..] {
-                value = if let Some(i) = part.strip_prefix('[') {
-                    dig(&value, &[Key::Index(i.trim_end_matches(']').parse().ok()?)])?
-                } else if part.bytes().all(|b| b.is_ascii_digit()) {
-                    let bit: u32 = part.parse().ok()?;
-                    match value {
-                        Value::DInt(v) => Value::Bool(v >> bit & 1 == 1),
-                        _ => return None,
-                    }
-                } else {
-                    dig(&value, &[Key::Member((*part).to_owned())])?
-                };
-            }
-            Some(value)
-        }
-
-        fn result(&self, tag: &str, range: &Regex) -> TagResult {
-            let mut result = TagResult {
-                tag: tag.to_owned(),
-                value: None,
-                data_type: None,
-                error: None,
-            };
-            if let Some(e) = self.errors.get(tag) {
-                result.error = Some(TagError::new(e.clone(), ErrorKind::Device));
-                return result;
-            }
-            let value = match range.captures(tag) {
-                Some(c) => {
-                    let start: usize = c.get(2).map_or(0, |m| m.as_str().parse().expect("start"));
-                    let count: usize = c[3].parse().expect("count");
-                    match self.value(&c[1]) {
-                        Some(Value::Array(items)) if items.len() >= start + count => {
-                            Some(Value::Array(items[start..start + count].to_vec()))
-                        }
-                        _ => None,
-                    }
-                }
-                None => self.value(tag),
-            };
-            match value {
-                Some(v) => {
-                    result.value = Some(v);
-                    result.data_type = Some("DINT".into());
-                }
-                None => {
-                    let message = format!("Tag doesn't exist - {tag}");
-                    result.error = Some(TagError::new(message, ErrorKind::NotFound));
-                }
-            }
-            result
-        }
-    }
-
-    impl Plc for Fake {
-        fn open(&mut self) -> Result<(), String> {
-            Ok(())
-        }
-
-        fn close(&mut self) {}
-
-        fn read(&mut self, tags: &[&str]) -> Result<Vec<TagResult>, String> {
-            let names = tags.iter().map(|t| (*t).to_owned()).collect();
-            self.log.lock().expect("log").push(Event::Read(names));
-            let range = Regex::new(r"^(.+?)(?:\[(\d+)\])?\{(\d+)\}$").expect("regex");
-            Ok(tags.iter().map(|tag| self.result(tag, &range)).collect())
-        }
-
-        fn write(&mut self, _tag: &str, _value: &Value) -> Result<TagResult, String> {
-            Err("not used".into())
-        }
-
-        fn catalog(&mut self) -> Catalog {
-            self.catalog.clone()
-        }
-
-        fn version(&mut self) -> Json {
-            Json::Null
-        }
-
-        fn connection_size(&self) -> usize {
-            PACKET_BYTES
-        }
+    /// A read error the controller reports.
+    fn device(message: &str) -> TagError {
+        TagError::new(message, ErrorKind::Device)
     }
 
     // -------------------------------------------------------------------------------------------- helpers
@@ -1207,21 +955,21 @@ mod tests {
     }
 
     /// What reading each tag on its own gives.
-    fn direct(fake: &mut Fake, tags: &[&str]) -> Got {
-        let results = fake.read(tags).expect("read");
+    fn direct(fake: &Fake, tags: &[&str]) -> Got {
+        let results = fake.plc().read(tags).expect("read");
         got(owned(tags).into_iter().zip(results).collect())
     }
 
     /// Plans, chunks and executes `tags`: (results of every chunk, failed group reads, services).
-    fn run(fake: &mut Fake, tags: &[&str], together: Together) -> (Got, Vec<String>, usize) {
-        let c = fake.catalog.clone();
+    fn run(fake: &Fake, tags: &[&str], together: Together) -> (Got, Vec<String>, usize) {
+        let c = fake.lock().catalog();
         let parts = chunks(
             plan(&owned(tags), &c, 1500, &set(&[]), 4000, together),
             &c,
             4000,
         );
         let mut given = HashMap::new();
-        let (out, failed, services) = execute(fake, &parts, &mut |_, part| {
+        let (out, failed, services) = execute(&mut fake.plc(), &parts, &mut |_, part| {
             given.extend(part);
             Ok(())
         })
@@ -1423,7 +1171,7 @@ mod tests {
 
     #[test]
     fn sliced_values_are_what_member_reads_give() {
-        let mut fake = Fake::new(catalog());
+        let fake = planner_fake();
         let tags = [
             "Line1.Motor.Speed",
             "line1.motor.current",
@@ -1441,8 +1189,8 @@ mod tests {
             "Count.1",
             "Nope",
         ];
-        let (got, failed, services) = run(&mut fake, &tags, None);
-        assert_eq!(got, direct(&mut fake, &tags));
+        let (got, failed, services) = run(&fake, &tags, None);
+        assert_eq!(got, direct(&fake, &tags));
         assert!(failed.is_empty());
         // Line1, Arr[3], Program:Station1.Motor, Line2.Motor, Pump1, Speed, Count.1, Nope
         assert_eq!(services, 8);
@@ -1450,16 +1198,17 @@ mod tests {
 
     #[test]
     fn group_error_falls_back_to_member_reads() {
-        let mut fake = Fake::new(catalog());
-        fake.errors
-            .insert("Line1.Motor".into(), "General error".into());
+        let fake = planner_fake();
+        fake.lock()
+            .errors
+            .insert("Line1.Motor".into(), device("General error"));
         let tags = ["Line1.Motor.Speed", "Line1.Motor.Current", "Speed"];
-        let (got, failed, services) = run(&mut fake, &tags, None);
+        let (got, failed, services) = run(&fake, &tags, None);
         assert_eq!(
-            fake.reads()[1],
+            fake.lock().reads[1],
             owned(&["Line1.Motor.Speed", "Line1.Motor.Current"])
         );
-        assert_eq!(got, direct(&mut fake, &tags));
+        assert_eq!(got, direct(&fake, &tags));
         assert_eq!((failed, services), (owned(&["Line1.Motor"]), 4));
         // once known bad, it isn't read whole again; the next struct up still can be
         let c = catalog();
@@ -1478,16 +1227,18 @@ mod tests {
 
     #[test]
     fn slice_failure_falls_back() {
-        let mut fake = Fake::new(catalog());
-        if let Some(Value::Struct(line1)) = fake.values.get_mut("Line1") {
+        let fake = planner_fake();
+        if let Some(Value::Struct(line1)) = fake.lock().values.get_mut("Line1") {
             line1.insert("Motor".into(), Value::DInt(5)); // the whole read no longer holds the member
         }
-        fake.values
+        fake.lock()
+            .values
             .insert("Line1.Motor.Speed".into(), Value::Real(1.0));
-        fake.values
+        fake.lock()
+            .values
             .insert("Line1.Motor.Current".into(), Value::Real(2.0));
         let (got, failed, _) = run(
-            &mut fake,
+            &fake,
             &["Line1.Motor.Speed", "Line1.Ready", "Line1.Motor.Current"],
             None,
         );
@@ -1588,7 +1339,7 @@ mod tests {
 
     #[test]
     fn array_run_values_are_sliced() {
-        let mut fake = Fake::new(catalog());
+        let fake = planner_fake();
         let tags = [
             "Trend[3]",
             "Trend[4]",
@@ -1598,17 +1349,17 @@ mod tests {
             "Line1.Ready",
             "Speed",
         ];
-        let (got, failed, services) = run(&mut fake, &tags, None);
-        assert_eq!(got, direct(&mut fake, &tags));
+        let (got, failed, services) = run(&fake, &tags, None);
+        assert_eq!(got, direct(&fake, &tags));
         assert!(failed.is_empty());
         assert_eq!(got["Trend[7]"], (Some(Value::Real(3.5)), None));
         assert_eq!(services, 3); // Trend run, Line1 (it took the Data run), Speed
         // the run now reads past the end: its members are read one by one
-        fake.values.insert(
+        fake.lock().values.insert(
             "Trend".into(),
             Value::Array(vec![Value::Real(1.0), Value::Real(2.0)]),
         );
-        let (got, failed, _) = run(&mut fake, &["Trend[0]", "Trend[1]", "Trend[3]"], None);
+        let (got, failed, _) = run(&fake, &["Trend[0]", "Trend[1]", "Trend[3]"], None);
         assert_eq!(failed, owned(&["Trend[0]{4}"]));
         assert_eq!(got["Trend[1]"], (Some(Value::Real(2.0)), None));
         assert_eq!(
@@ -1667,11 +1418,13 @@ mod tests {
         );
         assert_eq!(seen.into_inner(), owned(&["Arr[1]", "Arr[1].Motor"]));
         // a failed together read falls back to its members like any group
-        let mut fake = Fake::new(catalog());
-        fake.errors.insert("Line1".into(), "General error".into());
-        let (got, failed, _) = run(&mut fake, &tags, Some(&line1));
+        let fake = planner_fake();
+        fake.lock()
+            .errors
+            .insert("Line1".into(), device("General error"));
+        let (got, failed, _) = run(&fake, &tags, Some(&line1));
         assert_eq!(failed, owned(&["Line1"]));
-        assert_eq!(got, direct(&mut fake, &tags));
+        assert_eq!(got, direct(&fake, &tags));
     }
 
     #[test]
@@ -1730,8 +1483,8 @@ mod tests {
 
     #[test]
     fn between_runs_after_each_chunk_but_the_last() {
-        let mut fake = Fake::new(catalog());
-        let c = fake.catalog.clone();
+        let fake = planner_fake();
+        let c = fake.lock().catalog();
         let tags = [
             "Line1.Motor.Speed",
             "Line1.Motor.Current",
@@ -1746,42 +1499,46 @@ mod tests {
         let count = planned.len();
         let parts = chunks(planned, &c, 100);
         assert!(parts.len() >= 3);
-        let log = Arc::clone(&fake.log);
+        let log = fake.clone();
         let mut given = HashMap::new();
-        let (out, failed, services) = execute(&mut fake, &parts, &mut |_, part| {
+        let (out, failed, services) = execute(&mut fake.plc(), &parts, &mut |_, part| {
             let mut names: Vec<String> = part.keys().cloned().collect();
             names.sort();
-            log.lock().expect("log").push(Event::Between(names));
+            log.lock().events.push(("between".into(), names));
             given.extend(part);
             Ok(())
         })
         .expect("execute");
         let mut expected = Vec::new();
         for (i, part) in parts.iter().enumerate() {
-            expected.push(Event::Read(part.iter().map(|r| r.name.clone()).collect()));
+            expected.push((
+                "read".to_owned(),
+                part.iter().map(|r| r.name.clone()).collect(),
+            ));
             if i + 1 < parts.len() {
                 let mut names: Vec<String> = part
                     .iter()
                     .flat_map(|r| r.members.iter().map(|(t, _)| t.clone()))
                     .collect();
                 names.sort();
-                expected.push(Event::Between(names));
+                expected.push(("between".to_owned(), names));
             }
         }
-        assert_eq!(*fake.log.lock().expect("log"), expected);
+        assert_eq!(fake.lock().events, expected);
         assert!(out.keys().all(|t| !given.contains_key(t)));
         given.extend(out);
         assert_eq!(given.keys().cloned().collect::<HashSet<_>>(), set(&tags));
-        assert_eq!(got(given), direct(&mut fake, &tags));
+        assert_eq!(got(given), direct(&fake, &tags));
         assert_eq!((services, failed.len()), (count, 0));
     }
 
     #[test]
     fn failed_group_is_read_after_the_last_chunk() {
-        let mut fake = Fake::new(catalog());
-        let c = fake.catalog.clone();
-        fake.errors
-            .insert("Line1.Motor".into(), "General error".into());
+        let fake = planner_fake();
+        let c = fake.lock().catalog();
+        fake.lock()
+            .errors
+            .insert("Line1.Motor".into(), device("General error"));
         let tags = [
             "Line1.Motor.Speed",
             "Line1.Motor.Current",
@@ -1793,12 +1550,12 @@ mod tests {
         let parts = chunks(plan(&owned(&tags), &c, 1500, &set(&[]), 150, None), &c, 150);
         assert!(parts.len() >= 2 && parts[0][0].name == "Line1.Motor");
         let mut given = HashMap::new();
-        let (out, failed, _) = execute(&mut fake, &parts, &mut |_, part| {
+        let (out, failed, _) = execute(&mut fake.plc(), &parts, &mut |_, part| {
             given.extend(part);
             Ok(())
         })
         .expect("execute");
-        let sent = fake.reads();
+        let sent = fake.lock().reads.clone();
         assert_eq!(sent.len(), parts.len() + 1);
         assert_eq!(
             sent.last(),
@@ -1807,13 +1564,13 @@ mod tests {
         assert_eq!(failed, owned(&["Line1.Motor"]));
         assert!(out.contains_key("Line1.Motor.Speed") && !given.contains_key("Line1.Motor.Speed"));
         given.extend(out);
-        assert_eq!(got(given), direct(&mut fake, &tags));
+        assert_eq!(got(given), direct(&fake, &tags));
     }
 
     #[test]
     fn execute_takes_a_plain_plan_or_nothing() {
-        let mut fake = Fake::new(catalog());
-        let c = fake.catalog.clone();
+        let fake = planner_fake();
+        let c = fake.lock().catalog();
         let planned = plan(
             &owned(&["Speed", "Count"]),
             &c,
@@ -1824,50 +1581,30 @@ mod tests {
         );
         let mut never =
             |_: &mut dyn Plc, _| -> Result<(), String> { panic!("one chunk: no between") };
-        let (out, failed, services) = execute(&mut fake, &[planned], &mut never).expect("execute");
+        let (out, failed, services) =
+            execute(&mut fake.plc(), &[planned], &mut never).expect("execute");
         let values: HashMap<String, Option<Value>> =
             out.into_iter().map(|(t, r)| (t, r.value)).collect();
         let expected = HashMap::from([
-            ("Speed".to_owned(), Some(Value::Real(3.5))),
+            ("Speed".to_owned(), Some(Value::LReal(3.5))),
             ("Count".to_owned(), Some(Value::DInt(9))),
         ]);
         assert_eq!(values, expected);
         assert_eq!((failed.len(), services), (0, 2));
-        let (out, failed, services) = execute(&mut fake, &[], &mut never).expect("execute");
+        let (out, failed, services) = execute(&mut fake.plc(), &[], &mut never).expect("execute");
         assert!(out.is_empty() && failed.is_empty() && services == 0);
     }
 
     #[test]
     fn execute_passes_on_a_lost_connection() {
-        let mut fake = Fake::new(catalog());
+        let fake = planner_fake();
         let parts = vec![vec![Read {
             name: "Speed".into(),
             members: vec![("Speed".into(), None)],
         }]];
-        struct Lost<'a>(&'a mut Fake);
-        impl Plc for Lost<'_> {
-            fn open(&mut self) -> Result<(), String> {
-                Ok(())
-            }
-            fn close(&mut self) {}
-            fn read(&mut self, _: &[&str]) -> Result<Vec<TagResult>, String> {
-                Err("connection lost".into())
-            }
-            fn write(&mut self, tag: &str, value: &Value) -> Result<TagResult, String> {
-                self.0.write(tag, value)
-            }
-            fn catalog(&mut self) -> Catalog {
-                self.0.catalog()
-            }
-            fn version(&mut self) -> Json {
-                Json::Null
-            }
-            fn connection_size(&self) -> usize {
-                PACKET_BYTES
-            }
-        }
-        let result = execute(&mut Lost(&mut fake), &parts, &mut |_, _| Ok(()));
-        assert_eq!(result, Err("connection lost".into()));
+        fake.lock().fail = true;
+        let result = execute(&mut fake.plc(), &parts, &mut |_, _| Ok(()));
+        assert_eq!(result, Err("fake: connection lost".into()));
     }
 
     #[test]
@@ -1878,7 +1615,7 @@ mod tests {
         };
         let tags = [("small", tag(5)), ("mid", tag(300)), ("big", tag(70000))];
         let tags = tags.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
-        let c = Catalog::new(Json::Null, tags, IndexMap::new());
+        let c = Catalog::new(serde_json::Value::Null, tags, IndexMap::new());
         let got: Vec<usize> = ["small", "mid", "big"]
             .iter()
             .map(|n| request_size(&format!("{n}.Level"), &c))
@@ -1890,7 +1627,7 @@ mod tests {
     #[test]
     fn a_run_that_turns_fragmented_is_not_taken_for_free() {
         let tags = IndexMap::from([("Trend".to_owned(), atomic("REAL", &[2000]))]);
-        let c = Catalog::new(Json::Null, tags, IndexMap::new());
+        let c = Catalog::new(serde_json::Value::Null, tags, IndexMap::new());
         let tags: Vec<String> = (0..1000)
             .step_by(2)
             .map(|i| format!("Trend[{i}]"))
@@ -1903,11 +1640,117 @@ mod tests {
         );
     }
 
+    /// Plans of many tag sets, budgets and options as text, one line per read: what the planner gave when this
+    /// test was written. `UPDATE_GOLDEN=1` writes the file again (only for an intended change of the plans).
+    #[test]
+    fn plans_match_the_golden_file() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/planner_golden.txt");
+        let c = catalog_with(
+            vec![
+                ("Words", atomic("WORD", &[10])),
+                ("Blob1", strct("Blob", 464, &[])),
+            ],
+            vec![("Blob", dints(464))],
+        );
+        let mut every: Vec<String> = Vec::new();
+        for base in ["Line1", "Line2", "Arr[0]", "Arr[3]", "Program:Station1"] {
+            every.push(format!("{base}.Motor.Speed"));
+            every.push(format!("{base}.Motor.Current"));
+            every.push(format!("{base}.Motor.Count"));
+            every.push(format!("{base}.Ready"));
+            every.push(format!("{base}.Data[1]"));
+            every.push(format!("{base}.Data[3]"));
+            every.push(format!("{base}.Motor"));
+        }
+        every.extend((0..16).step_by(3).map(|i| format!("Trend[{i}]")));
+        every.extend((0..1000).step_by(97).map(|i| format!("Long[{i}]")));
+        every.extend(owned(&[
+            "Speed",
+            "Count",
+            "Flags",
+            "Name1",
+            "Big1",
+            "Big1.A",
+            "Big1.B",
+            "Valve1.Open",
+            "Pump1.Run",
+            "Pump1.Speed",
+            "Cell1.Mode",
+            "Cell1.Step",
+            "Cell1.Valve.Open",
+            "Tank[1].Level",
+            "Tank[2].Temp",
+            "Grid[1,1]",
+            "Grid[1,2]",
+            "BoolArr[3]",
+            "Words[1]",
+            "Words[2]",
+            "Blob1.A",
+            "Blob1.B",
+            "Count.1",
+            "Line1.Data{2}",
+            "Nope.A",
+            "Nope.B",
+            "X..Y",
+            "Line1.Bits[3]",
+        ]));
+        let sets: Vec<Vec<String>> = vec![
+            every.clone(),
+            every.iter().step_by(2).cloned().collect(),
+            every.iter().skip(1).step_by(3).cloned().collect(),
+            every.iter().rev().cloned().collect(),
+            every
+                .iter()
+                .filter(|t| t.starts_with("Line1"))
+                .cloned()
+                .collect(),
+            every
+                .iter()
+                .filter(|t| t.starts_with("Arr"))
+                .cloned()
+                .collect(),
+            every.iter().filter(|t| t.contains('[')).cloned().collect(),
+        ];
+        let some = |p: &str| p.starts_with("Line") || p == "Arr[3]";
+        let all = |_: &str| true;
+        let options: [(u64, &[&str], usize, Together); 7] = [
+            (1500, &[], 4000, None),
+            (100, &[], 4000, None),
+            (5000, &[], 4000, None),
+            (1500, &["line1.motor", "trend"], 4000, None),
+            (1500, &[], 500, None),
+            (1500, &[], 4000, Some(&some)),
+            (300, &[], 2000, Some(&all)),
+        ];
+        let mut text = String::new();
+        for (s, tags) in sets.iter().enumerate() {
+            for (o, (whole_max, no_group, budget, together)) in options.iter().enumerate() {
+                text.push_str(&format!("# set {s} options {o}\n"));
+                let reads = plan(tags, &c, *whole_max, &set(no_group), *budget, *together);
+                for (n, part) in chunks(reads, &c, *budget).iter().enumerate() {
+                    for read in part {
+                        text.push_str(&format!("{n} {} {:?}\n", read.name, read.members));
+                    }
+                }
+            }
+        }
+        if std::env::var_os("UPDATE_GOLDEN").is_some() {
+            std::fs::write(&path, &text).expect("write the golden file");
+        }
+        let golden = std::fs::read_to_string(&path).expect("golden file");
+        assert!(
+            golden.replace("\r\n", "\n") == text,
+            "plans differ from {}",
+            path.display()
+        );
+    }
+
     #[test]
     fn dig_slices_members_ignoring_case_and_elements() {
         let value = station(1);
         let path = [Key::Member("motor".into()), Key::Member("SPEED".into())];
-        assert_eq!(dig(&value, &path), Some(Value::Real(1.5)));
+        assert_eq!(dig(&value, &path), Some(Value::LReal(1.5)));
         assert_eq!(
             dig(&value, &[Key::Member("Data".into()), Key::Index(3)]),
             Some(Value::DInt(4))

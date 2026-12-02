@@ -124,6 +124,130 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public async Task Cancelling_a_queued_write_takes_it_back_and_a_read_in_flight_finishes()
+    {
+        using var plc = OpenPlc();
+        long before = (long)plc.Read("dint_ary[6]").Value!;
+        // a long hold, so queueing and cancelling the write fits in it even on a slow machine (JIT on first use)
+        await WithDelay(2000, async () =>
+        {
+            long sent = _sim.Requests();
+            Task<IReadOnlyList<Tag>> read = plc.ReadAsync(new[] { "dint1" });
+            WaitFor(() => _sim.Requests() > sent, "the read to reach the simulator");
+            // the read is in flight (held by the delay), so the write waits in the queue behind it
+            using var cts = new CancellationTokenSource();
+            Task<IReadOnlyList<Tag>> write = plc.WriteAsync(new (string, object?)[] { ("dint_ary[6]", before + 1) }, cts.Token);
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write);
+            Assert.True((await read.WaitAsync(Long))[0].IsOk);
+        });
+        Assert.Equal(before, (long)plc.Read("dint_ary[6]").Value!);
+    }
+
+    [Fact]
+    public void The_library_has_the_wrapper_abi_and_a_mismatch_says_so()
+    {
+        Assert.Equal(Library.WrapperAbiVersion, Library.AbiVersion);
+        string header = File.ReadAllText(Path.Combine(_sim.RepoPath, "crates", "ciplink-ffi", "include", "ciplink.h"));
+        Assert.Contains($"#define CIPLINK_ABI_VERSION {Library.WrapperAbiVersion}", header);
+        Library.EnsureAbi();
+        var e = Assert.Throws<CiplinkException>(() => Library.CheckAbi(Library.WrapperAbiVersion + 1, Library.WrapperAbiVersion));
+        Assert.Equal(CiplinkStatus.Unsupported, e.Status);
+        Assert.Equal($"ciplink.dll ABI {Library.WrapperAbiVersion + 1}, wrapper expects {Library.WrapperAbiVersion}", e.Message);
+    }
+
+    [Fact]
+    public void A_pull_subscription_gives_batches_until_the_driver_closes()
+    {
+        var plc = OpenPlc();
+        using PullSubscription sub = plc.SubscribePull(new[] { "dint_ary[4]", "int1" }, TimeSpan.FromMilliseconds(20));
+        SubscriptionBatch first = sub.Next(Long)!;
+        Assert.Equal(new[] { "dint_ary[4]", "int1" }, first.Tags.Select(t => t.Name));
+        Assert.Equal(0, first.Dropped);
+        long before = (long)first.Tags[0].Value!;
+        Assert.Null(sub.Next(TimeSpan.Zero));
+        plc.Write("dint_ary[4]", before + 1);
+        WaitFor(() => sub.Next(Long) is { } b && b.Tags.Any(t => t.Name == "dint_ary[4]" && (long)t.Value! == before + 1),
+            "the written value");
+        plc.Write("dint_ary[4]", before);
+        plc.Dispose();
+        var e = Assert.Throws<CiplinkException>(() =>
+        {
+            while (sub.Next(Timeout.InfiniteTimeSpan) is not null)
+            {
+            }
+        });
+        Assert.Equal(CiplinkStatus.Comm, e.Status);
+        sub.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => sub.Next(TimeSpan.Zero));
+    }
+
+    [Fact]
+    public async Task Disposing_a_pull_subscription_ends_a_Next_waiting_forever()
+    {
+        using var plc = OpenPlc();
+        var sub = plc.SubscribePull(new[] { "dint_ary[4]" }, TimeSpan.FromMilliseconds(20));
+        Assert.NotNull(sub.Next(Long));
+        Task<SubscriptionBatch?> waiting = Task.Run(() => sub.Next(Timeout.InfiniteTimeSpan));
+        sub.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => waiting.WaitAsync(Long));
+    }
+
+    [Fact]
+    public void The_log_callback_gets_the_hex_dump_until_removed()
+    {
+        var lines = new ConcurrentQueue<string>();
+        Library.SetLogCallback((level, target, message) =>
+        {
+            if (level == CiplinkLogLevel.Debug && target == "ciplink::traffic")
+            {
+                lines.Enqueue(message);
+            }
+        }, CiplinkLogLevel.Debug);
+        try
+        {
+            using var plc = OpenPlc(new LogixOptions { HexDump = true });
+            Assert.True(plc.Read("dint1").IsOk);
+            WaitFor(() => lines.Any(l => l.Contains(_sim.LogixPath) && l.Contains(">>>")), "a hex dump line");
+        }
+        finally
+        {
+            Library.SetLogCallback(null);
+        }
+        int count = lines.Count;
+        using (var plc = OpenPlc(new LogixOptions { HexDump = true }))
+        {
+            Assert.True(plc.Read("dint1").IsOk);
+        }
+        Assert.Equal(count, lines.Count);
+        var e = Assert.Throws<CiplinkException>(() => Library.SetLogCallback((_, _, _) => { }, (CiplinkLogLevel)9));
+        Assert.Equal(CiplinkStatus.InvalidArgument, e.Status);
+    }
+
+    [Fact]
+    public void A_replaced_log_callback_is_called_no_more()
+    {
+        int first = 0;
+        var second = new ConcurrentQueue<string>();
+        Library.SetLogCallback((_, _, _) => Interlocked.Increment(ref first), CiplinkLogLevel.Debug);
+        try
+        {
+            using var plc = OpenPlc(new LogixOptions { HexDump = true });
+            Assert.True(plc.Read("dint1").IsOk);
+            WaitFor(() => Volatile.Read(ref first) > 0, "a record for the first callback");
+            Library.SetLogCallback((_, _, message) => second.Enqueue(message), CiplinkLogLevel.Debug);
+            int seen = Volatile.Read(ref first);
+            Assert.True(plc.Read("dint1").IsOk);
+            WaitFor(() => !second.IsEmpty, "a record for the second callback");
+            Assert.Equal(seen, Volatile.Read(ref first));
+        }
+        finally
+        {
+            Library.SetLogCallback(null);
+        }
+    }
+
+    [Fact]
     public void Sync_callers_on_many_threads_share_one_driver()
     {
         using var plc = OpenPlc();
@@ -223,8 +347,11 @@ public sealed class SessionTests
         Assert.True(events.TryTake(out e, Long));
         Assert.Equal("disconnected", e!.Event);
         Assert.False(string.IsNullOrEmpty(e.Error));
+        Assert.Equal("lost", e.CommKind);
+        string? lostBecause = e.Error;
         Assert.True(events.TryTake(out e, Long));
         Assert.Equal(("reconnecting", (int?)1, (TimeSpan?)TimeSpan.FromMilliseconds(20)), (e!.Event, e.Attempt, e.Delay));
+        Assert.Equal(lostBecause, e.Error); // the cause of attempt 1: the loss
         Assert.True(events.TryTake(out e, Long));
         Assert.Equal("connected", e!.Event);
 
@@ -234,6 +361,79 @@ public sealed class SessionTests
         plc.Close();
         Assert.Equal(ConnectionState.Closed, plc.ConnectionState);
         Assert.False(events.TryTake(out _, TimeSpan.FromMilliseconds(200)), "Close raised an event");
+    }
+
+    [Fact]
+    public void Comm_kinds_parse_from_the_native_json()
+    {
+        Tag t = Values.ParseOneTag(
+            "{\"tag\":\"a\",\"value\":null,\"type\":null,\"error\":{\"message\":\"m\",\"kind\":\"comm\",\"status\":null,\"ext\":null,\"comm\":\"timeout\"}}");
+        Assert.Equal(("comm", "timeout"), (t.ErrorKind, t.CommKind));
+        Tag ok = Values.ParseOneTag("{\"tag\":\"a\",\"value\":1,\"type\":\"DINT\",\"error\":null}");
+        Assert.Null(ok.CommKind);
+        ConnectionEventArgs e = ConnectionEventArgs.Parse(
+            "{\"event\":\"reconnecting\",\"attempt\":2,\"delay\":0.2,\"error\":\"x\",\"comm\":\"refused\"}");
+        Assert.Equal("refused", e.CommKind);
+        Assert.Null(ConnectionEventArgs.Parse("{\"event\":\"connected\"}").CommKind);
+    }
+
+    [Fact]
+    public void Stats_count_requests_a_timeout_and_a_reconnect()
+    {
+        using var plc = OpenPlc(new LogixOptions
+        {
+            SocketTimeout = TimeSpan.FromMilliseconds(300),
+            ReconnectMin = TimeSpan.FromMilliseconds(20),
+            HexDump = true,
+        });
+        Assert.True(plc.Read("uint1").IsOk);
+        SessionStats s = plc.Stats();
+        Assert.Equal(ConnectionState.Connected, s.State);
+        Assert.True(s.Requests > 0 && s.Replies == s.Requests && s.BytesSent > 0, s.ToString());
+        Assert.True(s.RttAvg <= s.RttMax);
+        Assert.Equal((0L, 0L), (s.Errors, s.Reconnects));
+        Assert.Null(s.LastError);
+        Assert.Null(s.OldestQueued);
+
+        // the dropped reply times out, fails the read and loses the link, which reconnects
+        _sim.Command("{\"cmd\": \"fault\", \"fault\": {\"drop_replies\": 1}}");
+        var e = Assert.Throws<CiplinkException>(() => plc.Read("uint1"));
+        s = plc.Stats();
+        Assert.Equal((1L, 1L), (s.Errors, s.Timeouts));
+        Assert.Equal(e.Message, s.LastError);
+        Assert.NotNull(s.LastErrorTime);
+        Assert.NotNull(s.LastReconnectCause);
+        WaitFor(() => plc.Stats().Reconnects == 1, "the reconnect");
+
+        plc.ResetStats();
+        Assert.Equal((0L, 0L), (plc.Stats().Requests, plc.Stats().Reconnects));
+        using var cip = new CipDriver(_sim.LogixPath);
+        Assert.Equal(CiplinkStatus.Unsupported, Assert.Throws<CiplinkException>(() => cip.Stats()).Status);
+    }
+
+    [Fact]
+    public void MaxQueue_fails_a_request_beyond_it_at_once()
+    {
+        using var plc = new LogixDriver(_sim.LogixPath, new LogixOptions { MaxQueue = 0 });
+        var e = Assert.Throws<CiplinkException>(() => plc.Read("uint1"));
+        Assert.Equal(CiplinkStatus.Comm, e.Status);
+        Assert.Equal("request queue full: 0 requests waiting", e.Message);
+    }
+
+    [Fact]
+    public async Task RequestDeadline_fails_a_request_that_waited_too_long_unsent()
+    {
+        using var plc = OpenPlc(new LogixOptions { RequestDeadline = TimeSpan.FromMilliseconds(200) });
+        await WithDelay(1000, async () =>
+        {
+            // the write runs alone for at least 1 s; the read queued behind it waits that long
+            Task<IReadOnlyList<Tag>> write = plc.WriteAsync(("uint1", 5));
+            Task<IReadOnlyList<Tag>> read = plc.ReadAsync("uint1");
+            Assert.True((await write)[0].IsOk);
+            var e = await Assert.ThrowsAsync<CiplinkException>(() => read);
+            Assert.Equal(CiplinkStatus.Comm, e.Status);
+            Assert.StartsWith("request waited longer than its deadline", e.Message);
+        });
     }
 
     [Fact]

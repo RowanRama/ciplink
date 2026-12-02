@@ -13,6 +13,8 @@ struct Script {
     log: Vec<String>,
     open_ok: bool,
     reopen_ok: bool,
+    /// A failing reopen is a refusal (Ok(false)) instead of an error.
+    reopen_refused: bool,
     /// The next read or write loses the link.
     break_next: bool,
     keep_alive_breaks: bool,
@@ -52,13 +54,24 @@ impl Fake {
     fn lose_link(&self, s: &mut Script) -> Option<Error> {
         if std::mem::take(&mut s.break_next) {
             self.link.store(false, Ordering::SeqCst);
-            return Some(Error::comm("failed to receive reply"));
+            return Some(Error::comm(CommKind::Lost, "failed to receive reply"));
         }
         None
     }
 }
 
 impl Protocol for Fake {
+    /// The log length when published.
+    type Facts = usize;
+
+    fn facts(&self, _: Option<&usize>) -> usize {
+        self.script().log.len()
+    }
+
+    fn endpoint(&self) -> String {
+        "fake:1".into()
+    }
+
     fn open(&mut self) -> Result<bool> {
         let mut s = self.script();
         s.log.push("open".into());
@@ -66,7 +79,10 @@ impl Protocol for Fake {
             self.link.store(true, Ordering::SeqCst);
             return Ok(true);
         }
-        Err(Error::comm("failed to open a connection"))
+        Err(Error::comm(
+            CommKind::Connect,
+            "failed to open a connection",
+        ))
     }
 
     fn reopen(&mut self) -> Result<bool> {
@@ -76,7 +92,13 @@ impl Protocol for Fake {
             self.link.store(true, Ordering::SeqCst);
             return Ok(true);
         }
-        Err(Error::comm("failed to open a connection"))
+        if s.reopen_refused {
+            return Ok(false);
+        }
+        Err(Error::comm(
+            CommKind::Connect,
+            "failed to open a connection",
+        ))
     }
 
     fn close(&mut self) -> Result<()> {
@@ -137,7 +159,7 @@ impl Protocol for Fake {
         s.log.push("keep_alive".into());
         if s.keep_alive_breaks {
             self.link.store(false, Ordering::SeqCst);
-            return Err(Error::comm("failed to receive reply"));
+            return Err(Error::comm(CommKind::Lost, "failed to receive reply"));
         }
         Ok(())
     }
@@ -155,6 +177,7 @@ fn fast(min_ms: u64, max_ms: u64) -> SessionOptions {
         reconnect_min: Duration::from_millis(min_ms),
         reconnect_max: Duration::from_millis(max_ms),
         keep_alive: None,
+        ..SessionOptions::default()
     }
 }
 
@@ -274,20 +297,31 @@ fn lost_link_reconnects_with_doubling_backoff() {
     }
     assert_eq!(
         s.read(&["a"]).wait(),
-        Err(Error::comm("failed to receive reply"))
+        Err(Error::comm(CommKind::Lost, "failed to receive reply"))
     );
     assert_eq!(s.state(), ConnectionState::Reconnecting);
     assert_eq!(
         rx.recv_timeout(WAIT).unwrap(),
         ConnectionEvent::Disconnected {
-            error: Error::comm("failed to receive reply")
+            error: Error::comm(CommKind::Lost, "failed to receive reply")
         }
     );
     let mut delays = Vec::new();
     for _ in 0..5 {
         match rx.recv_timeout(WAIT).unwrap() {
-            ConnectionEvent::Reconnecting { attempt, delay } => {
+            ConnectionEvent::Reconnecting {
+                attempt,
+                delay,
+                cause,
+            } => {
                 assert_eq!(attempt as usize, delays.len() + 1);
+                // the first is the loss, then the failed attempt before each
+                let want = if attempt == 1 {
+                    Error::comm(CommKind::Lost, "failed to receive reply")
+                } else {
+                    Error::comm(CommKind::Connect, "failed to open a connection")
+                };
+                assert_eq!(cause, want);
                 delays.push(delay.as_millis());
             }
             other => panic!("{other:?}"),
@@ -335,6 +369,7 @@ fn requests_fail_fast_while_reconnecting() {
     let _ = s.read(&["a"]).wait();
     let started = Instant::now();
     let want = Err(Error::comm(
+        CommKind::Reconnecting,
         "not connected, reconnecting: failed to receive reply",
     ));
     assert_eq!(s.read(&["a"]).wait(), want);
@@ -356,10 +391,14 @@ fn queued_reads_fail_on_loss_and_calls_still_run() {
     let r = s.read(&["a"]);
     let c = s.call(|_| Ok("ran"));
     release.send(()).unwrap();
-    assert_eq!(w.wait(), Err(Error::comm("failed to receive reply")));
+    assert_eq!(
+        w.wait(),
+        Err(Error::comm(CommKind::Lost, "failed to receive reply"))
+    );
     assert_eq!(
         r.wait(),
         Err(Error::comm(
+            CommKind::Reconnecting,
             "not connected, reconnecting: failed to receive reply"
         ))
     );
@@ -395,7 +434,7 @@ fn failed_call_has_lost_the_link_when_its_caller_sees_the_error() {
     let s = session(&fake, SessionOptions::off());
     let rx = events(&s);
     s.open().wait().unwrap();
-    let lost = Error::comm("failed to receive reply");
+    let lost = Error::comm(CommKind::Lost, "failed to receive reply");
     let failed = s.call({
         let lost = lost.clone();
         move |p: &mut Fake| -> Result<()> {
@@ -511,7 +550,7 @@ fn failed_keep_alive_is_a_lost_link() {
     assert_eq!(
         rx.recv_timeout(WAIT).unwrap(),
         ConnectionEvent::Disconnected {
-            error: Error::comm("failed to receive reply")
+            error: Error::comm(CommKind::Lost, "failed to receive reply")
         }
     );
     assert_eq!(s.state(), ConnectionState::Reconnecting);
@@ -530,7 +569,10 @@ fn close_fails_queued_handles_and_joins() {
         let s = Arc::clone(&s);
         std::thread::spawn(move || s.close())
     };
-    assert_eq!(queued.wait(), Err(Error::comm("driver closed")));
+    assert_eq!(
+        queued.wait(),
+        Err(Error::comm(CommKind::Closed, "driver closed"))
+    );
     assert!(!closer.is_finished());
     release.send(()).unwrap();
     assert_eq!(closer.join().unwrap(), Ok(()));
@@ -636,7 +678,7 @@ fn panic_in_a_job_fails_it_and_session_continues() {
     let h = s.call(|_| -> Result<()> { panic!("boom") });
     assert_eq!(
         h.wait_timeout(WAIT),
-        Some(Err(Error::comm("internal error: boom")))
+        Some(Err(Error::comm(CommKind::Internal, "internal error: boom")))
     );
     // the link is dropped: a reply may be unread
     assert!(!fake.link.load(Ordering::SeqCst));
@@ -879,7 +921,12 @@ fn a_subscription_callback_holding_the_last_session_handle_drops_it() {
 }
 
 fn due_times(s: &Session<Fake>) -> Vec<Instant> {
-    s.shared.lock_queue().subs.iter().map(|e| e.next).collect()
+    s.shared
+        .lock_queue()
+        .subs
+        .iter()
+        .filter_map(|e| e.next)
+        .collect()
 }
 
 #[test]
@@ -908,4 +955,167 @@ fn connecting_polls_at_once_and_keeps_each_phase() {
     assert!(until(|| polls() > before), "polled on reconnect");
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(due_times(&s), due);
+}
+
+// ------------------------------------------------------------------------------------------------ core fixes
+
+#[test]
+fn a_refused_reconnect_is_the_cause_of_the_next_attempt() {
+    let fake = Fake::new();
+    let s = session(&fake, fast(1, 1));
+    let rx = events(&s);
+    s.open().wait().unwrap();
+    assert_eq!(rx.recv_timeout(WAIT).unwrap(), ConnectionEvent::Connected);
+    {
+        let mut script = fake.script();
+        script.reopen_ok = false;
+        script.reopen_refused = true;
+        script.break_next = true;
+    }
+    assert!(s.read(&["a"]).wait().is_err());
+    let causes: Vec<_> = rx
+        .iter()
+        .filter_map(|e| match e {
+            ConnectionEvent::Reconnecting { attempt, cause, .. } => Some((attempt, cause)),
+            _ => None,
+        })
+        .take(2)
+        .collect();
+    assert_eq!(
+        causes,
+        [
+            (1, Error::comm(CommKind::Lost, "failed to receive reply")),
+            (
+                2,
+                Error::comm(CommKind::Refused, "reconnect refused by the target")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn the_session_thread_is_named_after_the_endpoint() {
+    let fake = Fake::new();
+    let s = session(&fake, SessionOptions::off());
+    let name = s
+        .call(|_| Ok(std::thread::current().name().map(str::to_owned)))
+        .wait()
+        .unwrap();
+    assert_eq!(name.as_deref(), Some("ciplink-session fake:1"));
+}
+
+#[test]
+fn facts_never_wait_for_the_request_in_flight() {
+    let fake = Fake::new();
+    let s = session(&fake, SessionOptions::off());
+    assert_eq!(*s.facts(), 0);
+    s.read(&["a"]).wait().unwrap();
+    assert_eq!(*s.facts(), 1, "published after the read");
+    let (release, held) = hold(&s);
+    // the state is locked by the held job: facts still answer
+    assert_eq!(*s.facts(), 1);
+    assert!(s.shared.state.try_lock().is_err());
+    release.send(()).unwrap();
+    held.wait().unwrap();
+    s.update(|p| p.script().log.push("set".into()));
+    assert_eq!(*s.facts(), 2, "an update publishes at once");
+}
+
+#[test]
+fn a_full_queue_fails_new_requests_at_once() {
+    let fake = Fake::new();
+    let s = session(
+        &fake,
+        SessionOptions {
+            max_queue: Some(2),
+            ..SessionOptions::off()
+        },
+    );
+    let (release, held) = hold(&s);
+    // its first poll is queued too, but polls take no request's place
+    let sub = s.subscribe(&["p"], every(60_000)).unwrap();
+    let a = s.read(&["a"]);
+    let w = s.write(&[("w", Value::DInt(1))]);
+    assert_eq!(
+        s.read(&["b"]).wait(),
+        Err(Error::comm(
+            CommKind::QueueFull,
+            "request queue full: 2 requests waiting"
+        ))
+    );
+    release.send(()).unwrap();
+    held.wait().unwrap();
+    a.wait().unwrap();
+    w.wait().unwrap();
+    assert!(sub.recv_timeout(WAIT).is_some());
+    assert_eq!(fake.log(), ["read p,a", "write w"]);
+    assert!(s.read(&["c"]).wait().is_ok(), "room again");
+}
+
+#[test]
+fn a_request_past_its_deadline_fails_without_being_sent() {
+    let fake = Fake::new();
+    let deadline = Duration::from_secs(10);
+    let s = session(
+        &fake,
+        SessionOptions {
+            request_deadline: Some(deadline),
+            ..SessionOptions::off()
+        },
+    );
+    let (release, held) = hold(&s);
+    let late_read = s.read(&["a"]);
+    let late_write = s.write(&[("w", Value::DInt(1))]);
+    // both have waited past the deadline as far as the session thread can tell
+    for queued in &mut s.shared.lock_queue().jobs {
+        queued.at = queued.at.checked_sub(deadline * 2).unwrap();
+    }
+    release.send(()).unwrap();
+    held.wait().unwrap();
+    let want = Error::comm(
+        CommKind::Deadline,
+        "request waited longer than its deadline of 10 s in the queue",
+    );
+    assert_eq!(late_read.wait(), Err(want.clone()));
+    assert_eq!(late_write.wait(), Err(want));
+    assert!(s.read(&["fresh"]).wait().is_ok(), "a fresh request runs");
+    assert_eq!(fake.log(), ["read fresh"]);
+}
+
+#[test]
+fn a_queued_request_can_be_cancelled_and_one_in_flight_cannot() {
+    let fake = Fake::new();
+    let s = session(
+        &fake,
+        SessionOptions {
+            max_queue: Some(2),
+            ..SessionOptions::off()
+        },
+    );
+    let (release, held) = hold(&s);
+    assert!(!held.cancel(), "the held call is in flight");
+    let w = s.write(&[("w", Value::DInt(1))]);
+    let canceller = w.canceller();
+    assert!(canceller.cancel());
+    assert!(!w.cancel(), "already cancelled");
+    assert!(w.is_done());
+    assert_eq!(s.stats().queue_depth, 0);
+    // the cancelled write no longer takes a queue place
+    let r = s.read(&["a"]);
+    let (tx, rx) = channel();
+    let c = s.call(|_| Ok(1));
+    c.cancel();
+    c.on_complete(move |result| tx.send(result).unwrap());
+    release.send(()).unwrap();
+    held.wait().unwrap();
+    assert_eq!(
+        w.wait(),
+        Err(Error::comm(CommKind::Cancelled, "request cancelled"))
+    );
+    assert!(r.wait().is_ok());
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        Err(Error::comm(CommKind::Cancelled, "request cancelled"))
+    );
+    assert_eq!(fake.log(), ["read a"], "nothing cancelled was sent");
 }

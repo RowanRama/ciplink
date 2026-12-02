@@ -201,13 +201,16 @@ def test_connection_events_and_reconnect(sim):
     assert plc.connected and plc.connection_state == "connected"
     assert wait_for(lambda: events)
     assert events[0] == ConnectionEvent("connected", None, None, None)
+    # one request first: the simulator takes a connection's epoch when its thread starts serving it, and open()
+    # sends nothing, so a fault injected before that thread runs would not close this connection
+    assert plc.read("hr1").error is None
     sim.cmd("fault", fault={"close_connections": True})
     try:
         # the next read finds the link closed; the driver reconnects in the background
         assert wait_for(lambda: _ok(plc))
     finally:
         sim.cmd("clear_faults")
-    assert "disconnected" in [e.event for e in events]
+    assert wait_for(lambda: "disconnected" in [e.event for e in events]), events  # delivered on their own thread
     plc.close()
     assert plc.connection_state == "closed"
 

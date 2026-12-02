@@ -16,7 +16,7 @@ committed; every example on this page is invented.
 
 | Topic | Decision |
 |---|---|
-| Scope | S7-1500 / S7-1200 with secure PG/HMI communication (InitSsl + TLS 1.3). No legacy non-TLS login, no password login (legitimation), no comments (descriptions are always None), no Siemens hardware trends, no alarms, no CPU start/stop, no PLC-side subscriptions. |
+| Scope | S7-1500 / S7-1200 with secure PG/HMI communication (InitSsl + TLS 1.3). No legacy non-TLS login, no password login (legitimation), no member comments (only a DB's block comment, see [Finishing the simulator-testable gaps](#finishing-the-simulator-testable-gaps)), no Siemens hardware trends, no alarms, no CPU start/stop, no PLC-side subscriptions. |
 | Where | `crates/ciplink/src/s7plus/`, all new files. The only shared-file edits are one `pub mod s7plus;` line, two dependencies, and the binding/server registration points listed in [Merge points](#merge-points). |
 | Session | `S7Plus` (the protocol state) implements the crate-private `Protocol` trait; `S7PlusDriver` wraps `Session<S7Plus>` exactly as `LogixDriver` wraps `Session<Logix>`. Queue, merged reads, handles, subscriptions, reconnect and callbacks are the session core's, unchanged. |
 | Requests in flight | One at a time (spec 6.8 default). The session thread is already strictly sequential. |
@@ -175,8 +175,8 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
 - Fingerprint: SHA-256 of the DER end-entity certificate (not of the public key: it is what operators see in a
   browser or `openssl x509 -fingerprint -sha256`). Formatted as 32 upper-case hex pairs joined by `:`; the option
   accepts upper or lower case, with or without `:` or spaces, and a malformed pin is `Error::Request` from `new`.
-- A pin mismatch fails the handshake; `open` returns `Error::Comm("TLS certificate fingerprint AB:.. does not match
-  the pinned CD:..")`. During a reconnect the attempt fails the same way and the session keeps retrying (a new
+- A pin mismatch fails the handshake; `open` returns `Error::comm(CommKind::Tls, "TLS certificate fingerprint AB:..
+  does not match the pinned CD:..")`. During a reconnect the attempt fails the same way and the session keeps retrying (a new
   hardware configuration download changes the certificate; the operator must re-pin).
 - The fingerprint of the latest handshake (successful or refused by the pin) stays readable through
   `certificate_fingerprint()`, so a UI can show it for trust-on-first-use. The driver itself does not prompt.
@@ -324,7 +324,8 @@ pub struct S7Tag {
 #[derive(Clone, Debug, PartialEq)]
 pub struct S7Type {
     /// The type-info name (attribute 233) when the PLC gives one, else "DTL", "IEC_TIMER" ... for known system
-    /// types, else the type RID as "0x91000005". The PLC does not send UDT names.
+    /// types, else the type RID as "0x91000005". The PLC does not send UDT names. (Superseded: UDT names now come
+    /// from the block list, see "Finishing the simulator-testable gaps".)
     pub name: String,
     pub rid: u32,
     pub interface_timestamp: u64,      // attribute 529
@@ -370,8 +371,8 @@ appended for a whole array), `error`.
 
 Browse, all three requests as captured:
 
-1. Explore RID 3 with the DB class filter and attribute 233 (spec 13.2, DB-only variant). Keep objects of class
-   2574; the DB number is RID − 0x8A0E0000. Ignore class 4600 and everything else.
+1. Explore RID 3 with the DB class filter and attribute 233 (spec 13.2, DB-only variant; superseded by the full
+   block list, see "Finishing the simulator-testable gaps"). Keep objects of class 2574; the DB number is RID − 0x8A0E0000. Ignore class 4600 and everything else.
 2. GetMultiVariables of LID 1 for every DB (area 0x8A0E0000 + n, sub-area 2550, CRC 0), in batches of `max_read`.
    Each value is the DB's type RID. A DB with an item error (load-memory-only DBs) is left out.
 3. Explore RID 537, children, no attributes (spec 13.4). Parse every class-511 object into a `TypeInfo`: RID,
@@ -518,10 +519,11 @@ All from the session core. What is S7-specific:
 
 `crates/ciplink-sim/src/s7plus/` (new files): `mod.rs` (`S7PlusSimulator`, config), `server.rs` (TCP accept loop,
 one thread per connection), `session.rs` (COTP, InitSsl, TLS, PDU dispatch), `model.rs` (DBs, areas, types, values,
-LID and offset assignment, type-info encoding). It reuses the core's `s7plus` codec through a small
-`#[doc(hidden)] pub mod s7plus::wire` re-export (the codec and PDU builders the server side needs), so the
-simulator never has a second codec to drift. CRCs it puts in vartype lists are computed with the same function;
-the spec vectors and the private captures are what pin that function down.
+LID and offset assignment, type-info encoding), `wire.rs` (its own codec). As built, the simulator does **not**
+reuse the driver's codec: it has an independent encoder and decoder written from the spec, on purpose, so the
+driver-against-simulator tests are differential (a misreading in one codec shows up as a failure instead of
+cancelling out). The spec vectors and the private captures pin both down; the core's
+`#[doc(hidden)] pub mod s7plus::wire` re-export serves the capture tests, not the simulator.
 
 Must implement:
 
@@ -803,6 +805,45 @@ Steps 1 to 7 are in `crates/ciplink/src/s7plus/`. Where the code differs from th
 - End-to-end tests of the driver against the simulator are in `crates/ciplink-sim/tests/s7plus_driver.rs`
   (every type, arrays and structures, limits, item errors, keep-alive, reconnect, async, subscriptions, pinning,
   the sequence-number wrap).
+
+## Finishing the simulator-testable gaps
+
+Done after the bench run, from the spec only and tested against the simulator (no CPU run yet):
+
+- **Arrays of structures refused whole (-47).** Spec 11.6: a whole array of structs in an optimized DB gave item
+  error 0x800989000C18FFD1 while its elements read. When a read item fails with low word -47 and names a whole
+  one-dimensional array of structures, the driver reads its elements (element LID, then the literal `1`, as any
+  element) in requests of `max_read`, and returns the array as usual; one failing element fails the array, with
+  the element in the message. The simulator refuses whole struct arrays above `max_struct_array_bytes`.
+- **FB instances (offset-info type 15).** The bench saw a whole FB instance come back as a normal struct of
+  element IDs, which the driver could only return generically. No guess is made about those element IDs: a name
+  whose leaf is a type-15 member is expanded on the client into reads of its members (from the FB type's vartype
+  list, recursively for multi-instances, depth 8) and the results are assembled into a `Struct` by member name.
+  A failing member fails the instance. The simulator has FBs (`fbs`, type form 1503 = 2, members of type 15,
+  softdatatype 21) and answers a whole-instance read with a normal struct keyed by member LID, as the bench saw.
+- **Block list.** Browse step 1 is now the unfiltered block list of spec 13.2 (Explore RID 3, attributes 233,
+  2521, 4288; the captured request), not the DB-only filter. DBs are still only the class-2574 objects.
+- **DB comments.** Attribute 4288 of a class-2574 object is a sparse WString array keyed by an unknown number;
+  the first non-empty text is the DB's `S7Tag::description` (Python / C / C++ / C# `description`, ciplink-server
+  `descriptions()` for the DB's own name). Member comments stay out of scope (spec 14.3: dictionaries needed).
+- **UDT names: a guess, guarded.** The block list has PLC data type objects (class 3932, RID 0x89FD0000 + n,
+  attribute 233 = name). The spec does **not** say that n is the number of the type RID 0x9100nnnn (or its DB-form
+  variants 0x91FD/FE/FFnnnn); the driver assumes it, all or nothing: the names are used only if every UDT object
+  has its own n and a type-info object 0x9100nnnn without a name of its own (a mapping shifted by one fails this
+  at its ends); otherwise every UDT keeps today's RID naming (`0x91000005`). Then a single name is skipped (RID
+  name) when another UDT object has the same name (case-insensitive) or it is a system type's (`DTL`,
+  `IEC_TIMER`) or an RID-style name. `data_types` keys a UDT by its struct form when a DB-form variant
+  (a DB declared with the UDT) has the same name. Bench check to add: compare the guessed names with TIA
+  on a program with several UDTs. The simulator numbers its UDTs that way (0x9100_0001 + i, 0x89FD_0001 + i).
+- **Robustness.** Reply item numbers are mapped with a checked lookup (a reply naming an item that was not
+  requested drops the link with a CommError instead of panicking); the resolved-name cache keeps only hits and
+  starts over at 100,000 names (well above a large program's ~20,000 symbols). The tree signature (and so
+  `tags_version`) includes UDT names and DB comments.
+- **API.** `S7Tag`, `S7Type`, `S7Symbol`, `CpuInfo`, `S7PlusOptions` are `#[non_exhaustive]`; options have
+  `with_*` builders. Softdatatype codes are named constants (`types::sdt`). `tags_version()` is in every
+  binding.
+- **Still refused (hardware-gated):** elements of multi-dimensional arrays, password login, member comments,
+  firmware before 2.9.
 
 ## Bench results (2026-11-19)
 

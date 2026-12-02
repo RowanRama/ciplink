@@ -6,11 +6,13 @@
 
 mod common;
 
+use ciplink::CommKind;
 use ciplink::cip::TagResult;
 use ciplink::logix::auth::LogixMetadataCredentials;
 use ciplink::logix::descriptions::DEFAULT_LANGUAGE;
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
+use ciplink::prelude::*;
 use ciplink::{Error, ErrorKind, Value};
 use common::fake::Fake;
 use common::{class, hex, to_hex};
@@ -97,7 +99,7 @@ fn run_scenario(case: &Json, credentials: &LogixMetadataCredentials) {
     for reply in case["replies"].as_array().unwrap() {
         match reply.as_str() {
             Some(r) => fake.reply(hex(r)),
-            None => fake.reply_err(Error::comm("connection lost")),
+            None => fake.reply_err(Error::comm(CommKind::Lost, "connection lost")),
         };
     }
     let driver =

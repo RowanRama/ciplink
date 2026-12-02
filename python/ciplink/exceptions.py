@@ -32,7 +32,13 @@ class PycommError(Exception):
 class CommError(PycommError):
     """
     For exceptions raised during connection related issues
+
+    ``comm_kind`` says what failed when the driver knows: ``"connect"``, ``"refused"``, ``"dns"``, ``"timeout"``,
+    ``"lost"``, ``"not_connected"``, ``"reconnecting"``, ``"closed"``, ``"tls"``, ``"protocol"``, ``"queue_full"``,
+    ``"deadline"``, ``"cancelled"``, ``"internal"`` or ``"other"``; None otherwise.
     """
+
+    comm_kind = None
 
 
 class DataError(PycommError):

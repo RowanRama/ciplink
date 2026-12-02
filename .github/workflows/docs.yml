@@ -5,7 +5,7 @@ name: docs
 on:
   push:
     branches: [main]
-    paths: ["docs/**", "mkdocs.yml", "python/ciplink/**", ".github/workflows/docs.yml"]
+    paths: ["docs/**", "mkdocs.yml", "python/ciplink/**", "CONTRIBUTING.md", "bindings/node-red/examples/**", ".github/workflows/docs.yml"]
   workflow_dispatch:
 
 permissions:

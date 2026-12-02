@@ -4,6 +4,9 @@ The driver core logs connections, sessions, Forward Opens, tag list uploads and 
 most verbose level the bytes of every packet sent and received. A verbose log is the most useful thing to attach to
 a bug report.
 
+The examples below are Python, Rust, C#, C++ and C. For Go, Java and Node.js see
+[Go](go.md#diagnostics-and-logging), [Java](java.md#diagnostics-and-logging) and [Node.js](node.md#diagnostics).
+
 === "Python"
 
     The records go to Python's standard `logging`, under the same logger names as the Python driver's
@@ -36,18 +39,47 @@ a bug report.
 
 === "C#"
 
-    The native library doesn't log through .NET. Use the Python package or a Rust program with a logger to capture
-    a packet log of the same requests.
+    `Library.SetLogCallback(callback, level)` passes every record at `level` or more severe to your callback, with
+    its level, its target (the Rust module, such as `ciplink::session`) and its message. `null` turns it off. The
+    setting is for the whole process:
+
+    ```csharp
+    Library.SetLogCallback((level, target, message) => Console.WriteLine($"[{level}] {target}: {message}"),
+        CiplinkLogLevel.Info);
+    ```
 
 === "C++"
 
-    The native library doesn't log through C++ streams. Use the Python package or a Rust program with a logger to
-    capture a packet log of the same requests.
+    `ciplink::set_log_callback(f, level)` does the same; an empty function turns it off:
+
+    ```cpp
+    ciplink::set_log_callback([](CiplinkLogLevel level, const std::string& target, const std::string& message) {
+        std::cerr << "[" << int(level) << "] " << target << ": " << message << "\n";
+    }, CIPLINK_LOG_LEVEL_INFO);
+    ```
 
 === "C"
 
-    The native library doesn't write a log. Use the Python package or a Rust program with a logger to capture a
-    packet log of the same requests.
+    `ciplink_set_log_callback(callback, user, level)` passes each record to `callback(user, level, target,
+    message)`; the strings are valid only during the call. A NULL callback turns it off:
+
+    ```c
+    static void on_log(void *user, CiplinkLogLevel level, const char *target, const char *message) {
+        fprintf(stderr, "[%d] %s: %s\n", (int)level, target, message);
+    }
+
+    ciplink_set_log_callback(on_log, NULL, CIPLINK_LOG_LEVEL_INFO);
+    ```
+
+In C, C++ and C# the callback runs on the library thread that logs (a driver's session thread, its callback thread,
+or yours), possibly on several threads at once and sometimes while the library holds a driver's lock, so make it
+thread-safe and quick, and never call into the library from it: neither set the log callback nor call a driver,
+which can deadlock. Copy the record and hand it to another thread for anything more. Once the call that replaces or removes it returns, the old callback is not running and won't run again. The
+levels are `Off`, `Error`, `Warn`, `Info`, `Debug` and `Trace` (0 to 5). If the program also contains a Rust logger of
+its own (a Rust host linking the static library), setting a callback fails with `Unsupported`.
 
 Every binding sends the same requests in the same order, so a log taken from Python shows what a C# or C program
 sends too.
+
+For the frames of one driver as hex, with its endpoint, without turning on the verbose level for everything, use
+the `hex_dump` option: see [Connection diagnostics](diagnostics.md#traffic-hex-dump).

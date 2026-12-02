@@ -183,6 +183,20 @@ pub enum WordOrder {
     Dcba,
 }
 
+/// A word order as its `ABCD` text.
+pub(crate) mod word_order_json {
+    use super::WordOrder;
+    use serde::{Deserializer, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(w: &WordOrder, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(w.as_str())
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<WordOrder, D::Error> {
+        crate::json::text(d, WordOrder::parse, "word order (ABCD, CDAB, BADC, DCBA)")
+    }
+}
+
 impl WordOrder {
     /// `ABCD`, `CDAB`, `BADC` or `DCBA` (case-insensitive).
     pub fn parse(text: &str) -> Option<WordOrder> {
@@ -516,11 +530,12 @@ impl Target {
 fn split_suffixes(name: &str) -> Option<(&str, Option<u16>, Option<u8>)> {
     let mut base = name;
     let mut bit = None;
-    if let (head, Some(b)) = take_suffix(base, '.') {
-        if !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit()) {
-            bit = Some(b.parse().unwrap_or(u8::MAX));
-            base = head;
-        }
+    if let (head, Some(b)) = take_suffix(base, '.')
+        && !b.is_empty()
+        && b.bytes().all(|c| c.is_ascii_digit())
+    {
+        bit = Some(b.parse().unwrap_or(u8::MAX));
+        base = head;
     }
     let mut index = None;
     if let Some(inner) = base.strip_suffix(']') {
@@ -543,17 +558,17 @@ pub(crate) fn resolve(
     if let Some(row) = map.get(name) {
         return Ok(Target::from_row(row, unit, order));
     }
-    if let Some((base, index, bit)) = split_suffixes(name) {
-        if let Some(row) = map.get(base) {
-            let mut target = Target::from_row(row, unit, order);
-            if let Some(index) = index {
-                target = target.element(index, name)?;
-            }
-            if let Some(bit) = bit {
-                target = target.bit_of(bit, name)?;
-            }
-            return Ok(target);
+    if let Some((base, index, bit)) = split_suffixes(name)
+        && let Some(row) = map.get(base)
+    {
+        let mut target = Target::from_row(row, unit, order);
+        if let Some(index) = index {
+            target = target.element(index, name)?;
         }
+        if let Some(bit) = bit {
+            target = target.bit_of(bit, name)?;
+        }
+        return Ok(target);
     }
     if !looks_like_address(name) {
         return Err(TagError::new(

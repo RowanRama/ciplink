@@ -6,12 +6,14 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ciplink::Value;
+use ciplink::session::{ConnectionState, SessionStats};
 use serde_json::{Value as Json, json};
 
 use crate::config::load_config;
+use crate::kinds::PlcState;
 use crate::server::ServerHandle;
 use crate::testing::{
     Closed, Make, TempDir, Ws, atomic, audit_lines, other, plant, st, strct, string, udt, vq,
@@ -80,7 +82,7 @@ async fn always_tags_are_polled_without_subscribers() {
 // ------------------------------------------------------------------------------------------------ test_tiers.py
 
 #[tokio::test(flavor = "multi_thread")]
-async fn hub_tiers_and_grace() {
+async fn tagservice_tiers_and_grace() {
     let server = Make {
         server: "grace_s = 0.3",
         ..make()
@@ -121,13 +123,14 @@ async fn hub_tiers_and_grace() {
 #[tokio::test(flavor = "multi_thread")]
 async fn page_learning_and_page_subscriptions() {
     let dir = Arc::new(TempDir::new());
-    let server = make().start_in(Arc::clone(&dir), |_| {});
-    {
-        let mut f = server.fake();
+    let server = make().start_in(Arc::clone(&dir), |f| {
+        let mut f = f["PLC1"].lock();
         for (k, v) in [("A", 1), ("B", 2), ("C", 3)] {
             f.set(k, Value::DInt(v));
+            f.tags.insert(k.into(), atomic("DINT", &[]));
         }
-    }
+    });
+    server.connected("PLC1").await; // pages learn only tags in the PLC's tag table
     let worker = server.worker("PLC1");
     let mut nav = server.ws().await;
     let mut page = server.ws().await;
@@ -139,7 +142,7 @@ async fn page_learning_and_page_subscriptions() {
     assert_eq!(nav.until(is_ack).await["ok"], true);
     assert!(worker.tiers().is_empty());
 
-    page.send(json!({"op": "sub", "id": 1, "tags": ["A", "PLC1/B"], "page": "/line1"}))
+    page.send(json!({"op": "sub", "id": 1, "tags": ["A", "PLC1/B", "Nope"], "page": "/line1"}))
         .await;
     page.until(is_values).await;
     // tier 2 doesn't teach
@@ -216,7 +219,7 @@ async fn stats_counts_after_planning() {
 // ------------------------------------------------------------------------------------------------ test_groups.py
 
 #[tokio::test(flavor = "multi_thread")]
-async fn hub_groups_in_stats_and_info() {
+async fn tagservice_groups_in_stats_and_info() {
     let server = Make {
         extra: "[[plc.PLC1.group]]\nname = \"fast\"\nrate_ms = 10\nmatch = \"Speed\"\n",
         ..make()
@@ -417,6 +420,18 @@ async fn bad_requests() {
     ws.hello("s3cret").await;
     ws.send_text("not json").await;
     assert_eq!(ws.until_op("error").await["id"], Json::Null);
+    ws.send_text("[1]").await;
+    assert_eq!(ws.until_op("error").await["error"], "'[1]': not an object");
+    ws.send_text(&format!("[{}]", "1,".repeat(1000) + "1"))
+        .await;
+    let quoted = ws.until_op("error").await["error"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        quoted.len() < 130 && quoted.ends_with("...: not an object"),
+        "{quoted}"
+    );
     ws.send(json!({"op": "frobnicate", "id": 3})).await;
     assert_eq!(
         ws.until_op("error").await,
@@ -544,9 +559,10 @@ async fn write_checks_readback_and_audit() {
         json!([
             stats["writes"],
             stats["write_rejects"],
-            stats["momentary_timeouts"]
+            stats["momentary_timeouts"],
+            stats["audit_errors"]
         ]),
-        json!([2, 4, 0])
+        json!([2, 4, 0, 0])
     );
 }
 
@@ -887,6 +903,38 @@ async fn health() {
         ]
     );
     assert_eq!(plcs["A"]["reloads"], 0);
+    // 503 while a PLC is not connected, 200 once all are; the same body
+    let addr = server.handle.addr();
+    let (status, _, body) = crate::testing::http(addr, "GET", "/health", &[]).await;
+    assert_eq!(status, 503);
+    assert!(body["plcs"]["B"]["reconnects"].is_u64());
+    server.fakes["B"].lock().fail = false;
+    server
+        .wait_get("/health", |h| h["plcs"]["B"]["state"] == "connected")
+        .await;
+    assert_eq!(
+        crate::testing::http(addr, "GET", "/health", &[]).await.0,
+        200
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_token() {
+    let server = Make {
+        server: "grace_s = 0
+stats_token = \"st\"",
+        ..make()
+    }
+    .start(|_| {});
+    let addr = server.handle.addr();
+    let get = |headers: &'static [(&'static str, &'static str)]| async move {
+        crate::testing::http(addr, "GET", "/stats", headers).await
+    };
+    assert_eq!(get(&[]).await.0, 401);
+    assert_eq!(get(&[("Authorization", "Bearer s3cret")]).await.0, 401); // a client token is not it
+    let (status, _, body) = get(&[("Authorization", "Bearer st")]).await;
+    assert_eq!((status, &body["sessions"]), (200, &json!(0)));
+    server.connected("PLC1").await; // /health needs no token
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1077,6 +1125,377 @@ async fn stats_groups_and_write_counters() {
     let group = &stats["plcs"]["PLC1"]["groups"]["fast"];
     assert_eq!(group["rate_ms"], 10);
     assert!(group.get("last_period_ms").is_some());
+}
+
+// ------------------------------------------------------------------------------------------------ diagnostics
+
+/// What the fake driver reports as its connection diagnostics.
+fn session_stats() -> SessionStats {
+    SessionStats {
+        state: ConnectionState::Connected,
+        state_duration: Duration::from_secs(5),
+        requests: 10,
+        replies: 9,
+        errors: 1,
+        timeouts: 1,
+        rejected: 0,
+        reconnects: 0,
+        last_reconnect_cause: None,
+        last_error: Some("socket timed out".into()),
+        last_error_time: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+        rtt_last: Some(Duration::from_millis(2)),
+        rtt_avg: Some(Duration::from_millis(3)),
+        rtt_max: Some(Duration::from_millis(8)),
+        queue_depth: 0,
+        oldest_queued: None,
+        bytes_sent: 400,
+        bytes_received: 900,
+        crc_errors: 0,
+        bad_frames: 0,
+    }
+}
+
+/// A sample of the Prometheus text format: (name, labels, value).
+type Sample = (String, Vec<(String, String)>, f64);
+
+fn metric_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().enumerate().all(|(i, c)| {
+            c == '_' || c == ':' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
+        })
+}
+
+/// `a="x",b="y\"z"` as pairs, escapes undone; panics on anything malformed.
+fn parse_labels(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (name, after) = rest.split_once("=\"").expect("label without =\"");
+        assert!(
+            metric_name(name) && !name.contains(':'),
+            "bad label name {name}"
+        );
+        let mut value = String::new();
+        let mut chars = after.char_indices();
+        let end = loop {
+            let (i, c) = chars.next().expect("unterminated label value");
+            match c {
+                '\\' => value.push(match chars.next().expect("dangling escape").1 {
+                    'n' => '\n',
+                    '\\' => '\\',
+                    '"' => '"',
+                    other => panic!("bad escape \\{other}"),
+                }),
+                '"' => break i,
+                c => value.push(c),
+            }
+        };
+        out.push((name.to_owned(), value));
+        rest = &after[end + 1..];
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',').expect("labels not separated by ,");
+        }
+    }
+    out
+}
+
+/// Parses the text exposition format line by line: each family has one HELP and one TYPE (counter or gauge) before
+/// its samples, its samples are together, a counter's name ends in `_total`, and every sample line is
+/// `name{labels} value` with a number for the value.
+fn parse_metrics(text: &str) -> Vec<Sample> {
+    let mut helped = std::collections::HashSet::new();
+    let mut typed: HashMap<String, String> = HashMap::new();
+    let mut current: Option<String> = None;
+    let mut samples = Vec::new();
+    assert!(text.ends_with('\n'));
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let (name, help) = rest.split_once(' ').unwrap();
+            assert!(metric_name(name) && !help.trim().is_empty(), "{line}");
+            assert!(helped.insert(name.to_owned()), "HELP twice: {line}");
+        } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let (name, kind) = rest.split_once(' ').unwrap();
+            assert!(helped.contains(name), "TYPE before HELP: {line}");
+            assert!(["counter", "gauge"].contains(&kind), "{line}");
+            assert!(
+                kind != "counter" || name.ends_with("_total"),
+                "counter not _total: {line}"
+            );
+            assert!(
+                typed.insert(name.to_owned(), kind.to_owned()).is_none(),
+                "TYPE twice: {line}"
+            );
+            current = Some(name.to_owned());
+        } else {
+            assert!(!line.is_empty() && !line.starts_with('#'), "{line:?}");
+            let (series, value) = line.rsplit_once(' ').unwrap();
+            let value: f64 = match value {
+                "+Inf" => f64::INFINITY,
+                "-Inf" => f64::NEG_INFINITY,
+                v => v.parse().unwrap_or_else(|_| panic!("bad value: {line}")),
+            };
+            let (name, labels) = match series.split_once('{') {
+                Some((name, rest)) => (name, parse_labels(rest.strip_suffix('}').unwrap())),
+                None => (series, Vec::new()),
+            };
+            assert_eq!(
+                current.as_deref(),
+                Some(name),
+                "sample outside its family: {line}"
+            );
+            if typed[name] == "counter" {
+                assert!(value >= 0.0, "{line}");
+            }
+            samples.push((name.to_owned(), labels, value));
+        }
+    }
+    samples
+}
+
+/// The value of the sample with this name and exactly these labels.
+fn sample(samples: &[Sample], name: &str, labels: &[(&str, &str)]) -> Option<f64> {
+    samples
+        .iter()
+        .find(|(n, l, _)| {
+            n == name
+                && l.len() == labels.len()
+                && labels
+                    .iter()
+                    .all(|(k, v)| l.iter().any(|(lk, lv)| lk == k && lv == v))
+        })
+        .map(|s| s.2)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_in_the_prometheus_text_format() {
+    let server = Make {
+        names: &["PLC1", "PLC2"],
+        extra: WRITABLE,
+        ..make()
+    }
+    .start(|f| {
+        let mut a = f["PLC1"].lock();
+        a.set("Speed", Value::DInt(3));
+        a.set("SpeedSP", Value::DInt(0));
+        a.errors.insert("Bad".into(), other("boom"));
+        a.session = Some(session_stats());
+        f["PLC2"].lock().fail = true;
+    });
+    let mut ws = server.ws().await;
+    ws.hello("s3cret").await;
+    ws.send(json!({"op": "sub", "id": 1, "tags": ["PLC1/Speed", "PLC1/Bad", "PLC1/Nope"]}))
+        .await;
+    ws.until(is_values).await;
+    server.connected("PLC1").await;
+    assert_eq!(ws.write(2, "PLC1/SpeedSP", json!(5)).await["ok"], true);
+    server
+        .wait_get("/stats", |s| {
+            let a = &s["plcs"]["PLC1"];
+            a["read_errors"].as_u64() >= Some(1)
+                && a["missing"] == 1
+                && !s["plcs"]["PLC2"]["last_error"].is_null()
+        })
+        .await;
+
+    let (status, headers, text) =
+        crate::testing::http_text(server.handle.addr(), "GET", "/metrics", &[]).await;
+    assert_eq!(status, 200);
+    assert!(headers["content-type"].starts_with("text/plain; version=0.0.4"));
+    let samples = parse_metrics(&text);
+    let a = [("plc", "PLC1")];
+    let b = [("plc", "PLC2")];
+    assert_eq!(sample(&samples, "ciplink_plc_connected", &a), Some(1.0));
+    assert_eq!(sample(&samples, "ciplink_plc_connected", &b), Some(0.0));
+    assert!(sample(&samples, "ciplink_plc_poll_cycles_total", &a).unwrap() >= 1.0);
+    assert!(sample(&samples, "ciplink_plc_cycle_max_seconds", &a).is_some());
+    assert_eq!(sample(&samples, "ciplink_plc_cycle_last_seconds", &b), None); // never polled
+    assert!(
+        sample(
+            &samples,
+            "ciplink_plc_tag_read_errors_total",
+            &[("plc", "PLC1"), ("tag", "Bad")]
+        )
+        .unwrap()
+            >= 1.0
+    );
+    assert_eq!(sample(&samples, "ciplink_plc_missing_tags", &a), Some(1.0));
+    let ok = [("plc", "PLC1"), ("result", "ok")];
+    assert_eq!(sample(&samples, "ciplink_plc_writes_total", &ok), Some(1.0));
+    assert_eq!(
+        sample(&samples, "ciplink_session_requests_total", &a),
+        Some(10.0)
+    );
+    assert_eq!(
+        sample(&samples, "ciplink_session_rtt_max_seconds", &a),
+        Some(0.008)
+    );
+    assert_eq!(sample(&samples, "ciplink_session_requests_total", &b), None); // no driver session
+    assert_eq!(sample(&samples, "ciplink_server_clients", &[]), Some(1.0));
+    assert_eq!(
+        sample(
+            &samples,
+            "ciplink_server_info",
+            &[("version", crate::diag::VERSION)]
+        ),
+        Some(1.0)
+    );
+    // PLCs are labelled by their config name, never their address
+    assert!(!text.contains("192.0.2"));
+    for (_, labels, _) in &samples {
+        for (k, v) in labels {
+            assert!(k != "plc" || v == "PLC1" || v == "PLC2");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_diagnostics_per_plc() {
+    let server = Make {
+        extra: WRITABLE,
+        ..make()
+    }
+    .start(|f| {
+        let mut f = f["PLC1"].lock();
+        f.set("Speed", Value::DInt(3));
+        for i in 0..60 {
+            f.errors.insert(format!("E{i}"), other("boom"));
+        }
+        f.session = Some(session_stats());
+    });
+    let mut tags = vec![json!("Speed")];
+    tags.extend((0..60).map(|i| json!(format!("E{i}"))));
+    tags.extend((0..101).map(|i| json!(format!("M{i:03}"))));
+    let mut ws = server.ws().await;
+    ws.hello("s3cret").await;
+    ws.send(json!({"op": "sub", "id": 1, "tags": tags})).await;
+    let stats = server
+        .wait_get("/stats", |s| {
+            s["plcs"]["PLC1"]["cycles"].as_u64() >= Some(2) && s["plcs"]["PLC1"]["missing"] == 101
+        })
+        .await;
+    assert_eq!(stats["version"], crate::diag::VERSION);
+    assert!(stats["uptime_s"].is_f64());
+    // the server's clock, so the status page ages the last error without trusting the browser's
+    assert!(stats["now_ms"].as_i64().unwrap() > 1_600_000_000_000);
+    let plc = &stats["plcs"]["PLC1"];
+    assert_eq!(plc["state"], "connected");
+    assert!(plc["state_s"].is_number());
+    let (avg, max) = (
+        plc["avg_cycle_ms"].as_f64().unwrap(),
+        plc["max_cycle_ms"].as_f64().unwrap(),
+    );
+    assert!(avg <= max);
+    assert!(plc["tags_polled"].as_u64().unwrap() >= 162);
+    assert!(plc["read_errors"].as_u64().unwrap() >= 60);
+    // bounded: the first 50 failing tags one by one, all of them in the total
+    let errors = plc["tag_errors"].as_object().unwrap();
+    assert_eq!(errors.len(), crate::worker::MAX_TAG_ERRORS);
+    assert_eq!(errors["E0"]["error"], "boom");
+    assert!(errors["E0"]["count"].as_u64().unwrap() >= 1);
+    let missing = plc["missing_tags"].as_array().unwrap();
+    assert_eq!(missing.len(), crate::worker::MAX_MISSING_LISTED);
+    assert_eq!(
+        (&missing[0], &missing[99]),
+        (&json!("M000"), &json!("M099"))
+    );
+    assert_eq!(
+        (&plc["session"]["requests"], &plc["session"]["state"]),
+        (&json!(10), &json!("connected"))
+    );
+    assert_eq!(plc["session"]["rtt_max"], 0.008);
+    assert_eq!(plc["session"]["last_error_time"], 1_700_000_000.0);
+    assert_eq!(
+        json!([plc["last_error"], plc["writes_ok"], plc["writes_failed"]]),
+        json!([null, 0, 0])
+    );
+
+    // connected -> disconnected: the error and its time; a write refused counts as failed
+    server.fake().fail = true;
+    let stats = server
+        .wait_get("/stats", |s| {
+            s["plcs"]["PLC1"]["state"] != "connected" && !s["plcs"]["PLC1"]["last_error"].is_null()
+        })
+        .await;
+    let plc = &stats["plcs"]["PLC1"];
+    assert!(
+        plc["last_error"]
+            .as_str()
+            .unwrap()
+            .starts_with("fake: connection")
+    );
+    assert!(plc["last_error_ts"].as_i64().unwrap() > 0);
+    ws.until(|m| m["op"] == "status" && m["plcs"]["PLC1"] != "connected")
+        .await;
+    let ack = ws.write(2, "SpeedSP", json!(1)).await;
+    assert_eq!(ack["kind"], "refused");
+    // -> reconnected
+    server.fake().fail = false;
+    let stats = server
+        .wait_get("/stats", |s| s["plcs"]["PLC1"]["state"] == "connected")
+        .await;
+    let plc = &stats["plcs"]["PLC1"];
+    assert!(plc["reconnects"].as_u64().unwrap() >= 1);
+    assert_eq!(plc["writes_failed"], 1);
+    assert!(!plc["last_error"].is_null()); // the last error stays after the reconnect
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_and_status_need_the_stats_token() {
+    let server = Make {
+        server: "grace_s = 0
+stats_token = \"st\"",
+        ..make()
+    }
+    .start(|_| {});
+    let addr = server.handle.addr();
+    let get = |path: &'static str, headers: &'static [(&'static str, &'static str)]| async move {
+        crate::testing::http_text(addr, "GET", path, headers).await
+    };
+    let bearer = &[("Authorization", "Bearer st")];
+    for path in ["/metrics", "/status", "/stats"] {
+        assert_eq!(get(path, &[]).await.0, 401, "{path}");
+        assert_eq!(
+            get(path, &[("Authorization", "Bearer s3cret")]).await.0,
+            401
+        ); // a client token is not it
+        assert_eq!(get(path, bearer).await.0, 200, "{path}");
+    }
+    // a browser gives it in the URL
+    assert_eq!(get("/status?token=nope", &[]).await.0, 401);
+    let (status, headers, _) = get("/status?token=st", &[]).await;
+    assert_eq!(
+        (status, headers["content-type"].as_str()),
+        (200, "text/html; charset=utf-8")
+    );
+    assert_eq!(get("/stats?token=st", &[]).await.0, 200);
+    assert_eq!(get("/metrics?token=st", &[]).await.0, 200);
+    let (_, headers, body) = get("/status", &[]).await;
+    assert!(headers["content-type"].starts_with("text/plain"));
+    assert!(body.contains("/status?token="));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_page_is_one_self_contained_file() {
+    let server = Make {
+        names: &["PLC1", "Line2"],
+        ..make()
+    }
+    .start(|_| {});
+    let (status, headers, page) =
+        crate::testing::http_text(server.handle.addr(), "GET", "/status", &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(page.starts_with("<!doctype html>"));
+    // the PLCs are in the page, so it lays out before the first refresh; it polls /stats
+    assert!(page.contains(r#"const PLCS = ["PLC1","Line2"];"#));
+    assert!(page.contains(r#"fetch("stats""#));
+    let cap = format!("const MAX_TAG_ERRORS = {};", crate::worker::MAX_TAG_ERRORS);
+    assert!(page.contains(&cap));
+    // nothing loaded from elsewhere
+    for external in ["http://", "https://", " src=", "<link", "@import", "url("] {
+        assert!(!page.contains(external), "{external}");
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ test_decorators.py
@@ -1296,7 +1715,7 @@ async fn example_config_in_mock_mode() {
     let addr = handle.addr();
     let shared = Arc::clone(handle.shared());
     let end = Instant::now() + Duration::from_secs(5);
-    while shared.workers["PLC1"].state() != "connected" {
+    while shared.workers["PLC1"].state() != PlcState::Connected {
         assert!(Instant::now() < end, "mock PLC did not connect");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -1384,7 +1803,7 @@ async fn bench() -> (ServerHandle, Arc<crate::mock::MockState>, TempDir) {
     let (factory, states) = crate::mock::factory();
     let handle = ServerHandle::start(config, factory).unwrap();
     let end = Instant::now() + Duration::from_secs(10);
-    while handle.shared().workers["PLC1"].state() != "connected" {
+    while handle.shared().workers["PLC1"].state() != PlcState::Connected {
         assert!(Instant::now() < end, "mock PLC did not connect");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -1486,4 +1905,300 @@ async fn conformance_meta_on_reload() {
     );
     ws.close().await;
     handle.stop().unwrap();
+}
+
+// ------------------------------------------------------------------------------------------------ limits
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_hello_in_time_closes_1008() {
+    let server = Make {
+        server: "grace_s = 0\nhello_timeout_ms = 100",
+        ..make()
+    }
+    .start(|_| {});
+    let mut ws = server.ws().await;
+    assert_eq!(ws.recv().await, Err(Closed::Code(1008)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_client_is_dropped_and_its_subscriptions_released() {
+    let server = Make {
+        server: "grace_s = 0\nidle_timeout_ms = 2000",
+        ..make()
+    }
+    .start(|f| f["PLC1"].lock().set("A", Value::DInt(1)));
+    let worker = server.worker("PLC1");
+    // a client that reads answers the pings
+    let mut live = server.ws().await;
+    live.hello("s3cret").await;
+    let reader = tokio::spawn(async move {
+        loop {
+            live.pings(1).await; // panics once closed
+        }
+    });
+    // one that stops reading (a half-open connection) is dropped, and its subscriptions go
+    let mut silent = server.ws().await;
+    silent.hello("view").await;
+    silent
+        .send(json!({"op": "sub", "id": 1, "tags": ["A"]}))
+        .await;
+    silent.until(is_values).await;
+    wait_for(|| worker.tiers().is_empty()).await;
+    server.wait_get("/stats", |s| s["sessions"] == 1).await;
+    assert!(!reader.is_finished()); // the reading one outlived idle_timeout_ms
+    reader.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_past_max_sessions_get_503() {
+    let server = Make {
+        server: "grace_s = 0\nmax_sessions = 1",
+        ..make()
+    }
+    .start(|_| {});
+    let addr = server.handle.addr();
+    let mut first = server.ws().await;
+    first.hello("view").await;
+    assert_eq!(Ws::try_connect(addr).await.err(), Some(503));
+    first.close().await;
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut ws = loop {
+        match Ws::try_connect(addr).await {
+            Ok(ws) => break ws,
+            Err(503) if Instant::now() < end => tokio::time::sleep(Duration::from_millis(5)).await,
+            Err(status) => panic!("{status}"),
+        }
+    };
+    ws.hello("view").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_half_sent_request_is_closed_after_hello_timeout_ms() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = Make {
+        server: "grace_s = 0\nhello_timeout_ms = 100",
+        ..make()
+    }
+    .start(|_| {});
+    let mut tcp = tokio::net::TcpStream::connect(server.handle.addr())
+        .await
+        .unwrap();
+    tcp.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), tcp.read_to_end(&mut rest)).await;
+    assert!(read.is_ok(), "the connection is still open");
+}
+
+#[test]
+fn a_half_sent_request_does_not_hold_up_the_stop() {
+    use std::io::Write;
+    let server = Make {
+        server: "grace_s = 0\nhello_timeout_ms = 600000",
+        ..make()
+    }
+    .start(|_| {});
+    let mut tcp = std::net::TcpStream::connect(server.handle.addr()).unwrap();
+    tcp.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done_tx.send(server.handle.stop()));
+    let stopped = done_rx.recv_timeout(Duration::from_secs(60));
+    assert_eq!(stopped, Ok(Ok(())));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_and_tag_caps() {
+    let server = Make {
+        server: "grace_s = 0\nmax_subs_per_session = 2\nmax_tags_per_sub = 3",
+        ..make()
+    }
+    .start(|_| {});
+    let mut ws = server.ws().await;
+    ws.hello("view").await;
+    ws.send(json!({"op": "sub", "id": 1, "tags": ["A", "B", "C", "D"]}))
+        .await;
+    assert_eq!(
+        ws.until_op("error").await["error"],
+        "at most 3 tags per subscription"
+    );
+    for id in [1, 2, 1] {
+        ws.send(json!({"op": "sub", "id": id, "tags": ["A", "B", "C"]}))
+            .await;
+        assert_eq!(ws.until(|m| is_ack(m) && m["id"] == id).await["ok"], true);
+    }
+    ws.send(json!({"op": "sub", "id": 3, "tags": ["A"]})).await;
+    let error = ws.until_op("error").await;
+    assert_eq!(
+        (&error["id"], &error["error"]),
+        (&json!(3), &json!("at most 2 subscriptions per connection"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_past_the_size_limit_closes_the_connection() {
+    let server = make().start(|_| {});
+    let mut ws = server.ws().await;
+    ws.hello("view").await;
+    server.wait_get("/stats", |s| s["sessions"] == 1).await;
+    let big = format!("\"{}\"", "x".repeat(crate::server::MAX_MESSAGE_BYTES));
+    let _ = ws.try_send_text(&big).await;
+    server.wait_get("/stats", |s| s["sessions"] == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_flooding_a_busy_tagservice_is_closed_1008() {
+    let server = make().start(|_| {});
+    let worker = server.worker("PLC1");
+    let mut ws = server.ws().await;
+    ws.hello("view").await;
+    let held = worker.hold_lock(); // the tag service stalls at the sub: nothing it is sent is handled
+    ws.send(json!({"op": "sub", "id": 1, "tags": ["A"]})).await;
+    for _ in 0..crate::server::MAX_INFLIGHT + 10 {
+        if !ws.try_send_text(r#"{"op": "unsub", "id": 9}"#).await {
+            break;
+        }
+    }
+    // a PLC status sent before the flood may come first
+    let closed = loop {
+        match ws.recv().await {
+            Ok(m) if m["op"] == "status" => continue,
+            other => break other,
+        }
+    };
+    assert_eq!(closed, Err(Closed::Code(1008)));
+    drop(held);
+    server.wait_get("/stats", |s| s["sessions"] == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_flooding_a_busy_tagservice_with_big_messages_is_closed_1008() {
+    let server = make().start(|_| {});
+    let worker = server.worker("PLC1");
+    let mut ws = server.ws().await;
+    ws.hello("view").await;
+    let held = worker.hold_lock();
+    ws.send(json!({"op": "sub", "id": 1, "tags": ["A"]})).await;
+    // far fewer messages than MAX_INFLIGHT, but more bytes than MAX_INFLIGHT_BYTES
+    let big = format!("\"{}\"", "x".repeat(crate::server::MAX_MESSAGE_BYTES - 10));
+    for _ in 0..crate::server::MAX_INFLIGHT_BYTES / crate::server::MAX_MESSAGE_BYTES + 2 {
+        if !ws.try_send_text(&big).await {
+            break;
+        }
+    }
+    // a PLC status sent before the flood may come first
+    let closed = loop {
+        match ws.recv().await {
+            Ok(m) if m["op"] == "status" => continue,
+            other => break other,
+        }
+    };
+    assert_eq!(closed, Err(Closed::Code(1008)));
+    drop(held);
+    server.wait_get("/stats", |s| s["sessions"] == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_does_not_read_is_dropped_after_send_timeout_ms() {
+    let server = Make {
+        server: "grace_s = 0\nsend_timeout_ms = 200",
+        ..make()
+    }
+    .start(|_| {});
+    let mut ws = server.ws().await;
+    ws.hello("view").await;
+    server.wait_get("/stats", |s| s["sessions"] == 1).await;
+    // each is answered by an error quoting it: far more than the socket buffers hold, never read
+    let big = format!("\"{}\"", "x".repeat(500_000));
+    for _ in 0..100 {
+        if !ws.try_send_text(&big).await {
+            break;
+        }
+    }
+    server.wait_get("/stats", |s| s["sessions"] == 0).await;
+}
+
+// ------------------------------------------------------------------------------------------------ TLS
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tls_serves_wss_and_https() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = Arc::new(TempDir::new());
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    std::fs::write(dir.path().join("cert.pem"), cert.cert.pem()).unwrap();
+    std::fs::write(dir.path().join("key.pem"), cert.key_pair.serialize_pem()).unwrap();
+    let server = Make {
+        server: "grace_s = 0\ntls_cert = \"cert.pem\"\ntls_key = \"key.pem\"",
+        ..make()
+    }
+    .start_in(dir, |_| {});
+    let addr = server.handle.addr();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+    let tls = || async {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        connector.connect(name, tcp).await.unwrap()
+    };
+
+    // wss
+    let (mut ws, _) = tokio_tungstenite::client_async("wss://localhost/ws", tls().await)
+        .await
+        .unwrap();
+    ws.send(Message::text(
+        json!({"op": "hello", "v": 1, "token": "view"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let welcome = loop {
+        if let Some(Ok(Message::Text(text))) = ws.next().await {
+            break serde_json::from_str::<Json>(&text).unwrap();
+        }
+    };
+    assert_eq!(welcome["op"], "welcome");
+
+    // https
+    let mut stream = tls().await;
+    stream
+        .write_all(b"GET /stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap_or_default();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+
+    // plain ws:// gets nothing
+    assert!(
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn a_bad_tls_certificate_stops_the_start() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("cert.pem"), "not a certificate").unwrap();
+    std::fs::write(dir.path().join("key.pem"), "not a key").unwrap();
+    let path = dir.path().join("tagserver.toml");
+    std::fs::write(
+        &path,
+        "[server]\nport = 0\naudit_log = \"\"\npages_file = \"\"\ntls_cert = \"cert.pem\"\ntls_key = \"key.pem\"\n",
+    )
+    .unwrap();
+    let config = load_config(&path).unwrap();
+    let err = ServerHandle::start(config, crate::factory(false))
+        .err()
+        .unwrap();
+    assert!(err.contains("cert.pem"), "{err}");
 }

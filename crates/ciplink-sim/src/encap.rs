@@ -6,6 +6,20 @@ use crate::identity::Identity;
 use crate::logix::Logix;
 use crate::path::{Seg, attribute, class_instance, parse_path, parse_request};
 use crate::slc::Slc;
+use ciplink::codes::command::{
+    LIST_IDENTITY, LIST_INTERFACES, LIST_SERVICES, REGISTER_SESSION, SEND_RR_DATA, SEND_UNIT_DATA,
+    UNREGISTER_SESSION,
+};
+use ciplink::codes::encap_status::{
+    BAD_DATA, INVALID_COMMAND, INVALID_LENGTH, INVALID_SESSION, UNSUPPORTED_VERSION,
+};
+use ciplink::codes::extended_status::{CONNECTION_IN_USE, CONNECTION_NOT_FOUND};
+use ciplink::codes::general_status::{
+    CONNECTION_FAILURE, NOT_ENOUGH_DATA, PATH_DESTINATION_UNKNOWN, PATH_SEGMENT_ERROR,
+    SERVICE_NOT_SUPPORTED, TOO_MUCH_DATA,
+};
+use ciplink::codes::item::{CONNECTED_ADDRESS, CONNECTED_DATA, NULL_ADDRESS, UNCONNECTED_DATA};
+use ciplink::codes::service::{FORWARD_CLOSE, FORWARD_OPEN, LARGE_FORWARD_OPEN, UNCONNECTED_SEND};
 use std::time::Duration;
 
 /// Reply size limit of unconnected (UCMM) messages.
@@ -14,21 +28,6 @@ const HEADER: usize = 24;
 /// The most bytes of a connected reply message that fit an encapsulation frame, whose length is 16 bits: the
 /// common packet format around it (header 8, address item 8, data item header 4) and the sequence count 2.
 const MAX_CONNECTED_REPLY: usize = u16::MAX as usize - 22;
-
-const LIST_SERVICES: u16 = 0x0004;
-const LIST_IDENTITY: u16 = 0x0063;
-const LIST_INTERFACES: u16 = 0x0064;
-const REGISTER_SESSION: u16 = 0x0065;
-const UNREGISTER_SESSION: u16 = 0x0066;
-const SEND_RR_DATA: u16 = 0x006F;
-const SEND_UNIT_DATA: u16 = 0x0070;
-
-/// Encapsulation status: invalid or unsupported command, bad data, invalid session, invalid length, version.
-const INVALID_COMMAND: u32 = 0x01;
-const BAD_DATA: u32 = 0x03;
-const INVALID_SESSION: u32 = 0x64;
-const INVALID_LENGTH: u32 = 0x65;
-const UNSUPPORTED_VERSION: u32 = 0x69;
 
 pub(crate) enum Device {
     Logix(Box<Logix>),
@@ -342,7 +341,7 @@ impl Inner {
                 item.extend(0x0120u16.to_le_bytes()); // supports CIP over TCP and UDP class 0/1
                 item.extend(b"Communications\0\0");
                 let mut out = 1u16.to_le_bytes().to_vec();
-                out.extend(0x0100u16.to_le_bytes());
+                out.extend(ciplink::codes::item::LIST_SERVICES.to_le_bytes());
                 out.extend((item.len() as u16).to_le_bytes());
                 out.extend(item);
                 answer(0, &out)
@@ -377,15 +376,15 @@ impl Inner {
                 };
                 let body = if command == SEND_RR_DATA {
                     match items.as_slice() {
-                        [(0x0000, []), (0x00B2, message)] => {
+                        [(NULL_ADDRESS, []), (UNCONNECTED_DATA, message)] => {
                             let out = self.unconnected(session, message);
-                            cpf(&[(0x0000, &[]), (0x00B2, &out)])
+                            cpf(&[(NULL_ADDRESS, &[]), (UNCONNECTED_DATA, &out)])
                         }
                         _ => return answer(BAD_DATA, &[]),
                     }
                 } else {
                     match items.as_slice() {
-                        [(0x00A1, id), (0x00B1, message)]
+                        [(CONNECTED_ADDRESS, id), (CONNECTED_DATA, message)]
                             if id.len() == 4 && message.len() >= 2 =>
                         {
                             let o_t = u32::from_le_bytes([id[0], id[1], id[2], id[3]]);
@@ -393,7 +392,10 @@ impl Inner {
                             let (t_o, out) = self.connected(session, o_t, sequence, &message[2..]);
                             let mut data = message[..2].to_vec(); // the sequence count is echoed
                             data.extend(out);
-                            cpf(&[(0x00A1, &t_o.to_le_bytes()), (0x00B1, &data)])
+                            cpf(&[
+                                (CONNECTED_ADDRESS, &t_o.to_le_bytes()),
+                                (CONNECTED_DATA, &data),
+                            ])
                         }
                         _ => return answer(BAD_DATA, &[]),
                     }
@@ -413,7 +415,10 @@ impl Inner {
     ) -> (u32, Vec<u8>) {
         let service = message.first().copied().unwrap_or(0);
         let Some(c) = session.connections.iter_mut().find(|c| c.o_t == o_t) else {
-            return (0, reply(service, 0x01, &[0x0107], &[]));
+            return (
+                0,
+                reply(service, CONNECTION_FAILURE, &[CONNECTION_NOT_FOUND], &[]),
+            );
         };
         if let Some((last, out)) = &c.last
             && *last == sequence
@@ -422,7 +427,7 @@ impl Inner {
         }
         let out = if message.len() + 2 > c.request_size {
             // a request bigger than the connection is refused, as a driver that packs too much would be
-            reply(service, 0x15, &[], &[])
+            reply(service, TOO_MUCH_DATA, &[], &[])
         } else {
             self.device.message_on(
                 o_t,
@@ -438,7 +443,7 @@ impl Inner {
     fn unconnected(&mut self, session: &mut Session, message: &[u8]) -> Vec<u8> {
         let service = message.first().copied().unwrap_or(0);
         let Some(request) = parse_request(message) else {
-            return reply(service, 0x04, &[], &[]);
+            return reply(service, PATH_SEGMENT_ERROR, &[], &[]);
         };
         if class_instance(&request.path) != Some((0x06, 1)) {
             return self.device.unconnected_message(message, &self.faults);
@@ -447,10 +452,12 @@ impl Inner {
             return reply(service, general, &extended, &[]);
         }
         let result = match service {
-            0x54 | 0x5B => self.forward_open(session, service == 0x5B, request.data),
-            0x4E => self.forward_close(session, request.data),
-            0x52 => return self.unconnected_send(request.data),
-            _ => Err((0x08, Vec::new())),
+            FORWARD_OPEN | LARGE_FORWARD_OPEN => {
+                self.forward_open(session, service == LARGE_FORWARD_OPEN, request.data)
+            }
+            FORWARD_CLOSE => self.forward_close(session, request.data),
+            UNCONNECTED_SEND => return self.unconnected_send(request.data),
+            _ => Err((SERVICE_NOT_SUPPORTED, Vec::new())),
         };
         match result {
             Ok(data) => reply(service, 0, &[], &data),
@@ -460,15 +467,15 @@ impl Inner {
 
     /// A route to this device: none, or the backplane port and its slot, then the Message Router.
     fn check_route(&self, path: &[u8]) -> Result<(), (u8, Vec<u16>)> {
-        let segments = parse_path(path).ok_or((0x01, vec![0x0315]))?;
+        let segments = parse_path(path).ok_or((CONNECTION_FAILURE, vec![0x0315]))?;
         let ports = match segments.as_slice() {
             [ports @ .., Seg::Class(0x02), Seg::Instance(1)] => ports,
-            _ => return Err((0x01, vec![0x0315])),
+            _ => return Err((CONNECTION_FAILURE, vec![0x0315])),
         };
         match ports {
             [] => Ok(()),
             [Seg::Port { port: 1, link }] if link.as_slice() == [self.device.slot()] => Ok(()),
-            _ => Err((0x01, vec![0x0312])),
+            _ => Err((CONNECTION_FAILURE, vec![0x0312])),
         }
     }
 
@@ -479,9 +486,9 @@ impl Inner {
         data: &[u8],
     ) -> Result<Vec<u8>, (u8, Vec<u16>)> {
         if large && !self.device.large_forward_open() {
-            return Err((0x08, Vec::new()));
+            return Err((SERVICE_NOT_SUPPORTED, Vec::new()));
         }
-        let short = || (0x13, Vec::new());
+        let short = || (NOT_ENOUGH_DATA, Vec::new());
         let params = if large { 4 } else { 2 };
         let t_o = u32_at(data, 6).ok_or_else(short)?;
         let serial = u16_at(data, 10).ok_or_else(short)?;
@@ -505,13 +512,13 @@ impl Inner {
             .ok_or_else(short)?;
         let max = self.device.max_connection_size();
         if o_t_size > max || t_o_size > max {
-            return Err((0x01, vec![0x0109, max as u16]));
+            return Err((CONNECTION_FAILURE, vec![0x0109, max as u16]));
         }
         self.check_route(path)?;
         if session.connections.iter().any(|c| {
             (c.serial, c.vendor, c.originator_serial) == (serial, vendor, originator_serial)
         }) {
-            return Err((0x01, vec![0x0100]));
+            return Err((CONNECTION_FAILURE, vec![CONNECTION_IN_USE]));
         }
         let o_t = self.next_connection;
         self.next_connection = self.next_connection.wrapping_add(1);
@@ -542,7 +549,7 @@ impl Inner {
         session: &mut Session,
         data: &[u8],
     ) -> Result<Vec<u8>, (u8, Vec<u16>)> {
-        let short = || (0x13, Vec::new());
+        let short = || (NOT_ENOUGH_DATA, Vec::new());
         let serial = u16_at(data, 2).ok_or_else(short)?;
         let vendor = u16_at(data, 4).ok_or_else(short)?;
         let originator_serial = u32_at(data, 6).ok_or_else(short)?;
@@ -555,7 +562,7 @@ impl Inner {
             .position(|c| {
                 (c.serial, c.vendor, c.originator_serial) == (serial, vendor, originator_serial)
             })
-            .ok_or((0x01, vec![0x0107]))?;
+            .ok_or((CONNECTION_FAILURE, vec![CONNECTION_NOT_FOUND]))?;
         session.connections.remove(index);
         let mut out = Vec::with_capacity(10);
         out.extend(serial.to_le_bytes());
@@ -567,19 +574,19 @@ impl Inner {
 
     /// Unconnected Send: the embedded message is answered by the device in the slot its route names.
     fn unconnected_send(&mut self, data: &[u8]) -> Vec<u8> {
-        let fail = |general, extended: &[u16]| reply(0x52, general, extended, &[]);
+        let fail = |general, extended: &[u16]| reply(UNCONNECTED_SEND, general, extended, &[]);
         let Some(size) = u16_at(data, 2).map(usize::from) else {
-            return fail(0x13, &[]);
+            return fail(NOT_ENOUGH_DATA, &[]);
         };
         let Some(message) = data.get(4..4 + size) else {
-            return fail(0x13, &[]);
+            return fail(NOT_ENOUGH_DATA, &[]);
         };
         let route_at = 4 + size + size % 2;
         let Some(words) = data.get(route_at).map(|w| usize::from(*w)) else {
-            return fail(0x13, &[]);
+            return fail(NOT_ENOUGH_DATA, &[]);
         };
         let Some(route) = data.get(route_at + 2..route_at + 2 + 2 * words) else {
-            return fail(0x13, &[]);
+            return fail(NOT_ENOUGH_DATA, &[]);
         };
         let identity = match parse_path(route).as_deref() {
             Some([Seg::Port { port: 1, link }]) if link.len() == 1 => {
@@ -588,21 +595,21 @@ impl Inner {
                 }
                 match self.device.module(link[0]) {
                     Some(identity) => identity,
-                    None => return fail(0x01, &[0x0312]),
+                    None => return fail(CONNECTION_FAILURE, &[0x0312]),
                 }
             }
             // a device on the EtherNet/IP network; at any other address the bridge's request times out
             Some([Seg::Port { port: 2, link }]) => match self.device.network_device(link) {
                 Some(identity) => identity,
-                None => return fail(0x01, &[0x0204]),
+                None => return fail(CONNECTION_FAILURE, &[0x0204]),
             },
-            _ => return fail(0x01, &[0x0312]),
+            _ => return fail(CONNECTION_FAILURE, &[0x0312]),
         };
         let service = message.first().copied().unwrap_or(0);
         match parse_request(message).map(|r| (class_instance(&r.path), r.service)) {
             Some((Some((0x01, 1)), 0x01)) => reply(service, 0, &[], &identity.attributes_all()),
-            Some((Some((0x01, 1)), _)) => reply(service, 0x08, &[], &[]),
-            _ => reply(service, 0x05, &[], &[]),
+            Some((Some((0x01, 1)), _)) => reply(service, SERVICE_NOT_SUPPORTED, &[], &[]),
+            _ => reply(service, PATH_DESTINATION_UNKNOWN, &[], &[]),
         }
     }
 }

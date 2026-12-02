@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use ciplink::cip::{CipDriver, CipOptions};
+use ciplink::prelude::*;
 use ciplink_sim::{IdentityConfig, LogixConfig, ModuleConfig, NetworkDeviceConfig, Simulator};
 
 fn identity(product_name: &str) -> IdentityConfig {

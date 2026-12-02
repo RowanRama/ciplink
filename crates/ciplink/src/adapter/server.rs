@@ -3,13 +3,27 @@
 
 use super::objects::{self, Ctx};
 use super::state::{Origin, State};
-use super::wire::{
-    self, CONNECTED_ADDRESS, CONNECTED_DATA, ForwardOpen, HEADER, NULL_ADDRESS, SOCKADDR_T_O, Seg,
-    Triad, UNCONNECTED_DATA, reply, u16_at,
-};
+use super::wire::{self, ForwardOpen, HEADER, Seg, Triad, reply, u16_at};
 use super::{AdapterConfig, Event};
+use crate::CommKind;
+use crate::codes::command::{
+    LIST_IDENTITY, LIST_INTERFACES, LIST_SERVICES, NOP, REGISTER_SESSION, SEND_RR_DATA,
+    SEND_UNIT_DATA, UNREGISTER_SESSION,
+};
+use crate::codes::encap_status::{
+    BAD_DATA, INVALID_COMMAND, INVALID_LENGTH, INVALID_SESSION, UNSUPPORTED_VERSION,
+};
+use crate::codes::extended_status::{CONNECTION_IN_USE, CONNECTION_NOT_FOUND};
+use crate::codes::general_status::{
+    CONNECTION_FAILURE, NOT_ENOUGH_DATA, PATH_SEGMENT_ERROR, REPLY_DATA_TOO_LARGE,
+    SERVICE_NOT_SUPPORTED, TOO_MUCH_DATA,
+};
+use crate::codes::item::{
+    CONNECTED_ADDRESS, CONNECTED_DATA, NULL_ADDRESS, SOCKADDR_T_O, UNCONNECTED_DATA,
+};
+use crate::codes::service::{FORWARD_CLOSE, FORWARD_OPEN, LARGE_FORWARD_OPEN, UNCONNECTED_SEND};
 use crate::{Error, Result};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket,
 };
@@ -17,22 +31,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-
-const NOP: u16 = 0x0000;
-const LIST_SERVICES: u16 = 0x0004;
-const LIST_IDENTITY: u16 = 0x0063;
-const LIST_INTERFACES: u16 = 0x0064;
-const REGISTER_SESSION: u16 = 0x0065;
-const UNREGISTER_SESSION: u16 = 0x0066;
-const SEND_RR_DATA: u16 = 0x006F;
-const SEND_UNIT_DATA: u16 = 0x0070;
-
-/// Encapsulation status: invalid command, bad data, invalid session, invalid length, unsupported version.
-const INVALID_COMMAND: u32 = 0x01;
-const BAD_DATA: u32 = 0x03;
-const INVALID_SESSION: u32 = 0x64;
-const INVALID_LENGTH: u32 = 0x65;
-const UNSUPPORTED_VERSION: u32 = 0x69;
 
 /// How often blocked threads look at the stop flag.
 const POLL: Duration = Duration::from_millis(100);
@@ -53,6 +51,10 @@ pub(crate) struct Shared {
     next_session: AtomicU32,
     io: UdpSocket,
     bind: Ipv4Addr,
+    /// Most TCP sessions at once (`AdapterConfig::max_sessions`).
+    max_sessions: usize,
+    /// Closes a TCP session idle this long (`AdapterConfig::idle_timeout`).
+    idle_timeout: Option<Duration>,
     pub addr: SocketAddr,
     pub io_addr: SocketAddr,
 }
@@ -137,7 +139,10 @@ fn io_error(what: &str, addr: impl std::fmt::Display, err: std::io::Error) -> Er
     } else {
         ""
     };
-    Error::comm(format!("cannot {what} {addr}: {err}{hint}"))
+    Error::comm(
+        CommKind::Connect,
+        format!("cannot {what} {addr}: {err}{hint}"),
+    )
 }
 
 /// The TCP listener and the UDP ListIdentity socket, on the same port. Port 0 tries random ports of the dynamic
@@ -157,13 +162,14 @@ fn bind_explicit(bind: Ipv4Addr, port: u16) -> Result<(TcpListener, UdpSocket)> 
     let mut last = None;
     for _ in 0..64 {
         let mut random = [0u8; 2];
-        getrandom::fill(&mut random).map_err(|e| Error::comm(format!("no random numbers: {e}")))?;
+        getrandom::fill(&mut random)
+            .map_err(|e| Error::comm(CommKind::Internal, format!("no random numbers: {e}")))?;
         match both(49152 + u16::from_le_bytes(random) % 16384) {
             Ok(sockets) => return Ok(sockets),
             Err(e) => last = Some(e),
         }
     }
-    Err(last.unwrap_or_else(|| Error::comm("no free port")))
+    Err(last.unwrap_or_else(|| Error::comm(CommKind::Connect, "no free port")))
 }
 
 /// Binds the sockets and starts the threads.
@@ -184,8 +190,14 @@ pub(crate) fn start(config: AdapterConfig) -> Result<(Arc<Shared>, Threads)> {
             .map_err(|e| io_error("set a timeout on", bind, e))?;
     }
     let mut seed = [0u8; 4];
-    getrandom::fill(&mut seed).map_err(|e| Error::comm(format!("no random numbers: {e}")))?;
+    getrandom::fill(&mut seed)
+        .map_err(|e| Error::comm(CommKind::Internal, format!("no random numbers: {e}")))?;
     let seed = u32::from_le_bytes(seed);
+    // zero means never, as in the bindings (a zero read timeout is refused by the OS API)
+    let (max_sessions, idle_timeout) = (
+        config.max_sessions,
+        config.idle_timeout.filter(|d| !d.is_zero()),
+    );
     let shared = Arc::new(Shared {
         state: Mutex::new(State::new(config, seed)),
         events: Condvar::new(),
@@ -196,6 +208,8 @@ pub(crate) fn start(config: AdapterConfig) -> Result<(Arc<Shared>, Threads)> {
         next_session: AtomicU32::new(seed.rotate_left(16) | 1),
         io,
         bind,
+        max_sessions,
+        idle_timeout,
         addr,
         io_addr,
     });
@@ -203,7 +217,7 @@ pub(crate) fn start(config: AdapterConfig) -> Result<(Arc<Shared>, Threads)> {
         std::thread::Builder::new()
             .name(format!("ciplink-adapter-{name}"))
             .spawn(f)
-            .map_err(|e| Error::comm(format!("cannot start a thread: {e}")))
+            .map_err(|e| Error::comm(CommKind::Internal, format!("cannot start a thread: {e}")))
     };
     let mut handles = Vec::with_capacity(4);
     let s = Arc::clone(&shared);
@@ -282,6 +296,21 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
             break;
         }
         let Ok(stream) = stream else { continue };
+        let open = shared
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        if open >= shared.max_sessions {
+            log::warn!(
+                "adapter: {open} TCP sessions open, the most allowed: closing the connection from {}",
+                stream
+                    .peer_addr()
+                    .map_or_else(|_| "?".into(), |a| a.to_string())
+            );
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        }
         let id = shared.next_stream.fetch_add(1, Ordering::Relaxed);
         if let Ok(copy) = stream.try_clone() {
             shared
@@ -316,6 +345,9 @@ struct Class3 {
     reply_size: usize,
     /// The sequence count and reply of the last request: a repeat is answered again without executing it.
     last: Option<(u16, Vec<u8>)>,
+    /// The connection timeout (O->T RPI times the multiplier) and when its last request came.
+    timeout: Duration,
+    seen: Instant,
 }
 
 /// One TCP client.
@@ -334,6 +366,13 @@ enum Outcome {
 
 fn serve(shared: &Shared, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
+    // a client that sends nothing for this long is dropped, unless it has a class 3 connection that has not
+    // timed out; one that stops reading its replies for that long too
+    if stream.set_read_timeout(shared.idle_timeout).is_err()
+        || stream.set_write_timeout(shared.idle_timeout).is_err()
+    {
+        return;
+    }
     let (Ok(peer), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else {
         return;
     };
@@ -346,7 +385,22 @@ fn serve(shared: &Shared, mut stream: TcpStream) {
     };
     let mut header = [0u8; HEADER];
     loop {
-        if stream.read_exact(&mut header).is_err() {
+        // the first byte waits as long as the session may stay idle, the rest of the frame follows it
+        match stream.read(&mut header[..1]) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                // idle: kept while a class 3 connection has not timed out
+                session.class3.retain(|c| c.seen.elapsed() <= c.timeout);
+                if session.class3.is_empty() {
+                    return;
+                }
+                continue;
+            }
+            Err(_) => return,
+        }
+        if stream.read_exact(&mut header[1..]).is_err() {
             return;
         }
         let mut frame = header.to_vec();
@@ -459,7 +513,7 @@ fn list_services() -> Vec<u8> {
     let mut item = 1u16.to_le_bytes().to_vec(); // version
     item.extend(0x0120u16.to_le_bytes()); // CIP over TCP, and class 0/1 over UDP
     item.extend(b"Communications\0\0");
-    wire::encode_items(&[(0x0100, &item)])
+    wire::encode_items(&[(crate::codes::item::LIST_SERVICES, &item)])
 }
 
 fn connected(
@@ -471,19 +525,23 @@ fn connected(
 ) -> (u32, Vec<u8>) {
     let service = message.first().copied().unwrap_or(0);
     let Some(c) = session.class3.iter_mut().find(|c| c.o_t == o_t) else {
-        return (0, reply(service, 0x01, &[0x0107], &[]));
+        return (
+            0,
+            reply(service, CONNECTION_FAILURE, &[CONNECTION_NOT_FOUND], &[]),
+        );
     };
+    c.seen = Instant::now();
     if let Some((last, out)) = &c.last
         && *last == sequence
     {
         return (c.t_o, out.clone());
     }
     let out = if message.len() + 2 > c.request_size {
-        reply(service, 0x15, &[], &[]) // too much data
+        reply(service, TOO_MUCH_DATA, &[], &[])
     } else {
         let mut out = shared.update(|s| objects::message(s, &mut session.ctx, message));
         if out.len() + 2 > c.reply_size {
-            out = reply(service, 0x11, &[], &[]); // reply data too large
+            out = reply(service, REPLY_DATA_TOO_LARGE, &[], &[]);
         }
         out
     };
@@ -500,7 +558,7 @@ fn unconnected(
 ) -> (Vec<u8>, Option<SocketAddrV4>) {
     let service = message.first().copied().unwrap_or(0);
     let Some(request) = wire::parse_request(message) else {
-        return (reply(service, 0x04, &[], &[]), None);
+        return (reply(service, PATH_SEGMENT_ERROR, &[], &[]), None);
     };
     if !objects::is_connection_manager(&request.path) {
         return (
@@ -509,14 +567,16 @@ fn unconnected(
         );
     }
     match service {
-        0x54 | 0x5B => forward_open(shared, session, service, request.data, t_o_sockaddr),
-        0x4E => (forward_close(shared, session, request.data), None),
+        FORWARD_OPEN | LARGE_FORWARD_OPEN => {
+            forward_open(shared, session, service, request.data, t_o_sockaddr)
+        }
+        FORWARD_CLOSE => (forward_close(shared, session, request.data), None),
         // Unconnected Send: this device answers the embedded message, whatever route it names
-        0x52 => match embedded(request.data) {
+        UNCONNECTED_SEND => match embedded(request.data) {
             Some(inner) => unconnected(shared, session, inner, t_o_sockaddr),
-            None => (reply(service, 0x13, &[], &[]), None),
+            None => (reply(service, NOT_ENOUGH_DATA, &[], &[]), None),
         },
-        _ => (reply(service, 0x08, &[], &[]), None),
+        _ => (reply(service, SERVICE_NOT_SUPPORTED, &[], &[]), None),
     }
 }
 
@@ -533,8 +593,8 @@ fn forward_open(
     data: &[u8],
     t_o_sockaddr: Option<SocketAddrV4>,
 ) -> (Vec<u8>, Option<SocketAddrV4>) {
-    let Some(fo) = ForwardOpen::decode(data, service == 0x5B) else {
-        return (reply(service, 0x13, &[], &[]), None);
+    let Some(fo) = ForwardOpen::decode(data, service == LARGE_FORWARD_OPEN) else {
+        return (reply(service, NOT_ENOUGH_DATA, &[], &[]), None);
     };
     if fo.transport & 0x0F == 3 {
         return (open_class3(session, service, &fo), None);
@@ -569,12 +629,12 @@ fn open_class3(session: &mut Session, service: u8, fo: &ForwardOpen) -> Vec<u8> 
         wire::parse_path(&fo.path).as_deref(),
         Some([Seg::Class(2), Seg::Instance(1)] | [Seg::Key(_), Seg::Class(2), Seg::Instance(1)])
     );
-    let refuse = |extended: &[u16]| reply(service, 0x01, extended, &fo.refusal());
+    let refuse = |extended: &[u16]| reply(service, CONNECTION_FAILURE, extended, &fo.refusal());
     if !to_router {
         return refuse(&[0x0117]);
     }
     if session.class3.iter().any(|c| c.triad == fo.triad()) {
-        return refuse(&[0x0100]);
+        return refuse(&[CONNECTION_IN_USE]);
     }
     let o_t = session.handle ^ (session.class3.len() as u32 + 1).rotate_left(24);
     session.class3.push(Class3 {
@@ -584,6 +644,8 @@ fn open_class3(session: &mut Session, service: u8, fo: &ForwardOpen) -> Vec<u8> 
         request_size: fo.o_t.size,
         reply_size: fo.t_o.size,
         last: None,
+        timeout: Duration::from_micros(fo.timeout_us()),
+        seen: Instant::now(),
     });
     reply(
         service,
@@ -595,7 +657,7 @@ fn open_class3(session: &mut Session, service: u8, fo: &ForwardOpen) -> Vec<u8> 
 
 fn forward_close(shared: &Shared, session: &mut Session, data: &[u8]) -> Vec<u8> {
     let Some((triad, _)) = wire::decode_forward_close(data) else {
-        return reply(0x4E, 0x13, &[], &[]);
+        return reply(FORWARD_CLOSE, NOT_ENOUGH_DATA, &[], &[]);
     };
     let closed = match session.class3.iter().position(|c| c.triad == triad) {
         Some(index) => {
@@ -605,9 +667,14 @@ fn forward_close(shared: &Shared, session: &mut Session, data: &[u8]) -> Vec<u8>
         None => shared.update(|s| s.close(triad)),
     };
     if closed {
-        reply(0x4E, 0, &[], &wire::forward_close_reply(triad))
+        reply(FORWARD_CLOSE, 0, &[], &wire::forward_close_reply(triad))
     } else {
-        reply(0x4E, 0x01, &[0x0107], &wire::forward_close_reply(triad))
+        reply(
+            FORWARD_CLOSE,
+            CONNECTION_FAILURE,
+            &[CONNECTION_NOT_FOUND],
+            &wire::forward_close_reply(triad),
+        )
     }
 }
 

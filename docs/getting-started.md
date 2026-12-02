@@ -7,6 +7,16 @@
 | Logix | ControlLogix, CompactLogix, GuardLogix, Micro800 | `LogixDriver` | `logix::driver::LogixDriver` | `LogixDriver` | `ciplink::Logix` | `ciplink_logix_new` |
 | SLC | SLC 500, MicroLogix | `SLCDriver` | `slc::driver::SlcDriver` | `SlcDriver` | `ciplink::Slc` | `ciplink_slc_new` |
 | CIP | any EtherNet/IP device: generic messages, identity, browsing | `CIPDriver` | `cip::CipDriver` | `CipDriver` | `ciplink::Cip` | `ciplink_cip_new` |
+| [Modbus](modbus.md) | Modbus TCP, RTU and RTU over TCP | `ModbusDriver` | `modbus::ModbusDriver` | `ModbusDriver` | `ciplink::Modbus` | `ciplink_modbus_new` |
+| [S7comm-plus](s7plus.md) | Siemens S7-1500, S7-1200 (symbolic, over TLS) | `S7PlusDriver` | `s7plus::S7PlusDriver` | `S7PlusDriver` | `ciplink::S7Plus` | `ciplink_s7plus_new` |
+| [S7](s7.md) | Siemens S7-300, S7-400, and S7-1200 / S7-1500 with PUT/GET (classic S7comm) | `S7Driver` | `s7::S7Driver` | `S7Driver` | `ciplink::S7` | `ciplink_s7_new` |
+| [OPC UA](opcua-client.md) | any OPC UA server | `OpcUaDriver` | `opcua::OpcUaDriver` (feature `opcua`) | `OpcUaDriver` | `ciplink::OpcUa` | `ciplink_opcua_new` |
+
+Java and Node.js use the C# class names (`LogixDriver`, `SlcDriver`, `CipDriver`, `ModbusDriver`, ...), and Go
+has `NewLogix`, `NewSLC`, `NewCIP`, `NewModbus`, `NewS7Plus`, `NewS7` and `NewOPCUA`: see [Go](go.md),
+[Java](java.md) and [Node.js](node.md).
+
+Which models and firmware have been run on real devices is on [Hardware compatibility](hardware.md).
 
 Each driver holds one connection to one device. Create more drivers for more connections.
 
@@ -37,6 +47,7 @@ done; every binding also closes it when the driver is released.
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::logix::driver::{LogixDriver, LogixOptions};
 
     let plc = LogixDriver::new("192.0.2.10", LogixOptions::default())?;
@@ -65,6 +76,19 @@ done; every binding also closes it when the driver is released.
     plc.open();
     std::cout << plc.get_plc_name() << "\n";
     ```
+
+=== "Java"
+
+    ```java
+    import io.github.rowanrama.ciplink.*;
+
+    try (LogixDriver plc = new LogixDriver("192.0.2.10")) {   // close() frees it
+        plc.open();
+        System.out.println(plc.getPlcName());
+    }
+    ```
+
+    See [Java](java.md) for the rest of the Java API.
 
 === "C"
 
@@ -110,7 +134,7 @@ The path names the device, the same way Logix shows a route.
 
 | Option | Default | What it does |
 |---|---|---|
-| `socket_timeout` | 5 s | timeout of connecting, sends and receives; none blocks forever |
+| `socket_timeout` | 5 s | timeout of connecting, of each send and of each reply in all ([Socket timeout](sessions.md#socket-timeout)); none blocks forever |
 | `connection_size` | 4000 (500 for SLC) | largest connected message; above 511 bytes uses a Large Forward Open, with a fallback to 500 if the module refuses it |
 | `init_tags` (Logix) | true | upload the tag list on open |
 | `init_program_tags` (Logix) | true | include program-scoped tags in that upload |
@@ -206,6 +230,7 @@ raise an exception (Python, C#, C++), return `Err` (Rust) or return a status cod
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::ErrorKind;
 
     for tag in plc.read(&["Counter", "NoSuchTag"])? {
@@ -248,7 +273,8 @@ raise an exception (Python, C#, C++), return `Err` (Rust) or return a status cod
 
     ```c
     /* results are JSON: [{"tag": str, "value": ..., "type": str|null,
-       "error": null | {"message": str, "kind": str, "status": int|null, "ext": int|null}}, ...] */
+       "error": null | {"message": str, "kind": str, "status": int|null, "ext": int|null,
+                        "comm": str|null}}, ...] */
     const char *tags[] = {"Counter", "NoSuchTag"};
     char *json = NULL;
     if (ciplink_read(plc, tags, 2, &json) == CIPLINK_STATUS_OK) {

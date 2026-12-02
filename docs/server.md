@@ -25,7 +25,7 @@ ciplink-server service install --config C:\TagServer\tagserver.toml   # Windows:
 
 It also runs inside a program, on threads of its own, until it is stopped. `host` and `port` override the config
 file's (port 0 picks a free port); stopping it releases pressed momentary buttons, closes the PLC connections and
-flushes the audit log.
+flushes the audit log. HTTP requests still in progress get 5 s to finish; then their connections are dropped.
 
 === "Python"
 
@@ -92,6 +92,9 @@ flushes the audit log.
     }
     ```
 
+An embedded server reports only its WebSocket address (`address`); with an `[opcua]` table give it a fixed
+`port` rather than 0, so OPC UA clients know where to connect.
+
 Web apps connect with the [`@ciplink/react`](https://www.npmjs.com/package/@ciplink/react) client. The rest of this
 page is the config and protocol reference.
 
@@ -109,6 +112,17 @@ pages_file = "pages.json" # what each page showed, learned from the clients ("" 
 planner = true          # read structs whole when that saves reads (false to troubleshoot)
 whole_max_bytes = 1500  # largest struct the planner reads whole
 momentary_timeout_ms = 1000 # a pressed momentary tag with no hold this long is released
+# limits (the defaults shown); see Limits
+hello_timeout_ms = 10000      # a WebSocket that sends no hello this long is closed
+idle_timeout_ms = 60000       # a WebSocket not heard from this long (pings unanswered) is closed
+send_timeout_ms = 10000       # a WebSocket that does not take a message this long is closed
+max_sessions = 100            # WebSockets open at once
+max_subs_per_session = 100    # subscriptions per WebSocket
+max_tags_per_sub = 10000      # tags per subscription
+max_writes_per_session = 32   # writes of one WebSocket waiting for the PLC
+# tls_cert = "server.pem"     # optional: serve HTTPS and wss:// (see TLS)
+# tls_key = "server-key.pem"
+# stats_token = "change-me-3"  # optional: /stats, /metrics and /status need it (see HTTP)
 
 [plc.PLC1]
 path = "192.168.1.10"                # a ciplink/pycomm3 path, e.g. "10.0.0.5/1/3"
@@ -116,7 +130,7 @@ tag_cache_file = "cache/PLC1.json"   # optional: fast restarts
 mock_tags = "PLC1_tags.json"         # optional: used only with --mock
 
 [plc.Line2]                          # a Siemens S7-1500 / S7-1200 (S7comm-plus over TLS)
-protocol = "s7plus"                  # "logix" (default), "modbus" or "s7plus"
+protocol = "s7plus"                  # "logix" (default), "modbus", "s7plus" or "s7"
 path = "192.168.1.20"
 tls_fingerprint = "AB:CD:EF:..."     # optional: require this PLC certificate (SHA-256)
 
@@ -139,7 +153,7 @@ file, the CSV that names the device's registers (see [Modbus TCP and RTU](modbus
 
 ```toml
 [plc.Skid]
-protocol = "modbus"                  # "logix" (the default), "modbus" or "s7plus"
+protocol = "modbus"                  # "logix" (the default), "modbus", "s7plus" or "s7"
 path = "tcp://10.0.0.9?unit=1"       # or "rtu://COM3?baud=19200&parity=E", "rtu+tcp://10.0.0.20:4001"
 map_file = "maps/skid.csv"           # required for Modbus
 [plc.Skid.modbus]                    # optional driver options
@@ -159,8 +173,40 @@ the usual checks (a rule must say `writable = true`), and a row with `writable =
 driver (`access`); a bit of a holding register (`Horn`, `Status.5`) is written with FC22. `dump-tags` works
 for Modbus PLCs too (it writes the map's tags).
 
+**Classic S7 CPUs** (S7-300 / S7-400, or S7-1200 / S7-1500 with PUT/GET; see
+[Siemens S7 (classic S7comm)](s7.md)) take `protocol = "s7"`. They have no symbol table, so `[plc.X.s7.tags]`
+names their addresses:
+
+```toml
+[plc.Press]
+protocol = "s7"
+path = "192.0.2.30"
+[plc.Press.s7]                       # optional driver options
+rack = 0
+slot = 2                             # an S7-300 (1 on an S7-1200 / S7-1500)
+# connection_type, remote_tsap, local_tsap, pdu_size, max_items and socket_timeout as the driver's;
+# keep_alive in seconds, 0 for none (30)
+[plc.Press.s7.tags]                  # name = address
+Speed = "DB1.DBD0:REAL"
+Recipe = "DB2.DBB0:STRING[20]"
+Running = "Q0.0"
+```
+
+The server serves the named tags (`Press/Speed`) with their types; other names are read as addresses
+(`Press/MW10`) but are not in the tag list. An element of a named array is its name and an index from 0
+(`Press/Counts[2]` for `Counts = "DB1.DBW0:INT{3}"`). The read planner is not used for it.
+
 An `s7plus` PLC serves its data blocks and I/Q/M tags by their TIA names (`Line2/Line1.Conveyor.Speed`);
-tags have no descriptions, and the read planner is not used for it (reads are batched by the PLC's item limit).
+a data block's comment is the description of the data block's own name only (quoted or in any case; members
+have none, and a whole data block is not readable, so a client sees the comment only when it subscribes to that
+name), and the read planner is not used for it (reads
+are batched by the PLC's item limit).
+
+The config is checked at startup, and a mistake stops the server with a message naming it: an unknown key in
+`[server]`, `[plc.X]`, `[token.X]`, `[opcua]` or `[mqtt]`, or an unknown top-level table such as `[plcs.X]` (a typo would otherwise be
+silently ignored), an empty token secret, two tokens with the same secret, a zero `cycle_ms`,
+`momentary_timeout_ms` or limit, a negative `grace_s`, or an `[mqtt]` tag of an unknown PLC or a
+`write_token` that is not a token.
 
 Relative file paths are relative to the config file. A complete example is
 the Test Bench example of [ciplink-tagserver](https://github.com/RowanRama/ciplink-tagserver/tree/main/examples/bench).
@@ -303,14 +349,19 @@ Checked in this order, before anything is sent to the PLC; a rejected write's ac
 | a token write pattern matches (as sent, or after bit-name resolution) | `not_allowed` |
 | the tag's settings (decorators, else rules) say `writable = true` | `not_writable` |
 | numbers (also inside lists and dicts) are within the written path's own `min`/`max` | `out_of_range` |
-| type and size, checked by ciplink per tag, nothing sent | `bad_value` |
+| no null anywhere in the value (`[null]`, `{"x": null}`); type and size, checked by ciplink per tag, nothing sent | `bad_value` |
 
-The PLC thread runs queued writes between the packets of a cycle (a write waits about one packet, not a
-whole cycle), then reads the written tag back (a bit: its word) and publishes it. The ack is
+A connection with `max_writes_per_session` writes still waiting for the PLC gets `busy` for the next one (the
+release of a button the connection pressed is never refused; a release of one it did not press counts as a write). The PLC thread runs queued writes between the packets of a cycle, at
+most four at a time, and in the idle time before the next tick (a write waits about one packet, not a whole
+cycle, and a flood of writes never stops the polling), then reads the written tag back (a bit: its word) and publishes it. The ack is
 `{"op":"ack","id":N,"ok":true,"error":null,"kind":null,"value":<read-back>}`. A write while the PLC is not
 connected fails at once with `refused`; a connection lost during the write gives `comm`. Writes are never
 retried. Every attempt, allowed or not, is one JSON line in `audit_log` (`time`, `token`, `tag`, `old`,
-`value`, `ok`, `error`, `kind`, and `momentary` for buttons), written by a background thread.
+`value`, `ok`, `error`, `kind`, and `momentary` for buttons; for a refused write, a `tag` or `value` longer than 256
+characters is cut to its first 256 and `...`), written by a background thread that keeps the
+file open: rotate it by copying and truncating it, or move it and restart the server. A line that cannot be
+written is lost and counted in `/stats` `audit_errors`.
 
 ## Momentary buttons
 
@@ -362,7 +413,7 @@ one tree per PLC with qualified names. `--format names` writes the 0.2 union `ty
 
 ## Protocol (v1)
 
-JSON messages over `ws://host:port/ws`. Every 0.3 addition is optional, so 0.2 clients keep working.
+JSON messages over `ws://host:port/ws` (`wss://` with TLS). Every 0.3 addition is optional, so 0.2 clients keep working.
 
 | op | dir | fields |
 |---|---|---|
@@ -380,6 +431,7 @@ JSON messages over `ws://host:port/ws`. Every 0.3 addition is optional, so 0.2 c
 | `error` | s→c | `id`, `error`: a bad request (`id` null when unknown) |
 
 - A bad token, a first message that is not `hello`, or another protocol version: closed with code **4401**.
+  See Limits for the other ways the server closes a connection.
 - `quality`: `good`; `missing` (no such tag, or not readable from outside: value null); `bad` (the read
   failed: the **last value is kept**); `stale` (PLC disconnected: last value kept). `error` is null when good,
   else `{"kind": "...", "message": "..."}` with ciplink's kinds (`not_found`, `access`, `comm`, ...).
@@ -412,6 +464,11 @@ rename, and loaded at startup). A `sub` with a `page` and no `tags` subscribes t
 page, at its `tier` (2 for a link to it); it is empty until the page has been visited, and follows what the
 page learns. Its values are keyed by the plain tag names with one PLC, else by qualified names.
 
+Only names in the PLC's tag table are learned (a bit by its word), so a client cannot make the server poll
+and save names the PLC does not have; a page sent while the PLC was never connected learns nothing. The
+server learns at most 1000 pages, page paths up to 256 bytes, `max_tags_per_sub` tags per page and 100,000
+tags in all; past that, pages learn nothing new.
+
 Known limits: a page's learned list only grows (a tag removed from a page, or deleted from the PLC, stays
 listed until you edit or delete `pages_file`), and a tier-1 subscription re-sent after the route changed
 (say, a component that stays mounted across pages) teaches the new page its tags too.
@@ -427,16 +484,343 @@ BOOL arrays, and AOIs that cannot be read whole. If a struct read fails, its mem
 in the same cycle, and the struct is tried whole again after 60 s or a reload (`group_fallbacks`).
 `planner = false` turns it off.
 
+## TLS
+
+Plain HTTP and `ws://` are the default. With a certificate the server serves HTTPS and `wss://` on the same
+port instead (plain connections are refused):
+
+```toml
+[server]
+host = "0.0.0.0"
+tls_cert = "certs/server.pem"      # PEM certificate chain, the server's certificate first
+tls_key = "certs/server-key.pem"   # PEM private key (PKCS#8, PKCS#1 or SEC1)
+```
+
+Both are needed, and a file that cannot be read stops the server at startup. Clients then connect to
+`wss://host:port/ws` and fetch `https://host:port/tags`; the certificate must be one the browser trusts for that
+host name (your CA's, or a public one behind a DNS name). The key file is read at startup only: restart the
+server after renewing the certificate. A client gets `hello_timeout_ms` for its TLS handshake too.
+
+## OPC UA
+
+SCADA and MES clients can browse, read, monitor and write the same tags over OPC UA. The OPC UA server is off by
+default; an `[opcua]` table turns it on, next to the WebSocket server:
+
+```toml
+[opcua]
+host = "0.0.0.0"              # default: the [server] host
+port = 4840                   # opc.tcp://host:4840/
+security = ["Basic256Sha256"] # endpoints: "None" and/or "Basic256Sha256" (Sign and SignAndEncrypt); this is the default
+anonymous = false             # anonymous sessions (they read, never write)
+pki_dir = "opcua-pki"         # trusted and rejected client certificates
+# cert = "opcua/server.der"   # the server certificate (DER) and its key (PEM), together;
+# key = "opcua/server.pem"    # default <pki_dir>/own/cert.der and <pki_dir>/private/private.pem
+trust_client_certs = false    # true trusts every client certificate (a test bench, not a plant)
+```
+
+The endpoints are advertised at `opc.tcp://<host>:<port>/`; with `host = "0.0.0.0"` that is the address
+`0.0.0.0`, so a client that takes the URL from the endpoint list must keep the host name it connected to.
+
+**Certificates.** Without a certificate at `cert`, the server makes a self-signed one (application URI
+`urn:ciplink-server`) on its first start and keeps it there, next to the config, so clients trust it once. A
+client's certificate on a `Basic256Sha256` endpoint must be trusted: a new one lands in `<pki_dir>/rejected`, and
+moving it to `<pki_dir>/trusted` lets that client in (or set `trust_client_certs = true`). A certificate or key
+that is there but cannot be read stops the server at startup, as a bad TLS certificate does.
+
+**Security.** The RSA code under async-opcua (the `rsa` crate) has a known timing side channel in RSA decryption,
+RUSTSEC-2023-0071 (Marvin), with no fixed release yet; it is used in the OPC UA handshake and to decrypt passwords.
+Offer only `Basic256Sha256` (SignAndEncrypt) on a plant network, and do not let the OPC UA port face untrusted
+networks.
+
+**Users.** A session logs in with a token of the config: the user name is the token's name (`hmi1`), the password
+its `secret`. Passwords are encrypted with the server certificate (Basic256Sha256), also on a `None` endpoint. The
+token's write patterns apply as for a WebSocket client; an anonymous session (only with `anonymous = true`) writes
+nothing, even next to a token named `anonymous`. A wrong secret is refused with `BadUserAccessDenied`.
+
+### Address space
+
+Each PLC is a folder under `Objects`. Its tags are variables in it (program tags in a `Program:X` folder), and
+a structure (UDT or AOI) is an object whose members are its children, down to the atomic members; an AOI shows
+the members readable from outside, and an array of structures has one object per element (`Arr[2]`). An array
+of atomic values is one array variable (`ValueRank` and `ArrayDimensions` set). The folder fills once the PLC has
+connected (the tag table comes from the controller) and is rebuilt when the tag table reloads.
+
+Node IDs are strings in the server's namespace `urn:ciplink-server:tags`: `ns=<index>;s=<plc>/<tag>`, the tag's
+qualified name, for example `ns=2;s=PLC1/Line1.Motor.Speed` or `ns=2;s=PLC1/Program:Station1.Motor`. Look the
+index up by the URI in the server's `NamespaceArray` rather than assuming 2.
+
+| controller type | OPC UA DataType |
+|---|---|
+| BOOL | Boolean |
+| SINT / USINT, BYTE | SByte / Byte |
+| INT / UINT, WORD | Int16 / UInt16 |
+| DINT / UDINT, DWORD | Int32 / UInt32 |
+| LINT / ULINT, LWORD | Int64 / UInt64 |
+| REAL / LREAL | Float / Double |
+| STRING and the string types | String |
+| anything else (a type the server cannot map) | BaseDataType, the value's own type |
+
+BYTE, WORD, DWORD and LWORD are unsigned integers over OPC UA (bit 0 the lowest bit), read and written, not the
+lists of bools the WebSocket clients get from a Logix PLC; an array of them is an array of unsigned integers. A structure has no value of its own (`BadAttributeIdInvalid`): read or monitor its members.
+
+### Values and quality
+
+Values come from the same polling as the WebSocket clients get, and only for what OPC UA clients use: a tag is
+polled while a client monitors it, or for 10 s after a client read it (a client polling with Read keeps it
+polled). A monitored item in the `Disabled` monitoring mode polls nothing. A Read of a tag that is not polled yet
+waits up to 5 s for its first value. Browsing polls nothing.
+
+| tag state | StatusCode |
+|---|---|
+| good | `Good` |
+| connection lost, last value kept | `UncertainLastUsableValue` (value and source timestamp of the last read) |
+| connection lost, no value yet, or the PLC is not connected | `BadNotConnected` |
+| first value not read yet | `BadWaitingForInitialData` |
+| the tag is not in the controller | `BadNotFound` |
+| the tag is not readable (external access) | `BadNotReadable` |
+| a read error (communication / other) | `BadCommunicationError` / `BadDeviceFailure` |
+| a value that does not fit the variable's type | `BadTypeMismatch` (no value) |
+
+The source timestamp is the time of the PLC read. To be told of a quality change whose value stays the same
+(the connection drops), monitor with a `DataChangeFilter` whose trigger is `StatusValue`: monitored items
+without a filter are reported on value changes only.
+
+### Writes
+
+A variable's `AccessLevel` is writable when the tag settings make the tag writable (rules, decorators,
+`[plc.P.tags]`); its `UserAccessLevel` also needs the session's token to have a matching write pattern. Writes go
+through the same checks as WebSocket writes (min/max, element counts, queued writes) and are audited with the
+token's name. A whole tag is written, or one element of a one-dimensional array with an index range. OPC UA
+counts elements from 0; the server writes the PLC's own element, so on an S7comm-plus `Array[1..3]` index 1 is
+element 2. An index past the end is `BadIndexRangeNoData`.
+
+| write result | StatusCode |
+|---|---|
+| written | `Good` |
+| no matching write pattern, or an anonymous session | `BadUserAccessDenied` |
+| not writable by the tag settings, or refused by the controller | `BadNotWritable` |
+| outside min/max | `BadOutOfRange` |
+| the value does not fit the tag's type | `BadTypeMismatch` |
+| too many writes of the token waiting | `BadTooManyOperations` |
+| the PLC is not connected / a communication error | `BadNotConnected` / `BadCommunicationError` |
+
+### OPC UA limits
+
+- OPC UA sessions at once: `max_sessions` (counted apart from the WebSockets).
+- Monitored items per subscription: `max_tags_per_sub`. The tags polled for all OPC UA clients together:
+  `max_subs_per_session` x `max_tags_per_sub`; a monitored item of one more tag is refused with
+  `BadTooManyMonitoredItems` (items of a tag already polled are not limited), and served once room is freed.
+- Writes waiting for the PLC, per token: `max_writes_per_session`.
+- At most 100,000 nodes per PLC and 32 levels of structure nesting; tags past that are left out (and logged).
+- No history, events, alarms or methods; writes of other attributes than Value are refused.
+- The `sessions` count of `/stats`, `/metrics` and `/status` includes the OPC UA server's own clients of the tag
+  service: one that holds the polling, and one per token (and one for anonymous sessions) that wrote over OPC UA.
+
+## MQTT and Sparkplug B
+
+The server can also publish tags to an MQTT broker, as an [Eclipse Sparkplug B](https://sparkplug.eclipse.org/)
+3.0 edge node (the default) or as plain JSON. It is off unless the config has an `[mqtt]` table:
+
+```toml
+[mqtt]
+broker = "mqtt://192.0.2.10:1883"    # mqtts:// for TLS; default ports 1883 and 8883
+group_id = "Plant1"                  # Sparkplug group id
+edge_node_id = "Line1Server"         # Sparkplug edge node id: this server
+tags = ["PLC1/Line1.Speed", "PLC1/Line1.Count", "Line2/Tank.Level"]
+# client_id = "Line1Server"          # default: the edge node id
+# ca_file = "certs/broker-ca.pem"    # mqtts://: the broker's CA (default: the system's trusted roots)
+# username = "ciplink"
+# password = "change-me"
+# keep_alive_s = 30
+# qos = 0                            # JSON mode only: 1 publishes the values at QoS 1
+# write_token = "scada"              # turns DCMD writes on, with this token's write patterns
+# mode = "sparkplug"                 # or "json" (see below)
+```
+
+`tags` are named as clients name them (qualified, or unqualified with one PLC) and are read at tier 1 all the time,
+like a screen that never closes, at their poll group's rate; at most `max_tags_per_sub` of them, or the server does
+not start. A broker that cannot be reached does not stop the
+server: it tries again every 2 seconds and logs why it failed. `group_id` and `edge_node_id` must not contain `/`,
+`+` or `#`, nor `topic_prefix` `+` or `#`. The broker is a host name or an IPv4 address (an IPv6 literal such as
+`[::1]` is not supported; give the broker a host name).
+
+**Topics.** The server is the edge node `<group_id>/<edge_node_id>`; each PLC with tags in the list is a device
+named as the PLC.
+
+| Message | Topic | When |
+|---|---|---|
+| NBIRTH | `spBv1.0/<group>/NBIRTH/<node>` | connected to the broker; a rebirth request |
+| DBIRTH | `spBv1.0/<group>/DBIRTH/<node>/<plc>` | the PLC's first values after it connects (or after the NBIRTH, for a PLC already up); again when a tag's type changes (a download) |
+| DDATA | `spBv1.0/<group>/DDATA/<node>/<plc>` | the tags whose value changed (report by exception: each poll, with the tag's `deadband`) |
+| DDEATH | `spBv1.0/<group>/DDEATH/<node>/<plc>` | the PLC disconnects |
+| NDEATH | `spBv1.0/<group>/NDEATH/<node>` | the MQTT will: the broker publishes it when the server dies or its network drops; also published on a clean stop |
+| NCMD | `spBv1.0/<group>/NCMD/<node>` (subscribed) | `Node Control/Rebirth` = true: NBIRTH and every DBIRTH again |
+| DCMD | `spBv1.0/<group>/DCMD/<node>/+` (subscribed only with `write_token`) | writes, see below |
+
+Births, DDATA and DDEATH use QoS 0 (as Sparkplug B requires; `qos = 1` is refused in this mode) and the NDEATH
+QoS 1; nothing is retained. While the
+broker is away nothing is queued: the reconnect publishes a new NBIRTH and DBIRTHs with the current values. A
+message that does not fit in the client's send queue (a slow broker) is dropped with a warning; the gap in `seq`
+tells the host to ask for a rebirth.
+
+**Metrics.** A metric is named as the tag in `tags` without its PLC (`Line1.Speed`, `Program:Main.Count`), with an
+alias numbered from 1 in `tags` order (unique in the node). DBIRTH carries every metric of the PLC with its name,
+alias, data type, value and the time it was read; DDATA carries only the changed metrics, by alias, with their
+read time. A tag that is missing or whose read fails is published with `is_null` set; a value that only went
+stale (the PLC is disconnecting) is left to the DDEATH. When a PLC connects again its DBIRTH has only what was read
+since: a tag of a slower poll group is `is_null` (stamped with the birth's time) until its first read, sent as
+DDATA.
+
+| PLC type | Sparkplug data type |
+|---|---|
+| BOOL, a bit (`Word.3`) | Boolean (11) |
+| SINT, INT, DINT, LINT | Int8 (1), Int16 (2), Int32 (3), Int64 (4) |
+| USINT, UINT, UDINT, ULINT | UInt8 (5), UInt16 (6), UInt32 (7), UInt64 (8) |
+| REAL, LREAL | Float (9), Double (10) |
+| STRING | String (12) |
+| structures, arrays, BYTE/WORD/DWORD/LWORD (lists of bools), anything else | String (12) holding the value as JSON text |
+
+Int8 to Int32 values are sent in `int_value` as 32-bit two's complement and Int64 in `long_value`. A tag whose
+type is not known at its birth (no such tag) is a String; if its type becomes known later, the PLC's DBIRTH is
+sent again.
+
+**Sequence numbers.** NBIRTH carries `bdSeq` (Int64) and `Node Control/Rebirth` (Boolean, false). `bdSeq` is 0
+when the server starts and one more on each new connection to the broker (255 wraps to 0); the will registered with
+that connection is an NDEATH with the same `bdSeq`, so a host can pair them. `seq` is 0 in NBIRTH and one more in
+each DBIRTH, DDATA and DDEATH, wrapping from 255 to 0; NDEATH has none.
+
+**DCMD writes** are off unless `write_token` names a `[token.X]`. Then a DCMD metric (by alias or by name) of a
+published tag is written as a WebSocket client with that token would write it: the token's write patterns, the
+`writable` rule, `min`/`max`, the limit of queued writes and the audit log (with the token's name) all apply.
+Values are taken by the metric's data type; a String metric is taken as it is published (plain text for a string
+tag, JSON text for a structure or array). Sparkplug has
+no reply to a command: the new value comes back as DDATA, and a refused or failed write is logged and audited.
+A command the broker delivers as retained (one left on the topic, replayed at every subscribe) is logged and
+ignored, NCMD and DCMD alike: only live commands are acted on.
+
+Not supported: the primary host `STATE` topic, templates, datasets, metric properties and historical values.
+
+**Plain JSON.** With `mode = "json"` each tag is a retained topic `<topic_prefix>/<plc>/<tag>` holding
+`{"value": 12.5, "quality": "good", "t": 1767225600000, "error": null}`, published at `qos` whenever the value or
+its quality changes (including `stale` when the PLC disconnects). `<topic_prefix>/status` is a retained `online`,
+and `offline` (the will, and on a clean stop). On each (re)connect every tag's latest message is published again,
+then `online`. A message the MQTT client's queue cannot take (a slow broker) is not lost: the newest one of each
+topic is tried again, and `online` waits until none is waiting, so `online` means every retained topic is current.
+JSON mode does not take writes.
+
+```toml
+[mqtt]
+broker = "mqtt://192.0.2.10"
+mode = "json"
+topic_prefix = "site1"               # default "ciplink"
+tags = ["PLC1/Line1.Speed"]
+```
+
+## Limits
+
+The server is meant to face a plant network, so one client cannot take it over:
+
+| limit | setting | what happens |
+|---|---|---|
+| no `hello` in time | `hello_timeout_ms` | closed with **1008** |
+| client not heard from (the server pings every third of it; a pong counts) | `idle_timeout_ms` | closed with **1001**, its subscriptions released and buttons let go |
+| client does not take a message (it stopped reading) | `send_timeout_ms` | dropped, as above |
+| message or frame over 1 MiB | | closed |
+| more than 256 messages or 4 MiB waiting for the server, or 1000 replies or 4 MiB of them waiting for the client | | closed with **1008** |
+| WebSockets open at once | `max_sessions` | `/ws` answers **503** |
+| HTTP connections open at once (a WebSocket stops counting once upgraded) | `max_sessions` + 64 | the next one waits to be accepted |
+| request headers (or a TLS handshake) not all sent in time, an idle keep-alive connection included | `hello_timeout_ms` | closed |
+| subscriptions per connection, tags per subscription | `max_subs_per_session`, `max_tags_per_sub` | an `error` reply |
+| writes waiting for the PLC per connection | `max_writes_per_session` | the ack has kind `busy` |
+
 ## HTTP
 
-- `GET /health`: per PLC `state`, `last_cycle_ms`, `last_ok_ts`, `reconnects`, `reloads`.
-- `GET /stats`: `sessions`, `writes`, `write_rejects`, `momentary_timeouts`, and per PLC `reads_per_cycle`,
-  `tags_per_cycle`, `last_cycle_ms`, `cycle_ms`, `overruns`, `subscriptions`, `tier1`, `tier2`, `tier3`,
-  `group_fallbacks` and `groups`.
+- `GET /health`: per PLC `state`, `last_cycle_ms`, `last_ok_ts`, `reconnects`, `reloads`. The status is 200
+  while every PLC is connected and **503** otherwise (same body), so a load balancer or monitor can use it. It
+  needs no token.
+- `GET /stats`: the server's counters and each PLC's diagnostics as JSON (see [Diagnostics](#diagnostics)).
+- `GET /metrics`: the same counters in the Prometheus text format (see [Metrics](#metrics)).
+- `GET /status`: a status page for technicians, in a browser (see [Status page](#status-page)).
+- **The stats token.** With `stats_token` set in `[server]`, `/stats`, `/metrics` and `/status` need it, as
+  `Authorization: Bearer <stats_token>` or as `?token=<stats_token>` in the URL (for a browser), else they answer
+  401. Without it they are open. A client token is not the stats token.
 - `GET /tags?plc=NAME` with `Authorization: Bearer <secret>`: `{plc, state, version, tags: [{name, type,
   dims?, aoi_readable?}], types: {UDT: {members: {m: {type, dims?}}}}, rules, groups, decorators, udt,
   tag_settings}` (`tag_settings` is the PLC's `[plc.P.tags]` table). Strings show as type
   `STRING`. `plc` may be left out with one PLC. CORS allows GET from any origin (the TagBrowser fetches it).
+
+## Diagnostics
+
+`GET /stats` gives the server's counters: `version`, `uptime_s`, `now_ms` (the server's clock, ms since 1970), `sessions` (WebSocket clients past `hello`),
+`writes`, `write_rejects`, `momentary_timeouts`, `audit_errors`, and `mqtt`: the [MQTT publisher](#mqtt-and-sparkplug-b)'s
+broker link, null without `[mqtt]` (`connected`, `connects`, `disconnects`, `publish_errors` for messages not sent,
+`last_error` for why the link last failed or could not be made). Per PLC:
+
+| key | meaning |
+|---|---|
+| `state`, `state_s` | `connecting`, `connected` or `disconnected`, and the seconds since the PLC last connected or lost its connection (how long it has been up, or down: retries do not restart it) |
+| `reconnects`, `reloads` | reconnect attempts, tag table reloads |
+| `last_error`, `last_error_ts` | the last connection error (an open that failed, or the error that lost the link) and its time in ms since the epoch; kept after a reconnect |
+| `cycles`, `last_cycle_ms`, `avg_cycle_ms`, `max_cycle_ms` | poll cycles run, and the last, mean and longest cycle time |
+| `cycle_ms`, `overruns` | the configured poll period, and cycles that took longer than their period |
+| `reads_per_cycle`, `tags_per_cycle`, `tags_polled` | read services and tags of the last cycle, tags read in total |
+| `read_errors`, `tag_errors` | tag reads that failed (quality `bad`; missing tags are not counted), and per tag `{count, error}` for the first 50 tags that failed |
+| `missing`, `missing_tags` | subscribed tags the PLC does not have or will not let be read, and the first 100 of their names |
+| `writes_ok`, `writes_failed` | writes that went through, and writes that failed (refused while disconnected, rejected by the PLC, lost with the link). Writes the server's checks rejected are `write_rejects` |
+| `subscriptions`, `tier1`, `tier2`, `tier3`, `group_fallbacks`, `groups` | see [Tiers and pages](#tiers-and-pages) and [Poll groups](#poll-groups) |
+| `session` | the driver's own connection counters, as `stats()` gives them ([Connection diagnostics](diagnostics.md)); null in mock mode |
+
+The server makes a new driver for each connection, so `session` counts the current connection only (the last one
+while disconnected); the other counters run from the server's start.
+
+### Metrics
+
+`GET /metrics` serves the counters in the Prometheus text exposition format (version 0.0.4), for Prometheus, Grafana
+Agent, Telegraf and the like. Each PLC's series carry a `plc` label with its name in the config, never its address:
+
+```text
+ciplink_plc_connected{plc="PLC1"} 1
+ciplink_plc_poll_cycles_total{plc="PLC1"} 18204
+ciplink_plc_cycle_avg_seconds{plc="PLC1"} 0.0123
+ciplink_plc_writes_total{plc="PLC1",result="failed"} 2
+ciplink_plc_tag_read_errors_total{plc="PLC1",tag="Line1.Motor.Speed"} 4
+```
+
+| metric | type |
+|---|---|
+| `ciplink_server_info{version}` (always 1), `ciplink_server_uptime_seconds`, `ciplink_server_clients` | gauge |
+| `ciplink_server_writes_total`, `_write_rejects_total`, `_momentary_timeouts_total`, `_audit_errors_total` | counter |
+| `ciplink_mqtt_connected` (1 or 0; with `[mqtt]` only) | gauge |
+| `ciplink_mqtt_connects_total`, `_disconnects_total`, `_publish_errors_total` (with `[mqtt]` only) | counter |
+| `ciplink_plc_connected` (1 or 0), `ciplink_plc_state_seconds`, `ciplink_plc_subscriptions`, `ciplink_plc_missing_tags` | gauge |
+| `ciplink_plc_cycle_last_seconds`, `_cycle_avg_seconds`, `_cycle_max_seconds` (none before the first cycle) | gauge |
+| `ciplink_plc_reconnects_total`, `_reloads_total`, `_poll_cycles_total`, `_cycle_overruns_total`, `_tags_polled_total`, `_read_errors_total`, `_group_fallbacks_total` | counter |
+| `ciplink_plc_writes_total{result}` (`ok`, `failed`), `ciplink_plc_tag_read_errors_total{tag}` (the first 50 tags that failed) | counter |
+| `ciplink_session_requests_total`, `_replies_total`, `_errors_total`, `_timeouts_total`, `_rejected_total`, `_bytes_sent_total`, `_bytes_received_total`, `_crc_errors_total`, `_bad_frames_total` | counter |
+| `ciplink_session_rtt_last_seconds`, `_rtt_avg_seconds`, `_rtt_max_seconds`, `ciplink_session_queue_depth` | gauge |
+
+The `ciplink_session_*` series are the driver's [connection diagnostics](diagnostics.md) of the current connection,
+so they start over at each reconnect (Prometheus' `rate()` and `increase()` handle that); mock PLCs have none. With
+a stats token, give it to the scraper as a bearer token:
+
+```yaml
+scrape_configs:
+  - job_name: tagserver
+    authorization: { credentials: change-me-3 }
+    static_configs: [{ targets: ["192.0.2.5:8765"] }]
+```
+
+### Status page
+
+`http://host:8765/status` (add `?token=<stats_token>` when one is set) is a page for technicians: one card per PLC
+with its connection state and how long it has been up or down, the last connection error and when it happened, reconnects, cycle time
+(last, mean, longest), poll cycles, tags read, read errors, writes, the driver's round trip and requests, the
+missing tags and the tags with read errors (each list scrolls in a box of its own), and above them the server's
+version, uptime, clients connected, how many PLCs are connected and the MQTT broker link (`connected`, `offline` and
+why, or `not used`). It refreshes itself from `/stats` every 2
+seconds; the line under the header says when it last did, or that the server cannot be reached. Every value has a
+fixed place, so nothing moves while it refreshes. The page is one file served by the server, with nothing loaded
+from elsewhere, so it works on a plant network without internet access.
 
 ## Mock mode
 

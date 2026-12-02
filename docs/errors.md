@@ -35,6 +35,38 @@ and in C#, C++ and C the lowercase name.
 | the request couldn't be built | `RequestError` | `Error::Request { .. }` | `Request` | `CIPLINK_STATUS_REQUEST` | `CIPLINK_STATUS_REQUEST` |
 | bad argument | `ValueError` | – (the types prevent it) | `InvalidArgument` | `CIPLINK_STATUS_INVALID_ARGUMENT` | `CIPLINK_STATUS_INVALID_ARGUMENT` |
 | the driver kind doesn't support the call | – (no such method) | – (no such method) | `Unsupported` | `CIPLINK_STATUS_UNSUPPORTED` | `CIPLINK_STATUS_UNSUPPORTED` |
+| a queued request was cancelled | `asyncio.CancelledError` (the cancelled task) | `Error::Comm` (kind `cancelled`) | `Cancelled` (a cancelled task) | `CIPLINK_STATUS_CANCELLED` | `CIPLINK_STATUS_CANCELLED` |
+
+### Communication failure kinds
+
+A communication failure also says what failed, so code can react without parsing the message:
+
+| Comm kind | Meaning |
+|---|---|
+| `connect` | the connection could not be opened (host unreachable, serial port missing, connection setup failed) |
+| `refused` | the target refused the connection or the session |
+| `dns` | the host name did not resolve to an IPv4 address |
+| `timeout` | no reply in time |
+| `lost` | the link was broken or closed by the peer |
+| `not_connected` | there is no connection: never opened, or the session is gone |
+| `reconnecting` | the link is down and reconnecting in the background |
+| `closed` | the driver was closed before the request ran |
+| `tls` | TLS setup, handshake or certificate fingerprint failure (S7comm-plus), or an OPC UA secure-channel, security or certificate failure |
+| `protocol` | a malformed, truncated or unexpected frame |
+| `queue_full` | the request queue was full (`max_queue`) |
+| `deadline` | the request waited longer than `request_deadline` in the queue |
+| `cancelled` | the request was cancelled while it waited in the queue, and never sent |
+| `internal` | a failure inside the library |
+| `other` | not classified |
+
+It is on the failed call's error in Python (`CommError.comm_kind`) and Rust (`Error::Comm { kind, .. }`,
+`error.comm_kind()`), and on a tag error of kind `comm` when the driver knows it: Python `TagError.comm`, Rust
+`TagError::comm`, the `comm` key of a C tag result's `error` object, C++ `TagError::comm`, C# `Tag.CommKind`.
+Connection events carry the kind of the failure that lost the link: Python `ConnectionEvent.comm`, the `comm` key of
+the C event JSON, C++ `ConnectionEvent::comm`, C# `ConnectionEventArgs.CommKind`. The messages are unchanged.
+
+In C, C++ and C# only tag errors and connection events carry the kind: a call that fails (`CIPLINK_STATUS_COMM`,
+`ciplink::Error`, `CiplinkException`) reports its message and status only.
 
 In C, `ciplink_last_error(handle)` returns the message of the handle's latest failure, and `ciplink_last_error(NULL)`
 the calling thread's latest failure (use it after a constructor, a handle-less call, or with a handle shared by

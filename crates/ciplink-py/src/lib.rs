@@ -7,10 +7,13 @@
 mod adapter;
 mod defs;
 mod modbus;
+mod opcua;
+mod s7;
 mod s7plus;
 mod server;
 mod session;
 
+use ciplink::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -19,13 +22,13 @@ use ciplink::browse::{Node, PortInfo};
 use ciplink::cip::{CipDriver, CipOptions, GenericMessage, RoutePath, TagResult};
 use ciplink::epath::LogicalValue;
 use ciplink::logix::auth::LogixMetadataCredentials;
+use ciplink::logix::descriptions::DEFAULT_LANGUAGE;
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
 use ciplink::logix::trend::{Trend, TrendOptions};
-use ciplink::logix::types::PyObj;
 use ciplink::slc::driver::SlcDriver;
 use ciplink::transport::{Connector, Transport, tcp_connector};
-use ciplink::{Error, Value};
+use ciplink::{CommKind, Error, Value};
 use defs::DefsCache;
 use indexmap::IndexMap;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -47,7 +50,7 @@ fn to_py_err(err: Error) -> PyErr {
 fn make_py_err(py: Python<'_>, err: &Error) -> PyResult<PyErr> {
     let module = py.import("ciplink.exceptions")?;
     let class = match err {
-        Error::Comm(_) => "CommError",
+        Error::Comm { .. } => "CommError",
         Error::Data(_) => "DataError",
         Error::BufferEmpty => "BufferEmptyError",
         Error::Response { .. } => "ResponseError",
@@ -59,14 +62,17 @@ fn make_py_err(py: Python<'_>, err: &Error) -> PyResult<PyErr> {
             kind: Some(kind),
             status,
             ext,
-        } => tag_error(py, message, kind.as_str(), *status, *ext)?.unbind(),
+        } => tag_error(py, message, kind.as_str(), *status, *ext, None)?.unbind(),
         Error::Request {
             message,
             kind: Some(kind),
-        } => tag_error(py, message, kind.as_str(), None, None)?.unbind(),
+        } => tag_error(py, message, kind.as_str(), None, None, None)?.unbind(),
         other => PyString::new(py, &other.to_string()).into_any().unbind(),
     };
     let instance = module.getattr(class)?.call1((message,))?;
+    if let Error::Comm { kind, .. } = err {
+        instance.setattr(pyo3::intern!(py, "comm_kind"), kind.as_str())?;
+    }
     Ok(PyErr::from_value(instance))
 }
 
@@ -78,6 +84,73 @@ impl<T> IntoPy<T> for ciplink::Result<T> {
     fn py(self) -> PyResult<T> {
         self.map_err(to_py_err)
     }
+}
+
+// ------------------------------------------------------------------------------------------------ controller info
+
+/// The reference driver's `info` dict: the identity keys, `keyswitch`, `name`, `programs`, `tasks` and `modules`, each
+/// only when known, in that order.
+fn controller_info<'py>(
+    py: Python<'py>,
+    info: &ciplink::logix::driver::ControllerInfo,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    if let Some(id) = &info.identity {
+        d.set_item("vendor", &id.vendor)?;
+        d.set_item("product_type", &id.product_type)?;
+        d.set_item("product_code", id.product_code)?;
+        let revision = PyDict::new(py);
+        revision.set_item("major", id.revision.major)?;
+        revision.set_item("minor", id.revision.minor)?;
+        d.set_item("revision", revision)?;
+        d.set_item("status", PyBytes::new(py, &id.status))?;
+        d.set_item("serial", &id.serial)?;
+        d.set_item("product_name", &id.product_name)?;
+    }
+    if let Some(keyswitch) = &info.keyswitch {
+        d.set_item("keyswitch", keyswitch)?;
+    }
+    if let Some(name) = &info.name {
+        d.set_item("name", name)?;
+    }
+    if let Some(programs) = &info.programs {
+        let p = PyDict::new(py);
+        for (name, program) in programs {
+            let entry = PyDict::new(py);
+            entry.set_item("instance_id", program.instance_id)?;
+            entry.set_item("routines", &program.routines)?;
+            p.set_item(name, entry)?;
+        }
+        d.set_item("programs", p)?;
+    }
+    if let Some(tasks) = &info.tasks {
+        let t = PyDict::new(py);
+        for (name, id) in tasks {
+            let entry = PyDict::new(py);
+            entry.set_item("instance_id", id)?;
+            t.set_item(name, entry)?;
+        }
+        d.set_item("tasks", t)?;
+    }
+    if let Some(modules) = &info.modules {
+        let m = PyDict::new(py);
+        for (name, module) in modules {
+            let entry = PyDict::new(py);
+            let slots = PyDict::new(py);
+            for (slot, types) in &module.slots {
+                let types_dict = PyDict::new(py);
+                types_dict.set_item("types", types)?;
+                slots.set_item(slot, types_dict)?;
+            }
+            entry.set_item("slots", slots)?;
+            for (k, v) in &module.lists {
+                entry.set_item(k, v)?;
+            }
+            m.set_item(name, entry)?;
+        }
+        d.set_item("modules", m)?;
+    }
+    Ok(d)
 }
 
 // ------------------------------------------------------------------------------------------------ cached classes
@@ -102,8 +175,15 @@ fn tag_error<'py>(
     kind: &str,
     status: Option<u8>,
     ext: Option<u16>,
+    comm: Option<CommKind>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    cached(py, &TAG_ERROR_CLASS, "ciplink.tag", "TagError")?.call1((message, kind, status, ext))
+    cached(py, &TAG_ERROR_CLASS, "ciplink.tag", "TagError")?.call1((
+        message,
+        kind,
+        status,
+        ext,
+        comm.map(CommKind::as_str),
+    ))
 }
 
 /// A `ciplink.tag.Tag`, built with `tuple.__new__` (a C call) instead of the NamedTuple's Python `__new__`.
@@ -132,7 +212,7 @@ fn tag_result_as<'py>(
         (None, _) => py.None().into_bound(py),
     };
     let error = match &result.error {
-        Some(e) => tag_error(py, &e.message, e.kind.as_str(), e.status, e.ext)?,
+        Some(e) => tag_error(py, &e.message, e.kind.as_str(), e.status, e.ext, e.comm)?,
         None => py.None().into_bound(py),
     };
     let items = PyTuple::new(
@@ -249,36 +329,15 @@ fn value_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     )))
 }
 
-fn pyobj_to_py<'py>(py: Python<'py>, obj: &PyObj) -> PyResult<Bound<'py, PyAny>> {
-    Ok(match obj {
-        PyObj::None => py.None().into_bound(py),
-        PyObj::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
-        PyObj::Int(n) => n.into_pyobject(py)?.into_any(),
-        PyObj::Str(s) => PyString::new(py, s).into_any(),
-        PyObj::List(items) => {
-            let items = items
-                .iter()
-                .map(|v| pyobj_to_py(py, v))
-                .collect::<PyResult<Vec<_>>>()?;
-            PyList::new(py, items)?.into_any()
-        }
-        PyObj::Dict(items) => {
-            let dict = PyDict::new(py);
-            for (k, v) in items {
-                dict.set_item(pyobj_to_py(py, k)?, pyobj_to_py(py, v)?)?;
-            }
-            dict.into_any()
-        }
-    })
-}
-
 // ------------------------------------------------------------------------------------------------ logging
 
 /// Forwards the core's `log` records to Python's `logging`, under the reference driver's logger names.
 struct PyLogger;
 
 fn logger_name(target: &str) -> &'static str {
-    if target.starts_with("ciplink::logix") {
+    if target == "ciplink::traffic" {
+        "ciplink.traffic" // the hex dump of `hex_dump=True`
+    } else if target.starts_with("ciplink::logix") {
         "ciplink.logix_driver.LogixDriver"
     } else if target.starts_with("ciplink::slc") {
         "ciplink.slc_driver.SLCDriver"
@@ -388,10 +447,10 @@ fn logical(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<LogicalValue> {
 }
 
 fn service_code(obj: &Bound<'_, PyAny>) -> PyResult<u8> {
-    if let Ok(b) = obj.cast::<PyBytes>() {
-        if let [code] = b.as_bytes() {
-            return Ok(*code);
-        }
+    if let Ok(b) = obj.cast::<PyBytes>()
+        && let [code] = b.as_bytes()
+    {
+        return Ok(*code);
     }
     obj.extract::<u8>()
         .map_err(|_| PyValueError::new_err("service must be a single byte"))
@@ -453,16 +512,17 @@ fn generic(
     })
 }
 
-/// The raw reply frame of a generic message, for the Python response packet to parse (and decode with its
-/// data type) exactly as the reference driver does.
+/// A generic message's reply as `(raw, data, error)`: the raw reply frame (None if nothing came back), the reply
+/// data after the status (None if it had none) and the error text (None on success). Python decodes `data` with
+/// the message's data type.
 fn generic_reply<'py>(
     py: Python<'py>,
     reply: ciplink::cip::GenericReply,
 ) -> PyResult<Bound<'py, PyAny>> {
-    Ok(match reply.reply.raw {
-        Some(raw) => PyBytes::new(py, &raw).into_any(),
-        None => py.None().into_bound(py),
-    })
+    let raw = reply.reply.raw.map(|raw| PyBytes::new(py, &raw));
+    let data = reply.reply.data.map(|data| PyBytes::new(py, &data));
+    let error = reply.tag.error.map(|err| err.message);
+    Ok((raw, data, error).into_pyobject(py)?.into_any())
 }
 
 fn identity<'py>(
@@ -796,52 +856,53 @@ fn pairs(names: &[String], values: Vec<Value>) -> Vec<(&str, Value)> {
 #[pymethods]
 impl PySlcDriver {
     #[new]
-    #[pyo3(signature = (path, socket_timeout=Some(5.0), connection_size=500, reconnect=true, keep_alive=Some(30.0)))]
+    #[pyo3(signature = (path, socket_timeout=Some(5.0), connection_size=500, reconnect=true, keep_alive=Some(30.0),
+                        max_queue=None, request_deadline=None, hex_dump=false))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         path: &str,
         socket_timeout: Option<f64>,
         connection_size: i64,
         reconnect: bool,
         keep_alive: Option<f64>,
+        max_queue: Option<usize>,
+        request_deadline: Option<f64>,
+        hex_dump: bool,
     ) -> PyResult<Self> {
         Ok(PySlcDriver {
             inner: SlcDriver::with_session(
                 path,
                 cip_options(socket_timeout, connection_size)?,
-                session::session_options(reconnect, keep_alive)?,
+                session::with_limits(
+                    session::session_options(reconnect, keep_alive)?,
+                    max_queue,
+                    request_deadline,
+                    hex_dump,
+                )?,
                 tcp_connector(),
             )
             .py()?,
         })
     }
 
-    /// Queues a read; `done(results, error)` is called on the driver's callback thread.
-    fn read_async(&self, py: Python<'_>, addresses: Vec<String>, done: Py<PyAny>) {
-        sync_log_level(py);
-        let callback = session::completion(done, None);
-        py.detach(|| {
-            let refs: Vec<&str> = addresses.iter().map(String::as_str).collect();
-            self.inner.read_async(&refs).on_complete(callback);
-        });
+    /// Queues a read; `done(results, error)` is called on the driver's callback thread. Returns its canceller.
+    fn read_async(
+        &self,
+        py: Python<'_>,
+        addresses: Vec<String>,
+        done: Py<PyAny>,
+    ) -> session::PyCanceller {
+        session::read_async(py, &self.inner, addresses, done)
     }
 
-    /// Queues a write; `done(results, error)` is called on the driver's callback thread.
+    /// Queues a write; `done(results, error)` is called on the driver's callback thread. Returns its canceller.
     fn write_async(
         &self,
         py: Python<'_>,
         items: &Bound<'_, PyAny>,
         done: Py<PyAny>,
-    ) -> PyResult<()> {
-        let (names, values, objects) = write_items(items)?;
-        let callback =
-            session::completion(done, Some(objects.into_iter().map(Bound::unbind).collect()));
-        sync_log_level(py);
-        py.detach(|| {
-            self.inner
-                .write_async(&pairs(&names, values))
-                .on_complete(callback)
-        });
-        Ok(())
+    ) -> PyResult<session::PyCanceller> {
+        session::write_async(py, &self.inner, items, done)
     }
 
     #[pyo3(signature = (addresses, interval=1.0, deadband=None))]
@@ -852,14 +913,7 @@ impl PySlcDriver {
         interval: f64,
         deadband: Option<f64>,
     ) -> PyResult<PySubscription> {
-        let options = session::subscribe_options(interval, deadband)?;
-        let sub = py
-            .detach(|| {
-                let refs: Vec<&str> = addresses.iter().map(String::as_str).collect();
-                self.inner.subscribe(&refs, options)
-            })
-            .py()?;
-        Ok(PySubscription::new(sub))
+        session::subscribe(py, &self.inner, addresses, interval, deadband)
     }
 
     /// Sets (or with None removes) `callback(event, error, attempt, delay)`, called on connection changes.
@@ -872,6 +926,17 @@ impl PySlcDriver {
     #[getter]
     fn connection_state(&self, py: Python<'_>) -> &'static str {
         session::state_name(py.detach(|| self.inner.connection_state()))
+    }
+
+    /// The connection diagnostics as a dict (see `ciplink.subscription._Session.stats`). Never waits for I/O.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let stats = py.detach(|| self.inner.stats());
+        session::stats_dict(py, &stats)
+    }
+
+    /// Zeroes the counters of `stats` and forgets the last error and reconnect cause.
+    fn reset_stats(&self, py: Python<'_>) {
+        py.detach(|| self.inner.reset_stats());
     }
 
     fn open(&self, py: Python<'_>) -> PyResult<bool> {
@@ -1034,14 +1099,7 @@ impl PySlcDriver {
     }
 
     fn read<'py>(&self, py: Python<'py>, addresses: Vec<String>) -> PyResult<Bound<'py, PyList>> {
-        sync_log_level(py);
-        let results = py
-            .detach(|| {
-                let refs: Vec<&str> = addresses.iter().map(String::as_str).collect();
-                self.inner.read(&refs)
-            })
-            .py()?;
-        tag_results(py, &results)
+        session::read(py, &self.inner, addresses)
     }
 
     fn write<'py>(
@@ -1049,12 +1107,7 @@ impl PySlcDriver {
         py: Python<'py>,
         items: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let (names, values, objects) = write_items(items)?;
-        sync_log_level(py);
-        let results = py
-            .detach(|| self.inner.write(&pairs(&names, values)))
-            .py()?;
-        written_results(py, &results, &objects)
+        session::write(py, &self.inner, items)
     }
 
     fn get_processor_type(&self, py: Python<'_>) -> PyResult<Option<String>> {
@@ -1169,7 +1222,10 @@ impl Transport for HookTransport {
             Ok(true) => pending.map_or(Ok(()), |f| self.inner.send(&f)),
             Err(err) => {
                 Python::attach(|py| err.print(py));
-                Err(Error::comm("failed to send message"))
+                Err(Error::comm(
+                    ciplink::CommKind::Internal,
+                    "failed to send message",
+                ))
             }
         }
     }
@@ -1210,7 +1266,8 @@ impl PyLogixDriver {
     #[new]
     #[pyo3(signature = (path, init_tags=true, init_program_tags=true, tag_namespace_filter=String::new(),
                         lazy_tags=false, tag_cache_file=None, socket_timeout=Some(5.0), connection_size=4000,
-                        reconnect=true, keep_alive=Some(30.0)))]
+                        reconnect=true, keep_alive=Some(30.0), max_queue=None, request_deadline=None,
+                        hex_dump=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         path: &str,
@@ -1223,6 +1280,9 @@ impl PyLogixDriver {
         connection_size: i64,
         reconnect: bool,
         keep_alive: Option<f64>,
+        max_queue: Option<usize>,
+        request_deadline: Option<f64>,
+        hex_dump: bool,
     ) -> PyResult<Self> {
         let options = LogixOptions {
             init_tags,
@@ -1237,7 +1297,12 @@ impl PyLogixDriver {
             inner: LogixDriver::with_session(
                 path,
                 options,
-                session::session_options(reconnect, keep_alive)?,
+                session::with_limits(
+                    session::session_options(reconnect, keep_alive)?,
+                    max_queue,
+                    request_deadline,
+                    hex_dump,
+                )?,
                 hook_connector(Arc::clone(&hook)),
             )
             .py()?,
@@ -1246,33 +1311,24 @@ impl PyLogixDriver {
         })
     }
 
-    /// Queues a read; `done(results, error)` is called on the driver's callback thread.
-    fn read_async(&self, py: Python<'_>, tags: Vec<String>, done: Py<PyAny>) {
-        sync_log_level(py);
-        let callback = session::completion(done, None);
-        py.detach(|| {
-            let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-            self.inner.read_async(&refs).on_complete(callback);
-        });
+    /// Queues a read; `done(results, error)` is called on the driver's callback thread. Returns its canceller.
+    fn read_async(
+        &self,
+        py: Python<'_>,
+        tags: Vec<String>,
+        done: Py<PyAny>,
+    ) -> session::PyCanceller {
+        session::read_async(py, &self.inner, tags, done)
     }
 
-    /// Queues a write; `done(results, error)` is called on the driver's callback thread.
+    /// Queues a write; `done(results, error)` is called on the driver's callback thread. Returns its canceller.
     fn write_async(
         &self,
         py: Python<'_>,
         items: &Bound<'_, PyAny>,
         done: Py<PyAny>,
-    ) -> PyResult<()> {
-        let (names, values, objects) = write_items(items)?;
-        let callback =
-            session::completion(done, Some(objects.into_iter().map(Bound::unbind).collect()));
-        sync_log_level(py);
-        py.detach(|| {
-            self.inner
-                .write_async(&pairs(&names, values))
-                .on_complete(callback)
-        });
-        Ok(())
+    ) -> PyResult<session::PyCanceller> {
+        session::write_async(py, &self.inner, items, done)
     }
 
     #[pyo3(signature = (tags, interval=1.0, deadband=None))]
@@ -1283,14 +1339,7 @@ impl PyLogixDriver {
         interval: f64,
         deadband: Option<f64>,
     ) -> PyResult<PySubscription> {
-        let options = session::subscribe_options(interval, deadband)?;
-        let sub = py
-            .detach(|| {
-                let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-                self.inner.subscribe(&refs, options)
-            })
-            .py()?;
-        Ok(PySubscription::new(sub))
+        session::subscribe(py, &self.inner, tags, interval, deadband)
     }
 
     /// Sets (or with None removes) `callback(event, error, attempt, delay)`, called on connection changes.
@@ -1303,6 +1352,17 @@ impl PyLogixDriver {
     #[getter]
     fn connection_state(&self, py: Python<'_>) -> &'static str {
         session::state_name(py.detach(|| self.inner.connection_state()))
+    }
+
+    /// The connection diagnostics as a dict (see `ciplink.subscription._Session.stats`). Never waits for I/O.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let stats = py.detach(|| self.inner.stats());
+        session::stats_dict(py, &stats)
+    }
+
+    /// Zeroes the counters of `stats` and forgets the last error and reconnect cause.
+    fn reset_stats(&self, py: Python<'_>) {
+        py.detach(|| self.inner.reset_stats());
     }
 
     /// Installs (or with None removes) the callable that replaces the driver's sends.
@@ -1561,15 +1621,13 @@ impl PyLogixDriver {
             })
             .py()?;
         let mut defs = Self::defs(slf)?;
-        if cache {
-            if let Some(cached) = defs.tags(py) {
-                let found = tags
-                    .iter()
-                    .map(|t| cached.get_item(&t.tag_name))
-                    .collect::<PyResult<Option<Vec<_>>>>()?;
-                if let Some(found) = found {
-                    return PyList::new(py, found);
-                }
+        if cache && let Some(cached) = defs.tags(py) {
+            let found = tags
+                .iter()
+                .map(|t| cached.get_item(&t.tag_name))
+                .collect::<PyResult<Option<Vec<_>>>>()?;
+            if let Some(found) = found {
+                return PyList::new(py, found);
             }
         }
         defs.tag_dicts(py, &tags, &[])
@@ -1580,10 +1638,12 @@ impl PyLogixDriver {
         py.detach(|| self.inner.check_tag_table()).py()
     }
 
-    fn get_tag_info<'py>(&self, py: Python<'py>, tag_name: &str) -> PyResult<Bound<'py, PyAny>> {
+    /// Resolves (and lazily loads) a tag or member; the wrapper reads the result from `tags`. Raises the core's
+    /// error.
+    fn get_tag_info(&self, py: Python<'_>, tag_name: &str) -> PyResult<()> {
         sync_log_level(py);
-        let info = py.detach(|| self.inner.get_tag_info_py(tag_name)).py()?;
-        pyobj_to_py(py, &info)
+        py.detach(|| self.inner.get_tag_info(tag_name).map(drop))
+            .py()
     }
 
     /// The reference driver's `tags`: {name: tag dict}, type classes included, kept until the definitions
@@ -1629,19 +1689,9 @@ impl PyLogixDriver {
     }
 
     /// The reference driver's `info` (a new dict).
-    fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let info = py.detach(|| self.inner.info_py());
-        let dict = pyobj_to_py(py, &info)?;
-        // PyObj has no bytes: the status word is rendered as a list of its two byte values
-        if let Ok(d) = dict.cast::<PyDict>() {
-            if let Some(status) = d.get_item(pyo3::intern!(py, "status"))? {
-                if let Ok(list) = status.cast::<PyList>() {
-                    let bytes: Vec<u8> = list.extract()?;
-                    d.set_item(pyo3::intern!(py, "status"), PyBytes::new(py, &bytes))?;
-                }
-            }
-        }
-        Ok(dict)
+    fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let info = py.detach(|| self.inner.info());
+        controller_info(py, &info)
     }
 
     /// Shares the tag definitions of another connection to the same controller.
@@ -1656,14 +1706,7 @@ impl PyLogixDriver {
     }
 
     fn read<'py>(&self, py: Python<'py>, tags: Vec<String>) -> PyResult<Bound<'py, PyList>> {
-        sync_log_level(py);
-        let results = py
-            .detach(|| {
-                let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-                self.inner.read(&refs)
-            })
-            .py()?;
-        tag_results(py, &results)
+        session::read(py, &self.inner, tags)
     }
 
     fn write<'py>(
@@ -1671,15 +1714,10 @@ impl PyLogixDriver {
         py: Python<'py>,
         items: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let (names, values, objects) = write_items(items)?;
-        sync_log_level(py);
-        let results = py
-            .detach(|| self.inner.write(&pairs(&names, values)))
-            .py()?;
-        written_results(py, &results, &objects)
+        session::write(py, &self.inner, items)
     }
 
-    #[pyo3(signature = (tag_names, language=0x007F, encoding="utf-8"))]
+    #[pyo3(signature = (tag_names, language=DEFAULT_LANGUAGE, encoding="utf-8"))]
     fn get_tag_descriptions<'py>(
         &self,
         py: Python<'py>,
@@ -1838,6 +1876,60 @@ impl PyTrend {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ status
+
+/// The lookup tables of `ciplink.cip.status_info`: name -> list of (key, text) sorted by key.
+#[pyfunction]
+fn status_tables(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    use ciplink::status as s;
+    let tables = PyDict::new(py);
+    tables.set_item("service_status", s::SERVICE_STATUS)?;
+    tables.set_item("extend_codes", s::EXTEND_CODES)?;
+    tables.set_item("encap_status", s::ENCAP_STATUS)?;
+    tables.set_item("keyswitch", s::KEYSWITCH)?;
+    tables.set_item("external_access", s::EXTERNAL_ACCESS)?;
+    tables.set_item("states", s::STATES)?;
+    tables.set_item("product_types", s::PRODUCT_TYPES)?;
+    tables.set_item("vendors", s::VENDORS)?;
+    tables.set_item("pccc_error", s::PCCC_ERROR_CODE)?;
+    Ok(tables)
+}
+
+/// Text of a CIP general status.
+#[pyfunction]
+fn service_status_text(status: u8) -> String {
+    ciplink::status::service_status_text(status)
+}
+
+/// Text of the extended status after the general status at `msg[start]`, None if there is none.
+#[pyfunction]
+fn extended_status_text(msg: &[u8], start: usize) -> Option<String> {
+    ciplink::status::extended_status_text(msg, start)
+}
+
+/// The first extended status word after the general status at `msg[start]`, None if there is none.
+#[pyfunction]
+fn extended_status_code(msg: &[u8], start: usize) -> Option<u16> {
+    ciplink::status::extended_status_code(msg, start)
+}
+
+/// The `ErrorKind` value of a CIP general status and its first extended status word.
+#[pyfunction]
+#[pyo3(signature = (status, ext=None))]
+fn status_kind(status: u8, ext: Option<u16>) -> &'static str {
+    ciplink::status::status_kind(status, ext).as_str()
+}
+
+/// The metadata credentials sealed into the library: (certificate, DER private key).
+#[pyfunction]
+fn load_metadata_bundle(py: Python<'_>) -> PyResult<(Bound<'_, PyBytes>, Bound<'_, PyBytes>)> {
+    let (certificate, private_key) = ciplink::logix::bundle::load_bundled().py()?;
+    Ok((
+        PyBytes::new(py, &certificate),
+        PyBytes::new(py, &private_key),
+    ))
+}
+
 // ------------------------------------------------------------------------------------------------ module
 
 static LOGGER: PyLogger = PyLogger;
@@ -1853,11 +1945,20 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySlcDriver>()?;
     m.add_class::<PyLogixDriver>()?;
     m.add_class::<s7plus::PyS7PlusDriver>()?;
+    m.add_class::<s7::PyS7Driver>()?;
+    m.add_class::<opcua::PyOpcUaDriver>()?;
     m.add_class::<PyTrend>()?;
     m.add_class::<PySubscription>()?;
+    m.add_class::<session::PyCanceller>()?;
     m.add_class::<server::PyTagServer>()?;
     m.add_class::<adapter::PyAdapter>()?;
     m.add_class::<modbus::PyModbusDriver>()?;
     m.add_function(wrap_pyfunction!(server::server_main, m)?)?;
+    m.add_function(wrap_pyfunction!(status_tables, m)?)?;
+    m.add_function(wrap_pyfunction!(service_status_text, m)?)?;
+    m.add_function(wrap_pyfunction!(extended_status_text, m)?)?;
+    m.add_function(wrap_pyfunction!(extended_status_code, m)?)?;
+    m.add_function(wrap_pyfunction!(status_kind, m)?)?;
+    m.add_function(wrap_pyfunction!(load_metadata_bundle, m)?)?;
     Ok(())
 }

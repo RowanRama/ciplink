@@ -6,24 +6,16 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 
-use crate::browse::{AppInfo, Node, PortInfo, Scan};
-use crate::cip::{CipConnection, CipDriver, CipOptions, GenericMessage, GenericReply, TagResult};
-use crate::identity::{ListIdentity, ModuleIdentity};
+use crate::cip::{CipConnection, CipDriver, CipOptions, DEFAULT_VSN, TagResult, VENDOR_ID};
+use crate::codes::service;
+use crate::identity::ListIdentity;
 use crate::packets::{Reply, ReplyKind};
-use crate::session::{
-    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions,
-    SubscribeOptions, Subscription,
-};
+use crate::session::{Protocol, Session, SessionOptions, Traffic};
 use crate::slc::pccc::{
     self, Address, DataFile, FILE_DIRECTORY_CHUNK, Requestor, SLC_REPLY_START, Sys0Info,
 };
 use crate::transport::{Connector, Transport, tcp_connector};
 use crate::{Error, ErrorKind, Result, TagError, Value};
-
-/// The vendor ID the CIP driver sends in its Forward Open, and so in every PCCC requestor ID.
-const VENDOR_ID: [u8; 2] = [0x09, 0x10];
-/// The vendor serial number before the first Forward Open (Python's `_cfg["vsn"]` default).
-const DEFAULT_VSN: [u8; 4] = [0x09, 0x10, 0x19, 0x71];
 
 /// An EtherNet/IP driver for the data files of SLC 500 and MicroLogix processors.
 ///
@@ -33,6 +25,16 @@ const DEFAULT_VSN: [u8; 4] = [0x09, 0x10, 0x19, 0x71];
 /// concurrent reads are not merged (each caller's addresses are read as its own call). A driver from
 /// [`new`](Self::new) reconnects in the background and keeps the link alive; one from
 /// [`with_connector`](Self::with_connector) does neither.
+///
+/// Open, read, write, subscribe and the connection state are the [`Driver`](crate::Driver) trait's, the CIP
+/// connection's settings, generic messages and browsing the [`Cip`](crate::Cip) trait's
+/// (`use ciplink::prelude::*;`).
+///
+/// **Reads** take data file addresses, one request each; add a word count in braces to read several elements
+/// (`N7:0{10}`). A PCCC or CIP error is the result's error; an invalid address is a RequestError (the addresses
+/// before it have been read), and a connection failure is a CommError. **Writes** go one request each; a
+/// multi-element address (`N7:0{3}`) takes a list of at least that many values, and a value that does not fit is
+/// a RequestError.
 pub struct SlcDriver {
     cip: Arc<CipDriver>,
     session: Session<Slc>,
@@ -48,7 +50,7 @@ impl SlcDriver {
     }
 
     /// A driver for `path` (`ip[:port][/slot]` or `ip/port/link/...`) over TCP; not connected until
-    /// [`open`](Self::open). It reconnects and keeps the link alive ([`SessionOptions::default`]).
+    /// [`open`](crate::Driver::open). It reconnects and keeps the link alive ([`SessionOptions::default`]).
     pub fn new(path: &str, options: CipOptions) -> Result<Self> {
         Self::with_session(path, options, SessionOptions::default(), tcp_connector())
     }
@@ -85,7 +87,8 @@ impl SlcDriver {
     ///
     /// Calls through it bypass the session queue: they serialize on the connection's lock against the
     /// session thread, are not packed and do not reconnect; prefer this driver's own methods. Do not call
-    /// `SlcDriver` methods while holding its [`lock`](CipDriver::lock) guard, or the call deadlocks.
+    /// `SlcDriver` methods while holding its [`lock`](CipDriver::lock) guard, or the call deadlocks. A setting
+    /// changed through it shows in this driver's accessors after the next request.
     pub fn cip(&self) -> &CipDriver {
         &self.cip
     }
@@ -97,96 +100,14 @@ impl SlcDriver {
         self.session.call(f).wait()
     }
 
-    /// Opens the transport and registers a session; Ok(false) if the target refused the session.
-    pub fn open(&self) -> Result<bool> {
-        self.session.open().wait()
-    }
-
-    /// Closes the CIP connection and the session. Queued requests fail with `CommError("driver closed")`,
-    /// subscriptions end and reconnecting stops.
-    pub fn close(&self) -> Result<()> {
-        self.session.close()
-    }
-
-    /// Stops the session and callback threads and fails pending requests without closing the connection (what
-    /// drop does). The next request starts the session thread again.
-    pub fn stop(&self) {
-        self.session.stop();
-    }
-
-    /// True while a session is registered. Never waits for a request or a reconnect.
-    pub fn connected(&self) -> bool {
-        self.cip.connected()
-    }
-
     /// True while the CIP connection (Forward Open) is open. Never waits for a request or a reconnect.
     pub fn target_connected(&self) -> bool {
         self.cip.target_connected()
     }
 
-    /// Where the link is: closed, connected, or reconnecting in the background. Never blocks on I/O.
-    pub fn connection_state(&self) -> ConnectionState {
-        self.session.state()
-    }
-
-    /// Sets (or with None removes) the connection callback; see
-    /// [`LogixDriver::set_connection_callback`](crate::logix::driver::LogixDriver::set_connection_callback).
-    pub fn set_connection_callback(&self, callback: Option<ConnectionCallback>) {
-        self.session.set_connection_callback(callback);
-    }
-
-    /// Maximum connected message size.
-    pub fn connection_size(&self) -> u16 {
-        self.cip.connection_size()
-    }
-
-    /// Sets the connection size used by the next Forward Open.
-    pub fn set_connection_size(&self, size: u16) -> Result<()> {
-        self.cip.set_connection_size(size)
-    }
-
-    /// The socket timeout.
-    pub fn socket_timeout(&self) -> Option<Duration> {
-        self.cip.socket_timeout()
-    }
-
-    /// Sets the socket timeout.
-    pub fn set_socket_timeout(&self, timeout: Option<Duration>) -> Result<()> {
-        self.cip.set_socket_timeout(timeout)
-    }
-
     /// Identifies the target at `path` (SLC path rules) with ListIdentity over a session of its own.
     pub fn list_identity(path: &str) -> Result<Option<ListIdentity>> {
         CipDriver::list_identity_with(path, Self::default_options(), tcp_connector(), true)
-    }
-
-    /// Reads data file addresses, one request each; add a word count in braces to read several elements
-    /// (`N7:0{10}`). A PCCC or CIP error is the result's error; an invalid address is a RequestError (the
-    /// addresses before it have been read), and a connection failure is a CommError.
-    pub fn read(&self, addresses: &[&str]) -> Result<Vec<TagResult>> {
-        self.read_async(addresses).wait()
-    }
-
-    /// [`read`](Self::read) without waiting.
-    pub fn read_async(&self, addresses: &[&str]) -> Handle<Vec<TagResult>> {
-        self.session.read(addresses)
-    }
-
-    /// Writes values to data file addresses, one request each; a multi-element address (`N7:0{3}`) takes a
-    /// list of at least that many values. Errors as [`read`](Self::read); a value that does not fit is a
-    /// RequestError.
-    pub fn write(&self, items: &[(&str, Value)]) -> Result<Vec<TagResult>> {
-        self.write_async(items).wait()
-    }
-
-    /// [`write`](Self::write) without waiting.
-    pub fn write_async(&self, items: &[(&str, Value)]) -> Handle<Vec<TagResult>> {
-        self.session.write(items)
-    }
-
-    /// Reads `addresses` every `options.interval` and delivers those that changed (see [`Subscription`]).
-    pub fn subscribe(&self, addresses: &[&str], options: SubscribeOptions) -> Result<Subscription> {
-        self.session.subscribe(addresses, options)
     }
 
     /// The processor type (catalog number such as `1766-LEC`), None if the processor reported an error.
@@ -209,79 +130,38 @@ impl SlcDriver {
     pub fn get_file_directory(&self) -> Result<IndexMap<String, DataFile>> {
         self.run(|slc| slc.get_file_directory())
     }
+}
 
-    /// Sends a generic CIP message.
-    pub fn generic_message(&self, msg: &GenericMessage) -> Result<GenericReply> {
-        let msg = msg.clone();
-        self.run(move |slc| slc.cip.generic_message(&msg))
+impl crate::Driver for SlcDriver {
+    fn session(&self) -> &dyn crate::driver::SessionCore {
+        &self.session
     }
 
-    /// Sends a connected CIP message (without sequence count) with the next sequence count and returns the
-    /// raw reply frame. Does not open the CIP connection.
-    pub fn send_connected_raw(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let message = message.to_vec();
-        self.run(move |slc| slc.cip.send_connected_raw(&message))
+    fn connected(&self) -> bool {
+        self.cip.connected()
     }
+}
 
-    /// Sends an unconnected CIP message and returns the raw reply frame.
-    pub fn send_unconnected_raw(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let message = message.to_vec();
-        self.run(move |slc| slc.cip.send_unconnected_raw(&message))
-    }
-
-    /// The identity of the module in `slot` of the rack at the end of the connection path.
-    pub fn get_module_info(&self, slot: i64) -> Result<ModuleIdentity> {
-        self.run(move |slc| slc.cip.get_module_info(slot))
-    }
-
-    /// The identity of the device at `route` (see [`crate::browse`]).
-    pub fn identity_at(&self, route: &str) -> Result<ModuleIdentity> {
-        let route = route.to_owned();
-        self.run(move |slc| slc.cip.identity_at(&route))
-    }
-
-    /// What the ciplink device at `route` runs, None for any other device (see [`crate::browse::AppInfo`]).
-    pub fn app_at(&self, route: &str) -> Result<Option<AppInfo>> {
-        let route = route.to_owned();
-        self.run(move |slc| slc.cip.app_at(&route))
-    }
-
-    /// The ports of the device at `route` (see [`crate::browse`]).
-    pub fn ports_at(&self, route: &str) -> Result<Vec<PortInfo>> {
-        let route = route.to_owned();
-        self.run(move |slc| slc.cip.ports_at(&route))
-    }
-
-    fn scan(&self, route: &str, port: u16, nodes: Option<&[String]>) -> Result<Scan> {
-        let route = route.to_owned();
-        let nodes = nodes.map(<[String]>::to_vec);
-        self.run(move |slc| slc.cip.lock().scan(&route, port, nodes.as_deref()))
-    }
-
-    /// Probes the slots, nodes or IP addresses on `port` of the device at `route` from `workers` connections
-    /// at once; the nodes in address order (see [`crate::browse`]).
-    pub fn browse_port(
+impl crate::driver::CipHooks for SlcDriver {
+    fn with_connection<R: Send + 'static>(
         &self,
-        route: &str,
-        port: u16,
-        nodes: Option<&[String]>,
-        workers: usize,
-    ) -> Result<Vec<Node>> {
-        Ok(self.scan(route, port, nodes)?.collect(workers))
+        f: impl FnOnce(&mut CipConnection) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        self.run(move |slc| f(&mut slc.cip.lock()))
     }
 
-    /// [`browse_port`](Self::browse_port), calling `found` with each node as it answers until it returns
-    /// false.
-    pub fn scan_port(
-        &self,
-        route: &str,
-        port: u16,
-        nodes: Option<&[String]>,
-        workers: usize,
-        found: &mut dyn FnMut(Node) -> bool,
-    ) -> Result<()> {
-        self.scan(route, port, nodes)?.run(workers, found);
-        Ok(())
+    fn update_connection<R>(&self, f: impl FnOnce(&mut CipConnection) -> R) -> R {
+        self.session.update(|slc| f(&mut slc.cip.lock()))
+    }
+}
+
+impl crate::Cip for SlcDriver {
+    fn connection_size(&self) -> u16 {
+        self.session.facts().connection_size
+    }
+
+    fn socket_timeout(&self) -> Option<Duration> {
+        self.session.facts().socket_timeout
     }
 }
 
@@ -293,9 +173,35 @@ pub(crate) struct Slc {
     vsn: Arc<Mutex<[u8; 4]>>,
 }
 
+/// What [`SlcDriver`]'s accessors read without waiting for the request in flight.
+pub(crate) struct SlcFacts {
+    connection_size: u16,
+    socket_timeout: Option<Duration>,
+}
+
 impl Protocol for Slc {
+    type Facts = SlcFacts;
+
+    fn facts(&self, _: Option<&SlcFacts>) -> SlcFacts {
+        let conn = self.cip.lock();
+        SlcFacts {
+            connection_size: conn.connection_size(),
+            socket_timeout: conn.socket_timeout(),
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        let conn = self.cip.lock();
+        format!("{}:{}", conn.host(), conn.port())
+    }
+
     fn open(&mut self) -> Result<bool> {
         self.cip.open() // a session only, as before sessions
+    }
+
+    /// As `open`, failing with the cause (the OS error of a failed connect) for the reconnect events.
+    fn reopen(&mut self) -> Result<bool> {
+        self.cip.lock().open_with_cause()
     }
 
     fn close(&mut self) -> Result<()> {
@@ -326,6 +232,10 @@ impl Protocol for Slc {
 
     fn keep_alive(&mut self) -> Result<()> {
         self.cip.lock().keep_alive()
+    }
+
+    fn attach_traffic(&mut self, traffic: Arc<Traffic>) {
+        self.cip.lock().set_traffic(traffic);
     }
 }
 
@@ -589,7 +499,10 @@ struct VsnWatch {
 fn forward_open_vsn(frame: &[u8]) -> Option<[u8; 4]> {
     let header = frame.get(..46)?;
     let is_forward_open = header[0] == 0x6F
-        && matches!(header[40], 0x54 | 0x5B)
+        && matches!(
+            header[40],
+            service::FORWARD_OPEN | service::LARGE_FORWARD_OPEN
+        )
         && header[41..46] == [0x02, 0x20, 0x06, 0x24, 0x01];
     if !is_forward_open {
         return None;

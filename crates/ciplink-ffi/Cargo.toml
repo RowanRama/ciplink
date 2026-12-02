@@ -13,8 +13,10 @@ name = "ciplink"
 crate-type = ["cdylib", "staticlib", "lib"]
 
 [dependencies]
-ciplink-core = { package = "ciplink", path = "../ciplink" }
+ciplink-core = { package = "ciplink", path = "../ciplink", features = ["opcua"] }
 ciplink-server = { path = "../ciplink-server" }
+log = "0.4"
+serde = "1"
 indexmap = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
 

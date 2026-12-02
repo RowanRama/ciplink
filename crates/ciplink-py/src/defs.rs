@@ -581,16 +581,16 @@ fn copy_without_classes<'py>(
                     new.set_item(&k, copy)?;
                     continue;
                 }
-            } else if s.is(internal_tags) {
-                if let Ok(members) = v.cast::<PyDict>() {
-                    let copied = PyDict::new(py);
-                    for (name, member) in members.iter() {
-                        let member = member.cast_into::<PyDict>()?;
-                        copied.set_item(name, copy_without_classes(py, &member, copies)?)?;
-                    }
-                    new.set_item(&k, copied)?;
-                    continue;
+            } else if s.is(internal_tags)
+                && let Ok(members) = v.cast::<PyDict>()
+            {
+                let copied = PyDict::new(py);
+                for (name, member) in members.iter() {
+                    let member = member.cast_into::<PyDict>()?;
+                    copied.set_item(name, copy_without_classes(py, &member, copies)?)?;
                 }
+                new.set_item(&k, copied)?;
+                continue;
             }
         }
         new.set_item(&k, &v)?;

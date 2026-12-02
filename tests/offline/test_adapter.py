@@ -49,13 +49,19 @@ def test_bad_config_is_refused():
 def test_stop_wakes_a_waiting_thread(adapter):
     assert adapter.next_event(0.05) is None
     got = []
-    t = threading.Thread(target=lambda: got.append(adapter.next_event()))
+    waiting = threading.Event()
+
+    def wait():
+        waiting.set()
+        got.append(adapter.next_event())  # no timeout: only stop() ends it
+
+    t = threading.Thread(target=wait)
     t.start()
-    time.sleep(0.2)
+    assert waiting.wait(5)
     t0 = time.monotonic()
     adapter.stop()
-    t.join(2)
-    assert not t.is_alive() and time.monotonic() - t0 < 1 and got == [None]
+    t.join(5)
+    assert not t.is_alive() and time.monotonic() - t0 < 5 and got == [None]
     with pytest.raises(RuntimeError):
         adapter.input(100)
     adapter.stop()  # twice is fine
@@ -72,6 +78,17 @@ def test_browsers_read_the_app_line(adapter):
     assert [(a["instance"], a["kind"], a["size"]) for a in app["assemblies"]] == [
         (100, "input", 8), (150, "output", 4), (199, "config", 0)]
     assert nodes[0]["app"] == app
+
+
+def test_session_cap_and_idle_timeout():
+    from ciplink.exceptions import CommError
+
+    with Adapter(inputs={100: 8}, bind="127.0.0.1", port=0, io_port=0, max_sessions=0, idle_timeout=None) as a:
+        host, port = a.address
+        with pytest.raises(CommError):
+            CIPDriver(f"{host}:{port}").open()  # no session allowed: closed at once
+    with pytest.raises(ValueError):
+        Adapter(port=0, io_port=0, idle_timeout=-1)
 
 
 def test_the_package_exports_the_adapter():

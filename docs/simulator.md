@@ -115,6 +115,52 @@ Connect with `ModbusDriver("tcp://127.0.0.1:5020", "tools/sim/example_modbus_map
 | `{"cmd": "clear_faults"}` | clears them |
 | `{"cmd": "requests"}` | the requests received so far |
 
+## OPC UA
+
+A config whose top-level key is `"opcua"` makes the simulator an OPC UA server (port 4840 unless `--port` is given),
+with endpoints for security None and Basic256Sha256 (Sign and SignAndEncrypt); it trusts any client certificate.
+After `listening on` it prints `endpoint opc.tcp://HOST:PORT/` and `namespace N`, the namespace index of its
+variables.
+
+```sh
+cargo run -p ciplink-sim -- --config tools/sim/example_opcua.json --port 4841
+```
+
+Connect with `OpcUaDriver("opc.tcp://127.0.0.1:4841/")`. See [OPC UA client](opcua-client.md). The config:
+
+```json
+{"opcua": {
+  "namespace": "urn:ciplink:sim",
+  "users": {"operator": "secret"},
+  "anonymous": true,
+  "variables": [
+    {"name": "Line1.Speed", "type": "Double", "value": 1.5},
+    {"name": "Line1.Recipe", "type": "Int16", "value": [1, 2, 3]},
+    {"name": "Line1.Locked", "type": "UInt16", "value": 7, "writable": false},
+    {"name": "Line1.Any", "type": "Int32", "value": 5, "untyped": true}
+  ],
+  "max_nodes_per_read": 100,
+  "max_nodes_per_write": 100
+}}
+```
+
+A variable `Line1.Speed` is the node `ns=N;s=Line1.Speed`, organized by the folder `ns=N;s=Line1` under the Objects
+folder. Types are the OPC UA built-in names (Boolean, the integer types, Float, Double, String, DateTime as RFC 3339
+text, ByteString as hex text); a JSON array makes an array variable; an `untyped` variable declares the DataType
+BaseDataType. `max_nodes_per_read` and `max_nodes_per_write` (optional) set the server's operation limits. Clients connect through a relay, so the
+simulator can cut every connection while keeping the sessions (to test reconnecting with session reactivation). Its
+standard input commands:
+
+| Command | Does |
+|---|---|
+| `{"cmd": "value", "name": "Line1.Speed"}` | returns a variable's value |
+| `{"cmd": "set", "name": "Line1.Speed", "value": 2.5}` | sets it; monitored items report the change |
+| `{"cmd": "fault", "fault": {"close_connections": true}}` | injects a fault: `close_connections`, `refuse_connections` |
+| `{"cmd": "clear_faults"}` | clears them |
+
+In Rust, `ciplink_sim::opcua::OpcUaSim::serve` runs the same server in the test process; its `restart` restarts the
+server as a power cycle would (every session and subscription gone, the configured values back).
+
 ## S7comm-plus
 
 A config whose top-level key is `"s7plus"` makes the simulator a Siemens S7-1500 over S7comm-plus with TLS (port 102
@@ -125,8 +171,11 @@ unless `--port` is given). It makes a self-signed certificate at start and print
 cargo run -p ciplink-sim -- --config tools/sim/example_s7plus.json --port 1102
 ```
 
-Connect with `S7PlusDriver("127.0.0.1:1102")`. See [Siemens S7-1500 and S7-1200](s7plus.md). Its standard input
-commands:
+Connect with `S7PlusDriver("127.0.0.1:1102")`. See [Siemens S7-1500 and S7-1200](s7plus.md). Besides `types`
+(UDTs), `dbs` and `areas`, the config takes `fbs` (function blocks by name, with `members`: a DB or FB member whose
+type is an FB name is an FB instance), a `comment` per data block (its block comment), and
+`max_struct_array_bytes` (a whole array of structures larger than this is refused with item error -47, as a CPU
+refuses a large one; its elements still read). Its standard input commands:
 
 | Command | Does |
 |---|---|
@@ -137,3 +186,28 @@ commands:
 | `{"cmd": "change_program"}` | changes the program, as a download would |
 | `{"cmd": "requests"}` | the requests received so far |
 | `{"cmd": "fingerprint"}` | the certificate's SHA-256 |
+
+## Classic S7
+
+A config whose top-level key is `"s7"` makes the simulator a classic S7 CPU over S7comm (ISO-on-TCP, port 102
+unless `--port` is given): I, Q and M areas, data blocks, timers and counters as raw bytes, with its own codec
+(independent of the driver's). Its options: `pdu_size` (largest PDU it negotiates, 480), `tpdu` (largest COTP
+TPDU, 1024), `max_amq`, `remote_tsap` (the only called TSAP it accepts; others get a DR), `put_get` (false answers
+reads and writes with error 0x8104, as a CPU without PUT/GET), the identity it reports in SZL (`order_number`,
+`firmware`, `module_type`, `module_name`, `station_name`, `plant`, `serial_number`), `inputs`, `outputs`,
+`markers` (`{"size": n, "data": {"offset": "hex"}}`), `timers`, `counters` (how many) and `dbs`
+(`[{"number": 1, "size": 64, "data": {"0": "3fc00000"}}]`).
+
+```sh
+cargo run -p ciplink-sim -- --config tools/sim/example_s7.json --port 1102
+```
+
+Connect with `S7Driver("127.0.0.1:1102")`. See [Siemens S7 (classic S7comm)](s7.md). Its standard input commands:
+
+| Command | Does |
+|---|---|
+| `{"cmd": "bytes", "area": "DB", "db": 1, "start": 0, "count": 4}` | returns bytes of an area (`I`, `Q`, `M`, `DB` with `db`, `T`, `C`; timers and counters are 2 bytes each) |
+| `{"cmd": "set_bytes", "area": "M", "start": 10, "values": [0, 7]}` | sets them |
+| `{"cmd": "fault", "fault": {"drop_replies": 1}}` | injects a fault: `delay_ms`, `drop_replies`, `close_connections`, `refuse_connections` (a COTP DR), `item_error` (`{"area", "db", "code"}`: every item of that area fails with the return code), `header_error` (`{"class", "code"}`: reads and writes fail with that error in the header) |
+| `{"cmd": "clear_faults"}` | clears them |
+| `{"cmd": "requests"}`, `{"cmd": "connections"}` | the requests received so far, the connections open now |

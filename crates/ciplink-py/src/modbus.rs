@@ -1,5 +1,6 @@
 //! `ciplink._core.ModbusDriver`: Modbus TCP, RTU and RTU over TCP (`ciplink.ModbusDriver`'s core).
 
+use ciplink::prelude::*;
 use std::time::Duration;
 
 use ciplink::modbus::{
@@ -10,7 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
 use crate::session::{self, PySubscription};
-use crate::{IntoPy, pairs, sync_log_level, tag_results, write_items, written_results};
+use crate::{IntoPy, sync_log_level};
 
 #[pyclass(frozen, module = "ciplink._core", name = "ModbusDriver")]
 pub(crate) struct PyModbusDriver {
@@ -24,7 +25,7 @@ impl Drop for PyModbusDriver {
     }
 }
 
-fn seconds(s: f64, what: &str) -> PyResult<Duration> {
+pub(crate) fn seconds(s: f64, what: &str) -> PyResult<Duration> {
     if s.is_finite() && s > 0.0 {
         Ok(Duration::from_secs_f64(s))
     } else {
@@ -76,7 +77,7 @@ impl PyModbusDriver {
     #[new]
     #[pyo3(signature = (path, map_file=None, socket_timeout=1.0, max_registers=125, max_bits=2000, max_gap=8,
                         word_order="ABCD", write_multiple=false, keep_alive_address=None, reconnect=true,
-                        keep_alive=None))]
+                        keep_alive=None, max_queue=None, request_deadline=None, hex_dump=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         path: &str,
@@ -90,6 +91,9 @@ impl PyModbusDriver {
         keep_alive_address: Option<String>,
         reconnect: bool,
         keep_alive: Option<&Bound<'_, PyAny>>,
+        max_queue: Option<usize>,
+        request_deadline: Option<f64>,
+        hex_dump: bool,
     ) -> PyResult<Self> {
         let map = map_file.map(TagMap::load).transpose().py()?;
         let word_order = WordOrder::parse(word_order).ok_or_else(|| {
@@ -116,6 +120,7 @@ impl PyModbusDriver {
             Some(k) if !k.is_none() => session::session_options(reconnect, Some(k.extract()?))?,
             _ => session::session_options(reconnect, None)?,
         };
+        let session = session::with_limits(session, max_queue, request_deadline, hex_dump)?;
         Ok(PyModbusDriver {
             inner: ModbusDriver::with_session(path, options, session, modbus_connector()).py()?,
         })
@@ -138,19 +143,23 @@ impl PyModbusDriver {
 
     /// 'closed', 'connected' or 'reconnecting'.
     #[getter]
-    fn connection_state(&self) -> &'static str {
-        session::state_name(self.inner.connection_state())
+    fn connection_state(&self, py: Python<'_>) -> &'static str {
+        session::state_name(py.detach(|| self.inner.connection_state()))
+    }
+
+    /// The connection diagnostics as a dict (see `ciplink.subscription._Session.stats`). Never waits for I/O.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let stats = py.detach(|| self.inner.stats());
+        session::stats_dict(py, &stats)
+    }
+
+    /// Zeroes the counters of `stats` and forgets the last error and reconnect cause.
+    fn reset_stats(&self, py: Python<'_>) {
+        py.detach(|| self.inner.reset_stats());
     }
 
     fn read<'py>(&self, py: Python<'py>, tags: Vec<String>) -> PyResult<Bound<'py, PyList>> {
-        sync_log_level(py);
-        let results = py
-            .detach(|| {
-                let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-                self.inner.read(&refs)
-            })
-            .py()?;
-        tag_results(py, &results)
+        session::read(py, &self.inner, tags)
     }
 
     fn write<'py>(
@@ -158,41 +167,27 @@ impl PyModbusDriver {
         py: Python<'py>,
         items: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let (names, values, objects) = write_items(items)?;
-        sync_log_level(py);
-        let results = py
-            .detach(|| self.inner.write(&pairs(&names, values)))
-            .py()?;
-        written_results(py, &results, &objects)
+        session::write(py, &self.inner, items)
     }
 
-    /// Queues a read; `done(results, error)` is called on the driver's callback thread.
-    fn read_async(&self, py: Python<'_>, tags: Vec<String>, done: Py<PyAny>) {
-        sync_log_level(py);
-        let callback = session::completion(done, None);
-        py.detach(|| {
-            let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-            self.inner.read_async(&refs).on_complete(callback);
-        });
+    /// Queues a read; `done(results, error)` is called on the driver's callback thread. Returns its canceller.
+    fn read_async(
+        &self,
+        py: Python<'_>,
+        tags: Vec<String>,
+        done: Py<PyAny>,
+    ) -> session::PyCanceller {
+        session::read_async(py, &self.inner, tags, done)
     }
 
-    /// Queues a write; `done(results, error)` is called on the driver's callback thread.
+    /// Queues a write; `done(results, error)` is called on the driver's callback thread. Returns its canceller.
     fn write_async(
         &self,
         py: Python<'_>,
         items: &Bound<'_, PyAny>,
         done: Py<PyAny>,
-    ) -> PyResult<()> {
-        let (names, values, objects) = write_items(items)?;
-        let callback =
-            session::completion(done, Some(objects.into_iter().map(Bound::unbind).collect()));
-        sync_log_level(py);
-        py.detach(|| {
-            self.inner
-                .write_async(&pairs(&names, values))
-                .on_complete(callback)
-        });
-        Ok(())
+    ) -> PyResult<session::PyCanceller> {
+        session::write_async(py, &self.inner, items, done)
     }
 
     #[pyo3(signature = (tags, interval=1.0, deadband=None))]
@@ -203,14 +198,7 @@ impl PyModbusDriver {
         interval: f64,
         deadband: Option<f64>,
     ) -> PyResult<PySubscription> {
-        let options = session::subscribe_options(interval, deadband)?;
-        let sub = py
-            .detach(|| {
-                let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-                self.inner.subscribe(&refs, options)
-            })
-            .py()?;
-        Ok(PySubscription::new(sub))
+        session::subscribe(py, &self.inner, tags, interval, deadband)
     }
 
     /// Sets (or with None removes) `callback(event, error, attempt, delay)`, called on connection changes.

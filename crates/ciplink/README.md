@@ -1,11 +1,14 @@
 # ciplink
 
-EtherNet/IP (CIP) client driver for Allen-Bradley Logix, Micro800 and SLC/MicroLogix PLCs: the Rust core of the
-[ciplink](https://github.com/RowanRama/ciplink) Python package (a pycomm3 fork), also bound to C, C++ and C#.
+PLC client drivers for Allen-Bradley Logix, Micro800 and SLC/MicroLogix (EtherNet/IP), Siemens S7 (S7comm-plus and
+classic S7comm), Modbus and OPC UA (the `opcua` feature): the Rust core of the
+[ciplink](https://github.com/RowanRama/ciplink) Python package (a pycomm3 fork), also bound to C, C++, C#, Go,
+Java and Node.js.
 The [documentation](https://rowanrama.github.io/ciplink/) has guides with Rust examples next to the other languages'.
 
 ```rust
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
+use ciplink::prelude::*;
 use ciplink::Value;
 
 fn main() -> ciplink::Result<()> {

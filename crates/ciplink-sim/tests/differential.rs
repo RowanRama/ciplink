@@ -5,11 +5,12 @@
 //!
 //! Python runs tools/diff/py_runner.py with `uv run --no-project --isolated --python 3.12` (or the interpreter
 //! named by `CIPLINK_DIFF_PYTHON`) against a simulator served over TCP; Rust uses the in-memory connector. The
-//! test is skipped, with a message, when neither can be started. `CIPLINK_DIFF_ONLY=substring` runs only the
-//! scenarios whose name contains it. Both sides' frames and results are written to
-//! `target/tmp/differential/<scenario>.json`.
+//! test is skipped, with a message, when neither can be started (it fails instead when `CIPLINK_DIFF_REQUIRED=1`,
+//! as in CI). `CIPLINK_DIFF_ONLY=substring` runs only the scenarios whose name contains it. Both sides' frames
+//! and results are written to `target/tmp/differential/<scenario>.json`.
 #![allow(clippy::unwrap_used)]
 
+use ciplink::prelude::*;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -19,10 +20,10 @@ use std::time::Duration;
 use ciplink::cip::{CipOptions, GenericMessage, RoutePath, TagResult};
 use ciplink::epath::LogicalValue;
 use ciplink::identity::ModuleIdentity;
-use ciplink::logix::driver::{LogixDriver, LogixOptions};
+use ciplink::logix::driver::{ControllerInfo, LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
 use ciplink::logix::tag_cache::TagCacheFile;
-use ciplink::logix::types::PyObj;
+use ciplink::logix::types::WithProbes;
 use ciplink::slc::driver::SlcDriver;
 use ciplink::{Error, Value};
 use ciplink_sim::{Fault, LogixConfig, Simulator, TagConfig, TypeConfig};
@@ -70,6 +71,9 @@ impl Python {
             .spawn();
         let mut child = match child {
             Ok(child) => child,
+            Err(e) if std::env::var("CIPLINK_DIFF_REQUIRED").as_deref() == Ok("1") => {
+                panic!("cannot start the reference Python ({e}) and CIPLINK_DIFF_REQUIRED=1")
+            }
             Err(e) => {
                 eprintln!("differential: skipped, cannot start the reference Python ({e})");
                 return None;
@@ -238,32 +242,9 @@ fn settle(sim: &Simulator) {
 
 // ------------------------------------------------------------------------------------------------ encoding
 
-/// A PyObj as tagged JSON (tools/fixtures/fixturelib.py `enc`).
-fn tagged(obj: &PyObj) -> Json {
-    match obj {
-        PyObj::None => Json::Null,
-        PyObj::Bool(b) => json!({ "bool": b }),
-        PyObj::Int(n) => match i64::try_from(*n) {
-            Ok(n) => json!({ "int": n }),
-            Err(_) => json!({ "int": u64::try_from(*n).unwrap() }),
-        },
-        PyObj::Str(s) => json!({ "str": s }),
-        PyObj::List(items) => json!({ "list": items.iter().map(tagged).collect::<Vec<_>>() }),
-        PyObj::Dict(items) => json!({
-            "dict": items.iter().map(|(k, v)| json!([key(k), tagged(v)])).collect::<Vec<_>>()
-        }),
-    }
-}
-
-/// Python's str() of a dict key.
-fn key(k: &PyObj) -> String {
-    match k {
-        PyObj::Str(s) => s.clone(),
-        PyObj::Int(n) => n.to_string(),
-        PyObj::None => "None".into(),
-        PyObj::Bool(b) => if *b { "True" } else { "False" }.into(),
-        other => panic!("key {other:?}"),
-    }
+/// A value's serde JSON (the Python driver's dicts) as tagged JSON (tools/fixtures/fixturelib.py `enc`).
+fn tagged(v: &impl serde::Serialize) -> Json {
+    tagged_json(&serde_json::to_value(v).unwrap())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -280,25 +261,34 @@ fn from_hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The info dict; its status word is bytes in Python, a list of the two bytes in PyObj.
-fn info_json(obj: &PyObj) -> Json {
-    let PyObj::Dict(items) = obj else {
-        return tagged(obj);
+/// serde JSON as tagged JSON: numbers are ints (the model has no floats); a data types dict's None key is "null"
+/// in JSON and "None" in Python.
+fn tagged_json(j: &Json) -> Json {
+    match j {
+        Json::Null => Json::Null,
+        Json::Bool(b) => json!({ "bool": b }),
+        Json::Number(n) => json!({ "int": n }),
+        Json::String(s) => json!({ "str": s }),
+        Json::Array(items) => json!({ "list": items.iter().map(tagged_json).collect::<Vec<_>>() }),
+        Json::Object(items) => json!({
+            "dict": items
+                .iter()
+                .map(|(k, v)| json!([if k == "null" { "None" } else { k }, tagged_json(v)]))
+                .collect::<Vec<_>>()
+        }),
+    }
+}
+
+/// The info dict; its status word is bytes.
+fn info_json(info: &ControllerInfo) -> Json {
+    let Json::Object(items) = serde_json::to_value(info).unwrap() else {
+        panic!("info is not an object")
     };
     let entries: Vec<Json> = items
         .iter()
-        .map(|(k, v)| match (k, v) {
-            (PyObj::Str(s), PyObj::List(bytes)) if s == "status" => {
-                let bytes: Vec<u8> = bytes
-                    .iter()
-                    .map(|b| match b {
-                        PyObj::Int(n) => *n as u8,
-                        other => panic!("status byte {other:?}"),
-                    })
-                    .collect();
-                json!(["status", { "bytes": hex(&bytes) }])
-            }
-            _ => json!([key(k), tagged(v)]),
+        .map(|(k, v)| match k.as_str() {
+            "status" => json!(["status", { "bytes": v["$bytes"] }]),
+            _ => json!([k, tagged_json(v)]),
         })
         .collect();
     json!({ "dict": entries })
@@ -377,7 +367,7 @@ fn tags_json(results: &[TagResult]) -> Json {
 
 fn error_class(e: &Error) -> &'static str {
     match e {
-        Error::Comm(_) => "CommError",
+        Error::Comm { .. } => "CommError",
         Error::Data(_) => "DataError",
         Error::BufferEmpty => "BufferEmptyError",
         Error::Response { .. } => "ResponseError",
@@ -442,11 +432,12 @@ impl Rust {
                 .collect();
             json!({ "list": items })
         });
+        let defs = d.definitions();
         json!({
             "connected": d.connected(),
-            "tags": tagged(&d.tags_py()),
-            "data_types": tagged(&d.data_types_py()),
-            "info": info_json(&d.info_py()),
+            "tags": tagged(&WithProbes::new(&defs.tags, &defs.probes)),
+            "data_types": tagged(&WithProbes::new(&defs.data_types, &defs.probes)),
+            "info": info_json(&d.info()),
             "version": version,
             "use_ids": d.use_instance_ids(),
             "micro800": d.micro800(),
@@ -574,11 +565,11 @@ impl Rust {
                 }
             }
             "check" => json!(self.logix().check_tag_table()?),
-            "tag_info" => tagged(
-                &self
-                    .logix()
-                    .get_tag_info_py(step["name"].as_str().unwrap())?,
-            ),
+            "tag_info" => {
+                let d = self.logix();
+                let info = d.get_tag_info(step["name"].as_str().unwrap())?;
+                tagged(&WithProbes::new(&info, &d.aoi_probes()))
+            }
             "tag_list" => {
                 let d = self.logix();
                 let tags = d.get_tag_list(
@@ -586,7 +577,7 @@ impl Rust {
                     step.get("cache").and_then(Json::as_bool).unwrap_or(true),
                     step.get("filter").and_then(Json::as_str).unwrap_or(""),
                 )?;
-                tagged(&d.tag_list_py(&tags))
+                tagged(&WithProbes::new(&tags[..], &d.aoi_probes()))
             }
             "plc_info" => {
                 let info = self.logix().get_plc_info()?;

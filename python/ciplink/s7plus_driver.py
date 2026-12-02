@@ -26,13 +26,16 @@ class S7PlusDriver(_Session):
     Tag names are TIA style: ``Line1.Conveyor.Speed``, ``Line1.Items[3]``, PLC tags of the I, Q and M areas by their
     bare name (``StartButton``); quotes around a segment are accepted (``"Line1".Speed``).  Values are those of
     :class:`~ciplink.LogixDriver` (structures as dicts, arrays as lists); a result's ``type`` is the S7 type name
-    (``"WORD"``, ``"DTL"``, ``"REAL[50]"``).  Tag comments are not read.
+    (``"WORD"``, ``"DTL"``, ``"REAL[50]"``).  Data block comments are the ``description`` of the blocks in
+    :attr:`tags`; member comments are not read.
 
     The TLS certificate of the PLC is not verified by default: :attr:`certificate_fingerprint` shows the SHA-256
     fingerprint seen at the latest handshake, and ``tls_fingerprint`` pins it (the connection is refused when the
     PLC presents another certificate).
 
-    ``reconnect``, ``keep_alive``, :meth:`read_async`, :meth:`write_async`, :meth:`subscribe` and
+    ``reconnect``, ``keep_alive``, ``max_queue``, ``request_deadline``, ``hex_dump``, :meth:`stats`,
+    :meth:`read_async`, :meth:`write_async`,
+    :meth:`subscribe` and
     :meth:`on_connection` are those of :class:`~ciplink.LogixDriver`.
 
     :param path: ``host`` or ``host:port`` (port 102 by default)
@@ -45,11 +48,12 @@ class S7PlusDriver(_Session):
 
     def __init__(self, path: str, *, socket_timeout: Optional[float] = 10.0, init_tags: bool = True,
                  tls_fingerprint: Optional[str] = None, reconnect: bool = True,
-                 keep_alive: Optional[float] = 15.0):
+                 keep_alive: Optional[float] = 15.0, max_queue: Optional[int] = None,
+                 request_deadline: Optional[float] = None, hex_dump: bool = False):
         self._init_session()
         self._path = path
         self._core = _core.S7PlusDriver(path, socket_timeout, bool(init_tags), tls_fingerprint, bool(reconnect),
-                                        keep_alive)
+                                        keep_alive, max_queue, request_deadline, bool(hex_dump))
 
     def open(self) -> bool:
         """connects, creates a session and browses (``init_tags``); False if the PLC refused the connection"""
@@ -150,10 +154,19 @@ class S7PlusDriver(_Session):
     @property
     def tags(self) -> Dict[str, Dict[str, Any]]:
         """
-        Top-level tags by name: every data block (``kind`` ``'data_block'``, ``type`` its structure type) and every
-        PLC tag of the I, Q and M areas.  Empty before the first browse.
+        Top-level tags by name: every data block (``kind`` ``'data_block'``, ``type`` its structure type,
+        ``description`` its block comment or None) and every PLC tag of the I, Q and M areas.  Empty before the
+        first browse.
         """
         return self._core.tags
+
+    @property
+    def tags_version(self) -> int:
+        """
+        the number of browses whose result differed (0 before the first browse): it changes when the tags or types
+        change, for example after a download or a :meth:`refresh_tags` that found a change
+        """
+        return self._core.tags_version
 
     @property
     def data_types(self) -> Dict[str, Dict[str, Any]]:

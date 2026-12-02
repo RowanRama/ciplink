@@ -17,6 +17,7 @@ use serde_json::{Map, Value as Json, json};
 
 use crate::config::PlcConfig;
 use crate::plc::{Catalog, Factory, Kind, Node, Plc, TypeDef, atomic_size};
+use crate::tagpath;
 
 const STRING_LEN: usize = 82;
 const STRING_SIZE: u64 = 88;
@@ -455,15 +456,10 @@ impl MockPlc {
                 run: (k.clone(), 0),
             });
         }
-        let (prefix, rest) = if name.len() >= 8
-            && name.is_char_boundary(8)
-            && name[..8].eq_ignore_ascii_case("program:")
-        {
-            let dot = name.find('.').ok_or_else(missing)?;
-            (&name[..=dot], &name[dot + 1..])
-        } else {
-            ("", name)
-        };
+        let (prefix, rest) = tagpath::program_split(name);
+        if !prefix.is_empty() && !prefix.ends_with('.') {
+            return Err(missing());
+        }
         let mut parts = Vec::new();
         let mut pos = 0;
         while pos < rest.len() {
@@ -596,20 +592,20 @@ impl MockPlc {
                 .collect::<Result<_, _>>()
                 .map(Value::Array);
         }
-        if def.ty == Ty::Struct {
-            if let Some(udt) = self.udts.get(&def.type_name) {
-                return udt
-                    .members
-                    .iter()
-                    .map(|(m, sub)| {
-                        Ok((
-                            m.clone(),
-                            self.value(&format!("{path}.{m}"), sub, sub.count > 0, now)?,
-                        ))
-                    })
-                    .collect::<Result<_, _>>()
-                    .map(Value::Struct);
-            }
+        if def.ty == Ty::Struct
+            && let Some(udt) = self.udts.get(&def.type_name)
+        {
+            return udt
+                .members
+                .iter()
+                .map(|(m, sub)| {
+                    Ok((
+                        m.clone(),
+                        self.value(&format!("{path}.{m}"), sub, sub.count > 0, now)?,
+                    ))
+                })
+                .collect::<Result<_, _>>()
+                .map(Value::Struct);
         }
         self.leaf(path, def, now)
     }
@@ -749,46 +745,40 @@ impl MockPlc {
             }
             return Ok(out);
         }
-        if def.ty == Ty::Struct {
-            if let Some(udt) = self.udts.get(&def.type_name) {
-                let Value::Struct(members) = value else {
-                    return Err(invalid(&def.type_name, value));
-                };
-                let mut out = Vec::new();
-                for (name, v) in members {
-                    // member names are case-sensitive here
-                    let Some(sub) = udt.members.get(name) else {
-                        return Err(error(
-                            format!("No member {name} in {}", def.type_name),
-                            ErrorKind::BadValue,
-                        ));
-                    };
-                    out.extend(self.writes(
-                        &format!("{path}.{name}"),
-                        sub,
-                        sub.count > 0,
-                        v,
-                        true,
-                    )?);
-                }
-                let missing: Vec<&str> = udt
-                    .members
-                    .keys()
-                    .filter(|m| !members.contains_key(*m))
-                    .map(String::as_str)
-                    .collect();
-                if !missing.is_empty() {
+        if def.ty == Ty::Struct
+            && let Some(udt) = self.udts.get(&def.type_name)
+        {
+            let Value::Struct(members) = value else {
+                return Err(invalid(&def.type_name, value));
+            };
+            let mut out = Vec::new();
+            for (name, v) in members {
+                // member names are case-sensitive here
+                let Some(sub) = udt.members.get(name) else {
                     return Err(error(
-                        format!(
-                            "Missing members {} of {}",
-                            missing.join(", "),
-                            def.type_name
-                        ),
+                        format!("No member {name} in {}", def.type_name),
                         ErrorKind::BadValue,
                     ));
-                }
-                return Ok(out);
+                };
+                out.extend(self.writes(&format!("{path}.{name}"), sub, sub.count > 0, v, true)?);
             }
+            let missing: Vec<&str> = udt
+                .members
+                .keys()
+                .filter(|m| !members.contains_key(*m))
+                .map(String::as_str)
+                .collect();
+            if !missing.is_empty() {
+                return Err(error(
+                    format!(
+                        "Missing members {} of {}",
+                        missing.join(", "),
+                        def.type_name
+                    ),
+                    ErrorKind::BadValue,
+                ));
+            }
+            return Ok(out);
         }
         Ok(vec![(path.to_owned(), check(&def.type_name, value)?)])
     }
@@ -854,6 +844,8 @@ fn node(def: &Def, member: bool, instance_id: Option<u32>, udts: &IndexMap<Strin
         member,
         instance_id,
         structure_size,
+        bool_words: true,
+        lower: Vec::new(),
     }
 }
 
@@ -1119,6 +1111,8 @@ mod tests {
                 member: false,
                 instance_id: Some(2),
                 structure_size: None,
+                bool_words: true,
+                lower: Vec::new(),
             }
         );
         assert_eq!(c.types["Tank"].public, ["Level", "Temp", "Valve"]);

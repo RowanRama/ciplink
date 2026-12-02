@@ -1,5 +1,6 @@
 //! Where a driver connects (the path parser), the byte stream it talks over, and the connectors that open one.
 
+use crate::CommKind;
 use std::fmt;
 use std::io;
 use std::net::TcpStream;
@@ -255,8 +256,12 @@ pub fn modbus_connector() -> ModbusConnector {
     Box::new(|endpoint, timeout| match endpoint {
         Endpoint::Tcp { host, port } | Endpoint::RtuOverTcp { host, port } => {
             let mut stream = tcp_stream(host, *port, Some(timeout))?;
-            Link::set_timeout(&mut stream, timeout)
-                .map_err(|_| Error::comm(format!("Failed to open socket to {host}:{port}")))?;
+            Link::set_timeout(&mut stream, timeout).map_err(|e| {
+                Error::comm(
+                    CommKind::Connect,
+                    format!("Failed to open socket to {host}:{port}: {e}"),
+                )
+            })?;
             Ok(Box::new(stream) as Box<dyn Link>)
         }
         Endpoint::Rtu {
@@ -267,7 +272,10 @@ pub fn modbus_connector() -> ModbusConnector {
             stop_bits,
         } => {
             let fail = |e: serialport::Error| {
-                Error::comm(format!("Failed to open serial port {port}: {e}"))
+                Error::comm(
+                    CommKind::Connect,
+                    format!("Failed to open serial port {port}: {e}"),
+                )
             };
             let serial = serialport::new(port, *baud)
                 .parity(match parity {

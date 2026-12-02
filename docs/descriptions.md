@@ -27,6 +27,7 @@ Each description is a result like a read: the value is the text, and a tag witho
 === "Rust"
 
     ```rust
+    use ciplink::prelude::*; // the Driver and Cip traits
     use ciplink::logix::driver::{LogixDriver, LogixOptions};
     use ciplink::logix::metadata::TextEncoding;
 

@@ -50,8 +50,36 @@
 //! (port 102 when `--port` is not given). After `listening on`, it prints `fingerprint XX:XX:...`, the SHA-256 of
 //! its self-signed certificate, for a client to pin.
 //!
+//! A config with a top-level `"s7"` key serves a classic S7 CPU over S7comm (ISO-on-TCP, port 102 when `--port` is
+//! not given). Its commands:
+//!
+//! ```text
+//! {"cmd": "bytes", "area": "DB", "db": 1, "start": 0, "count": 4}   [63, 192, 0, 0]
+//! {"cmd": "set_bytes", "area": "M", "start": 10, "values": [0, 7]}  areas I, Q, M, DB (with "db"), T, C
+//! {"cmd": "fault", "fault": {...}}   {"drop_replies": n}, {"delay_ms": n}, {"refuse_connections": true},
+//!                                    {"close_connections": true}, {"item_error": {"area", "db", "code"}},
+//!                                    {"header_error": {"class", "code"}}
+//! {"cmd": "clear_faults"}
+//! {"cmd": "requests"}
+//! {"cmd": "connections"}
+//! ```
+//!
+//! A config with a top-level `"opcua"` key serves an OPC UA server instead (port 4840 when `--port` is not given;
+//! see `ciplink_sim::opcua`). After `listening on`, it prints `endpoint opc.tcp://HOST:PORT/` and `namespace N`,
+//! the namespace index of its variables (`ns=N;s=Line1.Speed`). Its commands:
+//!
+//! ```text
+//! {"cmd": "value", "name": "Line1.Speed"}                  1.5
+//! {"cmd": "set", "name": "Line1.Speed", "value": 2.5}      sets it (monitored items report the change)
+//! {"cmd": "fault", "fault": {...}}   {"close_connections": true}, {"refuse_connections": true},
+//!                                    {"drop_replies_from_write": n} (no replies from the nth write request on)
+//! {"cmd": "clear_faults"}
+//! ```
+//!
 //! With `--exit-on-eof` it exits when standard input closes, else it keeps serving.
 
+use ciplink_sim::opcua::{OpcUaSim, OpcUaSimConfig};
+use ciplink_sim::s7::S7Simulator;
 use ciplink_sim::s7plus::S7PlusSimulator;
 use ciplink_sim::{
     Fault, Framing, LogixConfig, ModbusFault, ModbusSim, Simulator, TagConfig, TypeConfig,
@@ -137,6 +165,37 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
         println!("listening on {}", server.addr());
         println!("fingerprint {}", sim.fingerprint());
+        return serve_stdin(exit_on_eof, |line| {
+            let request: Json =
+                serde_json::from_str(line).map_err(|e| format!("invalid JSON: {e}"))?;
+            sim.command(&request)
+        });
+    }
+    if json.as_ref().is_some_and(|json| json.get("s7").is_some()) {
+        let sim = S7Simulator::from_json(text.as_deref().unwrap_or_default())
+            .map_err(|e| e.to_string())?;
+        let port = port.unwrap_or_else(|| "102".to_owned());
+        let addr = format!("{host}:{port}");
+        let server = sim
+            .serve(&addr)
+            .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+        println!("listening on {}", server.addr());
+        return serve_stdin(exit_on_eof, |line| {
+            let request: Json =
+                serde_json::from_str(line).map_err(|e| format!("invalid JSON: {e}"))?;
+            sim.command(&request)
+        });
+    }
+    if json
+        .as_ref()
+        .is_some_and(|json| json.get("opcua").is_some())
+    {
+        let config = OpcUaSimConfig::from_json(text.as_deref().unwrap_or_default())?;
+        let port = port.unwrap_or_else(|| "4840".to_owned());
+        let sim = OpcUaSim::serve(&config, &format!("{host}:{port}"))?;
+        println!("listening on {}", sim.addr());
+        println!("endpoint {}", sim.url());
+        println!("namespace {}", sim.namespace());
         return serve_stdin(exit_on_eof, |line| {
             let request: Json =
                 serde_json::from_str(line).map_err(|e| format!("invalid JSON: {e}"))?;

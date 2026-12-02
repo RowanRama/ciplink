@@ -1,16 +1,17 @@
 //! Request builders and reply parsers for FC 1, 2, 3, 4, 5, 6, 8, 15, 16, 22 and 43/14, and exceptions. Pure.
 
 use super::address::Area;
+use crate::CommKind;
 use crate::{Error, ErrorKind, TagError};
 
 /// Most registers FC03/04 read.
-pub(crate) const MAX_READ_REGISTERS: u16 = 125;
+pub const MAX_READ_REGISTERS: u16 = 125;
 /// Most bits FC01/02 read.
-pub(crate) const MAX_READ_BITS: u16 = 2000;
+pub const MAX_READ_BITS: u16 = 2000;
 /// Most registers FC16 writes.
-pub(crate) const MAX_WRITE_REGISTERS: u16 = 123;
+pub const MAX_WRITE_REGISTERS: u16 = 123;
 /// Most coils FC15 writes.
-pub(crate) const MAX_WRITE_BITS: u16 = 1968;
+pub const MAX_WRITE_BITS: u16 = 1968;
 
 fn with_address(function: u8, address: u16, word: u16) -> Vec<u8> {
     let mut pdu = Vec::with_capacity(5);
@@ -21,22 +22,22 @@ fn with_address(function: u8, address: u16, word: u16) -> Vec<u8> {
 }
 
 /// FC01-04: read `count` registers or bits of `area` from `start`.
-pub(crate) fn read_request(area: Area, start: u16, count: u16) -> Vec<u8> {
+pub fn read_request(area: Area, start: u16, count: u16) -> Vec<u8> {
     with_address(area.read_function(), start, count)
 }
 
 /// FC05 Write Single Coil.
-pub(crate) fn write_coil(address: u16, on: bool) -> Vec<u8> {
+pub fn write_coil(address: u16, on: bool) -> Vec<u8> {
     with_address(5, address, if on { 0xFF00 } else { 0x0000 })
 }
 
 /// FC06 Write Single Register.
-pub(crate) fn write_register(address: u16, value: u16) -> Vec<u8> {
+pub fn write_register(address: u16, value: u16) -> Vec<u8> {
     with_address(6, address, value)
 }
 
 /// FC15 Write Multiple Coils, packed LSB first.
-pub(crate) fn write_coils(address: u16, bits: &[bool]) -> Vec<u8> {
+pub fn write_coils(address: u16, bits: &[bool]) -> Vec<u8> {
     // callers keep bits within MAX_WRITE_BITS
     let count = u16::try_from(bits.len()).unwrap_or(u16::MAX);
     let mut pdu = with_address(15, address, count);
@@ -51,7 +52,7 @@ pub(crate) fn write_coils(address: u16, bits: &[bool]) -> Vec<u8> {
 }
 
 /// FC16 Write Multiple Registers.
-pub(crate) fn write_registers(address: u16, values: &[u16]) -> Vec<u8> {
+pub fn write_registers(address: u16, values: &[u16]) -> Vec<u8> {
     // callers keep values within MAX_WRITE_REGISTERS
     let count = u16::try_from(values.len()).unwrap_or(u16::MAX);
     let mut pdu = with_address(16, address, count);
@@ -63,30 +64,30 @@ pub(crate) fn write_registers(address: u16, values: &[u16]) -> Vec<u8> {
 }
 
 /// FC22 Mask Write Register: the register becomes `(reg & and) | (or & !and)`.
-pub(crate) fn mask_write(address: u16, and: u16, or: u16) -> Vec<u8> {
+pub fn mask_write(address: u16, and: u16, or: u16) -> Vec<u8> {
     let mut pdu = with_address(22, address, and);
     pdu.extend_from_slice(&or.to_be_bytes());
     pdu
 }
 
 /// FC22 masks that set bit `bit` to `on`.
-pub(crate) fn bit_masks(bit: u8, on: bool) -> (u16, u16) {
+pub fn bit_masks(bit: u8, on: bool) -> (u16, u16) {
     (!(1u16 << bit), u16::from(on) << bit)
 }
 
 /// FC08 Diagnostics, sub-function 0000 Return Query Data, data 0000.
-pub(crate) fn diagnostics_echo() -> Vec<u8> {
+pub fn diagnostics_echo() -> Vec<u8> {
     vec![8, 0, 0, 0, 0]
 }
 
 /// FC43 / MEI 14 Read Device Identification: `code` 1 basic, 2 regular; from object `object`.
-pub(crate) fn read_device_id(code: u8, object: u8) -> Vec<u8> {
+pub fn read_device_id(code: u8, object: u8) -> Vec<u8> {
     vec![0x2B, 0x0E, code, object]
 }
 
 /// Why a reply PDU could not be used.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ReplyError {
+pub enum ReplyError {
     /// The device answered with this exception code.
     Exception(u8),
     /// The reply is short, long or inconsistent.
@@ -94,7 +95,7 @@ pub(crate) enum ReplyError {
 }
 
 /// The data of `reply` after its function code, or the exception it carries.
-pub(crate) fn reply_data(function: u8, reply: &[u8]) -> Result<&[u8], ReplyError> {
+pub fn reply_data(function: u8, reply: &[u8]) -> Result<&[u8], ReplyError> {
     match reply {
         [f, code, ..] if *f == function | 0x80 => Err(ReplyError::Exception(*code)),
         [f, data @ ..] if *f == function => Ok(data),
@@ -103,16 +104,14 @@ pub(crate) fn reply_data(function: u8, reply: &[u8]) -> Result<&[u8], ReplyError
 }
 
 /// The registers of an FC03/04 reply to a read of `count`.
-pub(crate) fn parse_registers(
-    function: u8,
-    reply: &[u8],
-    count: u16,
-) -> Result<Vec<u16>, ReplyError> {
+pub fn parse_registers(function: u8, reply: &[u8], count: u16) -> Result<Vec<u16>, ReplyError> {
     let data = reply_data(function, reply)?;
     match data {
         [n, regs @ ..] if usize::from(*n) == regs.len() && regs.len() == usize::from(count) * 2 => {
             Ok(regs
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
                 .collect())
         }
@@ -121,7 +120,7 @@ pub(crate) fn parse_registers(
 }
 
 /// The bits of an FC01/02 reply to a read of `count`, LSB of the first byte first.
-pub(crate) fn parse_bits(function: u8, reply: &[u8], count: u16) -> Result<Vec<bool>, ReplyError> {
+pub fn parse_bits(function: u8, reply: &[u8], count: u16) -> Result<Vec<bool>, ReplyError> {
     let data = reply_data(function, reply)?;
     let count = usize::from(count);
     match data {
@@ -135,7 +134,7 @@ pub(crate) fn parse_bits(function: u8, reply: &[u8], count: u16) -> Result<Vec<b
 }
 
 /// Checks a write reply against its request: FC05/06/15/16 echo address and value or quantity, FC22 echoes all.
-pub(crate) fn check_write_reply(request: &[u8], reply: &[u8]) -> Result<(), ReplyError> {
+pub fn check_write_reply(request: &[u8], reply: &[u8]) -> Result<(), ReplyError> {
     let function = request.first().copied().unwrap_or_default();
     reply_data(function, reply)?;
     let echo = if function == 22 { 7 } else { 5 };
@@ -148,15 +147,17 @@ pub(crate) fn check_write_reply(request: &[u8], reply: &[u8]) -> Result<(), Repl
 
 /// One reply of Read Device Identification.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DeviceIdPage {
+pub struct DeviceIdPage {
+    /// Conformity level.
     pub conformity: u8,
     /// Some(next object id) when more follow.
     pub next: Option<u8>,
+    /// (object id, value) pairs.
     pub objects: Vec<(u8, Vec<u8>)>,
 }
 
 /// Parses an FC43 / MEI 14 reply.
-pub(crate) fn parse_device_id(reply: &[u8]) -> Result<DeviceIdPage, ReplyError> {
+pub fn parse_device_id(reply: &[u8]) -> Result<DeviceIdPage, ReplyError> {
     let data = reply_data(0x2B, reply)?;
     let [0x0E, _code, conformity, more, next, count, rest @ ..] = data else {
         return Err(ReplyError::Bad);
@@ -185,7 +186,7 @@ pub(crate) fn parse_device_id(reply: &[u8]) -> Result<DeviceIdPage, ReplyError> 
 }
 
 /// The name of an exception code.
-pub(crate) fn exception_name(code: u8) -> &'static str {
+pub fn exception_name(code: u8) -> &'static str {
     match code {
         1 => "illegal function",
         2 => "illegal data address",
@@ -201,7 +202,7 @@ pub(crate) fn exception_name(code: u8) -> &'static str {
 }
 
 /// The kind of an exception code; 03 is a bad value on a write and a bad request otherwise.
-pub(crate) fn exception_kind(code: u8, write: bool) -> ErrorKind {
+pub fn exception_kind(code: u8, write: bool) -> ErrorKind {
     match code {
         1 => ErrorKind::BadRequest,
         2 => ErrorKind::NotFound,
@@ -214,7 +215,7 @@ pub(crate) fn exception_kind(code: u8, write: bool) -> ErrorKind {
 }
 
 /// The per-tag error of exception `code` from `unit`.
-pub(crate) fn exception_error(code: u8, unit: u8, write: bool) -> TagError {
+pub fn exception_error(code: u8, unit: u8, write: bool) -> TagError {
     TagError {
         message: format!(
             "Modbus exception 0x{code:02X} ({}) from unit {unit}",
@@ -223,17 +224,23 @@ pub(crate) fn exception_error(code: u8, unit: u8, write: bool) -> TagError {
         kind: exception_kind(code, write),
         status: Some(code),
         ext: None,
+        // gateway path unavailable, gateway target failed to respond
+        comm: match code {
+            0x0A => Some(CommKind::Connect),
+            0x0B => Some(CommKind::Timeout),
+            _ => None,
+        },
     }
 }
 
 /// The ResponseError of exception `code` (send_pdu, device_info).
-pub(crate) fn exception_response(code: u8, unit: u8) -> Error {
+pub fn exception_response(code: u8, unit: u8) -> Error {
     Error::response_tag(exception_error(code, unit, false))
 }
 
 /// The error of a reply that could not be used.
-pub(crate) fn bad_reply(unit: u8) -> TagError {
-    TagError::new(format!("bad reply from unit {unit}"), ErrorKind::Comm)
+pub fn bad_reply(unit: u8) -> TagError {
+    TagError::comm(CommKind::Protocol, format!("bad reply from unit {unit}"))
 }
 
 #[cfg(test)]

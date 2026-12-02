@@ -3,16 +3,18 @@
 //! # Design
 //!
 //! - One opaque handle type, [`CiplinkDriver`], made by [`ciplink_logix_new`], [`ciplink_slc_new`],
-//!   [`ciplink_cip_new`], `ciplink_modbus_new` or [`ciplink_s7plus_new`] (Siemens S7-1500 / S7-1200) and freed
-//!   with [`ciplink_driver_free`]. Calls a driver kind does not support return [`CiplinkStatus::Unsupported`]. A
-//!   handle can be used from several threads at once: a Logix, SLC, Modbus or S7comm-plus driver queues every call
-//!   for its session thread, which does all of the driver's I/O, sends the reads queued together as one read, and
+//!   [`ciplink_cip_new`], `ciplink_modbus_new`, [`ciplink_s7plus_new`] (Siemens S7-1500 / S7-1200),
+//!   `ciplink_s7_new` (classic S7comm) or [`ciplink_opcua_new`] (any OPC UA server) and freed with
+//!   [`ciplink_driver_free`]. Calls a driver kind does not support return [`CiplinkStatus::Unsupported`]. A handle
+//!   can be used from several threads at once: every driver but plain CIP queues every call for its session thread, which does all of the driver's I/O, sends the reads queued together as one read, and
 //!   reconnects in the background after a lost link (option `reconnect`).
 //! - Async reads and writes ([`ciplink_read_async`], [`ciplink_write_async`]) take a completion callback and give
 //!   a [`CiplinkRequest`] handle (poll, wait, free); [`ciplink_subscribe`] gives a [`CiplinkSubscription`];
 //!   [`ciplink_set_connection_callback`] reports connection changes. Every callback runs on the driver's callback
 //!   thread, one at a time, never on the caller's stack; a callback may call the library (the same driver
 //!   included) but must not block for long or unwind.
+//! - [`ciplink_set_log_callback`] passes the library's log (the hex dump of option `hex_dump` included) to a C
+//!   callback; [`ciplink_abi_version`] is the ABI version, `CIPLINK_ABI_VERSION` in the header.
 //! - A controller-side trend is a second handle type, [`CiplinkTrend`], made by [`ciplink_trend_start`] and freed
 //!   with [`ciplink_trend_free`].
 //! - A tag server is a third handle type, [`CiplinkServer`], made by [`ciplink_server_start`] and stopped and
@@ -37,8 +39,12 @@
 //! type, range checked by the driver).
 //!
 //! A tag result is `{"tag": str, "value": value|null, "type": str|null, "error": null|{"message": str,
-//! "kind": str, "status": int|null, "ext": int|null}}`, `kind` being one of `not_found`, `bad_value`,
-//! `bad_request`, `access`, `refused`, `table_changed`, `comm`, `device`, `other`.
+//! "kind": str, "status": int|null, "ext": int|null, "comm": str|null}}`, `kind` being one of `not_found`,
+//! `bad_value`, `bad_request`, `access`, `refused`, `table_changed`, `comm`, `device`, `other`, and `comm` the
+//! kind of a communication failure when it is known: `connect`, `refused`, `dns`, `timeout`, `lost`,
+//! `not_connected`, `reconnecting`, `closed`, `tls`, `protocol`, `queue_full`, `deadline`, `cancelled`, `internal`,
+//! `other` (connection events carry it too). Every JSON shape is the serde shape of the core type
+//! (`docs/dev/json-shapes.md`).
 #![allow(unsafe_code)] // the C ABI needs raw pointers; every unsafe block says why it is sound
 #![warn(missing_docs)]
 
@@ -49,13 +55,15 @@ use ciplink_core::logix::auth::LogixMetadataCredentials;
 use ciplink_core::logix::driver::{LogixDriver, LogixOptions};
 use ciplink_core::logix::metadata::TextEncoding;
 use ciplink_core::logix::trend::{Trend, TrendOptions};
-use ciplink_core::logix::types::PyObj;
+use ciplink_core::logix::types::WithProbes;
 use ciplink_core::modbus::ModbusDriver;
+use ciplink_core::opcua::OpcUaDriver;
+use ciplink_core::prelude::*;
+use ciplink_core::s7::S7Driver;
 use ciplink_core::s7plus::S7PlusDriver;
 use ciplink_core::slc::driver::SlcDriver;
 use ciplink_core::transport::tcp_connector;
-use ciplink_core::{Error, Value};
-use indexmap::IndexMap;
+use ciplink_core::{CommKind, Error, Value};
 use serde_json::{Map, Value as Json};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -88,11 +96,13 @@ pub enum CiplinkStatus {
     Unsupported = 6,
     /// The library panicked (a bug); the handle stays usable.
     Panic = 7,
-    /// [`ciplink_request_wait`] timed out; the request carries on.
+    /// [`ciplink_request_wait`] or [`ciplink_subscription_next`] timed out; the request carries on.
     Timeout = 8,
+    /// The request was cancelled by [`ciplink_request_cancel`] before it was sent (comm kind `cancelled`).
+    Cancelled = 9,
 }
 
-/// A driver handle: a Logix, SLC, plain CIP, Modbus or S7comm-plus driver.
+/// A driver handle: a Logix, SLC, plain CIP, Modbus, S7comm-plus, classic S7 or OPC UA driver.
 pub struct CiplinkDriver {
     driver: Driver,
     last_error: Mutex<Option<String>>,
@@ -104,6 +114,23 @@ enum Driver {
     Cip(CipDriver),
     Modbus(Box<ModbusDriver>),
     S7Plus(Box<S7PlusDriver>),
+    S7(Box<S7Driver>),
+    OpcUa(Box<OpcUaDriver>),
+}
+
+impl Driver {
+    /// The driver as a session driver; the plain CIP driver has none (`what` is the call, for the error).
+    fn session(&self, what: &'static str) -> FfiResult<&dyn ciplink_core::Driver> {
+        Ok(match self {
+            Driver::Logix(d) => d.as_ref(),
+            Driver::Slc(d) => d,
+            Driver::Cip(_) => return Err(FfiError::Unsupported(what)),
+            Driver::Modbus(d) => d.as_ref(),
+            Driver::S7Plus(d) => d.as_ref(),
+            Driver::S7(d) => d.as_ref(),
+            Driver::OpcUa(d) => d.as_ref(),
+        })
+    }
 }
 
 /// A generic CIP message (like a Logix MSG instruction).
@@ -156,16 +183,16 @@ fn status_of(err: &FfiError) -> (CiplinkStatus, String) {
     match err {
         FfiError::Core(e) => {
             let status = match e {
-                Error::Comm(_) => CiplinkStatus::Comm,
+                Error::Comm {
+                    kind: CommKind::Cancelled,
+                    ..
+                } => CiplinkStatus::Cancelled,
+                Error::Comm { .. } => CiplinkStatus::Comm,
                 Error::Data(_) | Error::BufferEmpty => CiplinkStatus::Data,
                 Error::Response { .. } => CiplinkStatus::Response,
                 Error::Request { .. } => CiplinkStatus::Request,
             };
-            let message = match e {
-                Error::BufferEmpty => "buffer empty".to_owned(),
-                e => e.to_string(),
-            };
-            (status, message)
+            (status, e.message())
         }
         FfiError::Invalid(m) => (CiplinkStatus::InvalidArgument, m.clone()),
         FfiError::Unsupported(what) => (
@@ -298,104 +325,20 @@ fn check_out<T>(out: *mut *mut T) -> FfiResult<()> {
 
 // ------------------------------------------------------------------------------------------------ JSON
 
-/// A value as JSON text (see the crate docs for the forms).
-fn value_json(v: &Value, out: &mut String) {
-    fn float(x: f64, debug: String, out: &mut String) {
-        if x.is_finite() {
-            out.push_str(&debug);
-        } else {
-            let name = if x.is_nan() {
-                "NaN"
-            } else if x > 0.0 {
-                "Infinity"
-            } else {
-                "-Infinity"
-            };
-            let _ = write!(out, "{{\"$float\":\"{name}\"}}");
-        }
-    }
-    match v {
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Real(x) => float(f64::from(*x), format!("{x:?}"), out),
-        Value::LReal(x) => float(*x, format!("{x:?}"), out),
-        Value::String(s) => out.push_str(&Json::String(s.clone()).to_string()),
-        Value::Bytes(b) => {
-            out.push_str("{\"$bytes\":\"");
-            for byte in b {
-                let _ = write!(out, "{byte:02x}");
-            }
-            out.push_str("\"}");
-        }
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                value_json(item, out);
-            }
-            out.push(']');
-        }
-        Value::Struct(map) => {
-            out.push('{');
-            for (i, (k, item)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&Json::String(k.clone()).to_string());
-                out.push(':');
-                value_json(item, out);
-            }
-            out.push('}');
-        }
-        other => {
-            let _ = write!(out, "{}", other.as_i128().unwrap_or_default());
-        }
-    }
+/// JSON text of a core type (its serde shape, see `docs/dev/json-shapes.md`).
+fn to_json(v: &impl serde::Serialize) -> String {
+    // every type here serializes to JSON (string map keys only), so this never fails
+    serde_json::to_string(v).unwrap_or_default()
 }
 
 /// A write value from JSON.
 fn json_value(j: &Json) -> FfiResult<Value> {
-    Ok(match j {
-        Json::Null => return Err(FfiError::Invalid("null is not a value".into())),
-        Json::Bool(b) => Value::Bool(*b),
-        Json::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::LInt(i)
-            } else if let Some(u) = n.as_u64() {
-                Value::ULInt(u)
-            } else {
-                Value::LReal(n.as_f64().unwrap_or(f64::NAN))
-            }
-        }
-        Json::String(s) => Value::String(s.clone()),
-        Json::Array(items) => Value::Array(items.iter().map(json_value).collect::<FfiResult<_>>()?),
-        Json::Object(map) => {
-            if map.len() == 1 {
-                if let Some(Json::String(hex)) = map.get("$bytes") {
-                    return Ok(Value::Bytes(parse_hex(hex)?));
-                }
-                if let Some(Json::String(name)) = map.get("$float") {
-                    return Ok(Value::LReal(match name.as_str() {
-                        "NaN" => f64::NAN,
-                        "Infinity" => f64::INFINITY,
-                        "-Infinity" => f64::NEG_INFINITY,
-                        _ => return Err(FfiError::Invalid(format!("bad $float {name:?}"))),
-                    }));
-                }
-            }
-            let mut members = IndexMap::with_capacity(map.len());
-            for (k, v) in map {
-                members.insert(k.clone(), json_value(v)?);
-            }
-            Value::Struct(members)
-        }
-    })
+    <Value as serde::Deserialize>::deserialize(j).map_err(|e| FfiError::Invalid(e.to_string()))
 }
 
 fn parse_hex(hex: &str) -> FfiResult<Vec<u8>> {
     let bad = || FfiError::Invalid(format!("bad $bytes hex {hex:?}"));
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(bad());
     }
     (0..hex.len())
@@ -406,75 +349,6 @@ fn parse_hex(hex: &str) -> FfiResult<Vec<u8>> {
                 .ok_or_else(bad)
         })
         .collect()
-}
-
-fn result_json(r: &TagResult, out: &mut String) {
-    out.push_str("{\"tag\":");
-    out.push_str(&Json::String(r.tag.clone()).to_string());
-    out.push_str(",\"value\":");
-    match &r.value {
-        Some(v) => value_json(v, out),
-        None => out.push_str("null"),
-    }
-    out.push_str(",\"type\":");
-    match &r.data_type {
-        Some(t) => out.push_str(&Json::String(t.clone()).to_string()),
-        None => out.push_str("null"),
-    }
-    out.push_str(",\"error\":");
-    match &r.error {
-        None => out.push_str("null"),
-        Some(e) => {
-            let mut err = Map::new();
-            err.insert("message".into(), Json::String(e.message.clone()));
-            err.insert("kind".into(), Json::String(e.kind.as_str().into()));
-            err.insert("status".into(), e.status.map_or(Json::Null, |s| s.into()));
-            err.insert("ext".into(), e.ext.map_or(Json::Null, |s| s.into()));
-            out.push_str(&Json::Object(err).to_string());
-        }
-    }
-    out.push('}');
-}
-
-fn results_json(results: &[TagResult]) -> String {
-    let mut out = String::from("[");
-    for (i, r) in results.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        result_json(r, &mut out);
-    }
-    out.push(']');
-    out
-}
-
-fn py_json(obj: &PyObj) -> Json {
-    match obj {
-        PyObj::None => Json::Null,
-        PyObj::Bool(b) => Json::Bool(*b),
-        PyObj::Int(i) => i64::try_from(*i)
-            .map(Json::from)
-            .or_else(|_| u64::try_from(*i).map(Json::from))
-            .unwrap_or_else(|_| Json::String(i.to_string())),
-        PyObj::Str(s) => Json::String(s.clone()),
-        PyObj::List(items) => Json::Array(items.iter().map(py_json).collect()),
-        PyObj::Dict(items) => Json::Object(
-            items
-                .iter()
-                .map(|(k, v)| {
-                    let key = match k {
-                        PyObj::Str(s) => s.clone(),
-                        PyObj::None => "null".into(),
-                        other => match py_json(other) {
-                            Json::String(s) => s,
-                            j => j.to_string(),
-                        },
-                    };
-                    (key, py_json(v))
-                })
-                .collect(),
-        ),
-    }
 }
 
 // ------------------------------------------------------------------------------------------------ options
@@ -582,7 +456,10 @@ fn create(
 /// `tag_namespace_filter` (""), `lazy_tags` (false), `tag_cache_file` (null), `reconnect` (reconnect in the
 /// background after an open link is lost, true), `reconnect_min` (seconds before the first attempt, doubled after
 /// each failed one, 0.1), `reconnect_max` (longest wait between attempts, 10), `keep_alive` (seconds without
-/// traffic before a keep-alive request, null for never, 30).
+/// traffic before a keep-alive request, null for never, 30), `max_queue` (most requests waiting in the queue: one
+/// more fails at once with a Comm error, null for no limit, the default), `request_deadline` (seconds a request may
+/// wait in the queue: one taken later fails with a Comm error without being sent, null for no limit, the default),
+/// `hex_dump` (log every request and reply frame as hex at debug level through the Rust `log` facade, false).
 ///
 /// # Safety
 /// `path` and `options_json` are NULL or NUL-terminated strings; `out` is NULL or writable.
@@ -603,7 +480,8 @@ pub unsafe extern "C" fn ciplink_logix_new(
 }
 
 /// Creates an SLC 500 / MicroLogix driver. Options: `socket_timeout` (default 5), `connection_size` (500), and
-/// `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive` as [`ciplink_logix_new`].
+/// `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline`, `hex_dump` as
+/// [`ciplink_logix_new`].
 ///
 /// # Safety
 /// As [`ciplink_logix_new`].
@@ -662,6 +540,8 @@ pub unsafe extern "C" fn ciplink_driver_free(handle: *mut CiplinkDriver) {
             Driver::Cip(d) => d.close(),
             Driver::Modbus(d) => d.close(),
             Driver::S7Plus(d) => d.close(),
+            Driver::S7(d) => d.close(),
+            Driver::OpcUa(d) => d.close(),
         };
     });
 }
@@ -680,11 +560,13 @@ pub unsafe extern "C" fn ciplink_open(handle: *const CiplinkDriver) -> CiplinkSt
             Driver::Cip(d) => d.open()?,
             Driver::Modbus(d) => d.open()?,
             Driver::S7Plus(d) => d.open()?,
+            Driver::S7(d) => d.open()?,
+            Driver::OpcUa(d) => d.open()?,
         };
         if ok {
             Ok(())
         } else {
-            Err(Error::Comm("the target refused the session".into()).into())
+            Err(Error::comm(CommKind::Refused, "the target refused the session").into())
         }
     })
 }
@@ -704,6 +586,8 @@ pub unsafe extern "C" fn ciplink_close(handle: *const CiplinkDriver) -> CiplinkS
             Driver::Cip(d) => d.close()?,
             Driver::Modbus(d) => d.close()?,
             Driver::S7Plus(d) => d.close()?,
+            Driver::S7(d) => d.close()?,
+            Driver::OpcUa(d) => d.close()?,
         }
         Ok(())
     })
@@ -725,6 +609,8 @@ pub unsafe extern "C" fn ciplink_connected(handle: *const CiplinkDriver) -> bool
         Driver::Cip(d) => d.connected(),
         Driver::Modbus(d) => d.connected(),
         Driver::S7Plus(d) => d.connected(),
+        Driver::S7(d) => d.connected(),
+        Driver::OpcUa(d) => d.connected(),
     }))
     .unwrap_or(false)
 }
@@ -750,6 +636,8 @@ pub unsafe extern "C" fn ciplink_connection_size(
             Driver::Cip(d) => d.connection_size(),
             Driver::Modbus(_) => return Err(FfiError::Unsupported("connection_size")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("connection_size")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("connection_size")),
+            Driver::OpcUa(_) => return Err(FfiError::Unsupported("connection_size")),
         };
         // SAFETY: not NULL and the caller passes a writable u16.
         unsafe { *out_size = size };
@@ -780,6 +668,8 @@ pub unsafe extern "C" fn ciplink_set_connection_size(
             Driver::Cip(d) => d.set_connection_size(size)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("set_connection_size")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("set_connection_size")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("set_connection_size")),
+            Driver::OpcUa(_) => return Err(FfiError::Unsupported("set_connection_size")),
         }
         Ok(())
     })
@@ -804,6 +694,8 @@ pub unsafe extern "C" fn ciplink_socket_timeout(
             Driver::Cip(d) => d.socket_timeout(),
             Driver::Modbus(d) => Some(d.socket_timeout()),
             Driver::S7Plus(d) => d.socket_timeout(),
+            Driver::S7(d) => Some(d.socket_timeout()),
+            Driver::OpcUa(_) => return Err(FfiError::Unsupported("socket_timeout")),
         };
         // SAFETY: not NULL and the caller passes a writable double.
         unsafe { *out_seconds = t.map_or(-1.0, |t| t.as_secs_f64()) };
@@ -842,6 +734,12 @@ pub unsafe extern "C" fn ciplink_set_socket_timeout(
                 )
             })?)?,
             Driver::S7Plus(d) => d.set_socket_timeout(timeout)?,
+            Driver::S7(d) => d.set_socket_timeout(timeout.ok_or_else(|| {
+                FfiError::Invalid(
+                    "an S7 driver cannot block forever: socket_timeout must be positive".into(),
+                )
+            })?)?,
+            Driver::OpcUa(_) => return Err(FfiError::Unsupported("set_socket_timeout")),
         }
         Ok(())
     })
@@ -864,14 +762,8 @@ pub unsafe extern "C" fn ciplink_read(
     with_handle(handle, |h| {
         check_out(out_json)?;
         let names = arg_names(tags, count)?;
-        let results = match &h.driver {
-            Driver::Logix(d) => d.read(&names)?,
-            Driver::Slc(d) => d.read(&names)?,
-            Driver::Cip(_) => return Err(FfiError::Unsupported("read")),
-            Driver::Modbus(d) => d.read(&names)?,
-            Driver::S7Plus(d) => d.read(&names)?,
-        };
-        put_string(out_json, results_json(&results))
+        let results = h.driver.session("read")?.read(&names)?;
+        put_string(out_json, to_json(&results))
     })
 }
 
@@ -890,14 +782,8 @@ pub unsafe extern "C" fn ciplink_write(
         check_out(out_json)?;
         let (names, values) = write_items(items_json)?;
         let pairs: Vec<(&str, Value)> = names.iter().map(String::as_str).zip(values).collect();
-        let results = match &h.driver {
-            Driver::Logix(d) => d.write(&pairs)?,
-            Driver::Slc(d) => d.write(&pairs)?,
-            Driver::Cip(_) => return Err(FfiError::Unsupported("write")),
-            Driver::Modbus(d) => d.write(&pairs)?,
-            Driver::S7Plus(d) => d.write(&pairs)?,
-        };
-        put_string(out_json, results_json(&results))
+        let results = h.driver.session("write")?.write(&pairs)?;
+        put_string(out_json, to_json(&results))
     })
 }
 
@@ -948,14 +834,18 @@ pub unsafe extern "C" fn ciplink_tags(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::tags(d));
         }
-        put_string(out_json, py_json(&logix(h, "tags")?.tags_py()).to_string())
+        let defs = logix(h, "tags")?.definitions();
+        put_string(
+            out_json,
+            to_json(&WithProbes::new(&defs.tags, &defs.probes)),
+        )
     })
 }
 
 /// Uploads the tag list of `program` (NULL for controller tags, `"*"` for all, else a program name) as a JSON
 /// array of tag dicts (Logix `get_tag_list`). With `cache` the result replaces the cached definitions
 /// ([`ciplink_tags`]); `tag_namespace_filter` (NULL or `""` for none) keeps only the tags whose name, without
-/// `Program:X.`, starts with it.
+/// `Program:X.`, starts with it. The `aoi` entries are the probes as of just after the upload.
 ///
 /// # Safety
 /// `program` and `tag_namespace_filter` are NULL or NUL-terminated strings; `out_json` is writable.
@@ -976,11 +866,15 @@ pub unsafe extern "C" fn ciplink_tag_list(
         let program = opt_str(program, "program")?;
         let filter = opt_str(tag_namespace_filter, "tag_namespace_filter")?.unwrap_or("");
         let list = d.get_tag_list(program, cache, filter)?;
-        put_string(out_json, py_json(&d.tag_list_py(&list)).to_string())
+        put_string(
+            out_json,
+            to_json(&WithProbes::new(&list[..], &d.aoi_probes())),
+        )
     })
 }
 
-/// The definition of a tag or member (Logix `get_tag_info`) as a JSON object.
+/// The definition of a tag or member (Logix `get_tag_info`) as a JSON object, with the AOI probes as of just
+/// after the call (an `aoi` entry is missing if the definitions were replaced in between).
 ///
 /// # Safety
 /// `tag_name` is a NUL-terminated string; `out_json` is writable.
@@ -996,10 +890,9 @@ pub unsafe extern "C" fn ciplink_tag_info(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::tag_info(d, name)?);
         }
-        put_string(
-            out_json,
-            py_json(&logix(h, "tag_info")?.get_tag_info_py(name)?).to_string(),
-        )
+        let d = logix(h, "tag_info")?;
+        let info = d.get_tag_info(name)?;
+        put_string(out_json, to_json(&WithProbes::new(&info, &d.aoi_probes())))
     })
 }
 
@@ -1017,9 +910,10 @@ pub unsafe extern "C" fn ciplink_data_types(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::data_types(d));
         }
+        let defs = logix(h, "data_types")?.definitions();
         put_string(
             out_json,
-            py_json(&logix(h, "data_types")?.data_types_py()).to_string(),
+            to_json(&WithProbes::new(&defs.data_types, &defs.probes)),
         )
     })
 }
@@ -1038,7 +932,10 @@ pub unsafe extern "C" fn ciplink_info(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::plc_info(d, true)?);
         }
-        put_string(out_json, py_json(&logix(h, "info")?.info_py()).to_string())
+        if let Driver::S7(d) = &h.driver {
+            return put_string(out_json, to_json(&d.cpu_info()?));
+        }
+        put_string(out_json, to_json(&logix(h, "info")?.info()))
     })
 }
 
@@ -1055,7 +952,7 @@ pub unsafe extern "C" fn ciplink_get_plc_time(
         check_out(out_json)?;
         let r = logix(h, "get_plc_time")?.get_plc_time()?;
         let mut out = String::new();
-        result_json(&r, &mut out);
+        out.push_str(&to_json(&r));
         put_string(out_json, out)
     })
 }
@@ -1076,7 +973,7 @@ pub unsafe extern "C" fn ciplink_set_plc_time(
         let us = u64::try_from(microseconds).ok();
         let r = logix(h, "set_plc_time")?.set_plc_time(us)?;
         let mut out = String::new();
-        result_json(&r, &mut out);
+        out.push_str(&to_json(&r));
         put_string(out_json, out)
     })
 }
@@ -1127,9 +1024,11 @@ pub unsafe extern "C" fn ciplink_generic_message(
             Driver::Cip(d) => d.generic_message(&msg)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("generic_message")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("generic_message")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("generic_message")),
+            Driver::OpcUa(_) => return Err(FfiError::Unsupported("generic_message")),
         };
         let mut out = String::new();
-        result_json(&reply.tag, &mut out);
+        out.push_str(&to_json(&reply.tag));
         put_string(out_json, out)
     })
 }
@@ -1173,6 +1072,8 @@ fn raw_send(
             Driver::Cip(d) => d,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("raw CIP send")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("raw CIP send")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("raw CIP send")),
+            Driver::OpcUa(_) => return Err(FfiError::Unsupported("raw CIP send")),
         };
         let reply = match kind {
             Raw::Connected => cip.send_connected_raw(message)?,
@@ -1236,18 +1137,6 @@ pub unsafe extern "C" fn ciplink_send_unconnected(
 
 // ------------------------------------------------------------------------------------------------ controller info
 
-fn value_string(v: &Value) -> String {
-    let mut out = String::new();
-    value_json(v, &mut out);
-    out
-}
-
-fn tag_result_string(r: &TagResult) -> String {
-    let mut out = String::new();
-    result_json(r, &mut out);
-    out
-}
-
 /// Reads the controller program name (Logix `get_plc_name`) as a JSON string.
 ///
 /// # Safety
@@ -1281,13 +1170,13 @@ pub unsafe extern "C" fn ciplink_get_plc_info(
         if let Driver::S7Plus(d) = &h.driver {
             return put_string(out_json, s7plus::plc_info(d, false)?);
         }
-        let info = logix(h, "get_plc_info")?.get_plc_info()?;
-        let mut obj = match parse_json(&value_string(&info.identity.to_value()), "identity")? {
-            Json::Object(m) => m,
-            _ => Map::new(),
-        };
-        obj.insert("keyswitch".into(), Json::String(info.keyswitch));
-        put_string(out_json, Json::Object(obj).to_string())
+        if let Driver::S7(d) = &h.driver {
+            return put_string(out_json, to_json(&d.cpu_info()?));
+        }
+        put_string(
+            out_json,
+            to_json(&logix(h, "get_plc_info")?.get_plc_info()?),
+        )
     })
 }
 
@@ -1309,8 +1198,10 @@ pub unsafe extern "C" fn ciplink_get_module_info(
             Driver::Cip(d) => d.get_module_info(slot)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("get_module_info")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("get_module_info")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("get_module_info")),
+            Driver::OpcUa(_) => return Err(FfiError::Unsupported("get_module_info")),
         };
-        put_string(out_json, value_string(&id.to_value()))
+        put_string(out_json, to_json(&id))
     })
 }
 
@@ -1404,7 +1295,7 @@ pub unsafe extern "C" fn ciplink_get_tag_descriptions(
         let encoding = text_encoding(opt_str(encoding, "encoding")?)?;
         let results =
             logix(h, "get_tag_descriptions")?.get_tag_descriptions(&names, language, encoding)?;
-        put_string(out_json, results_json(&results))
+        put_string(out_json, to_json(&results))
     })
 }
 
@@ -1444,7 +1335,7 @@ pub unsafe extern "C" fn ciplink_authenticate_metadata(
             }
         };
         let r = d.authenticate_metadata(credentials.as_ref());
-        put_string(out_json, tag_result_string(&r))
+        put_string(out_json, to_json(&r))
     })
 }
 
@@ -1492,7 +1383,7 @@ pub unsafe extern "C" fn ciplink_slc_datalog_queue(
                 out.push(',');
             }
             match v {
-                Some(v) => value_json(v, &mut out),
+                Some(v) => out.push_str(&to_json(v)),
                 None => out.push_str("null"),
             }
         }
@@ -1549,11 +1440,11 @@ fn port_json(p: &PortInfo) -> Json {
 
 fn node_json(n: &Node) -> FfiResult<Json> {
     let identity = match &n.identity {
-        Some(id) => parse_json(&value_string(&id.to_value()), "identity")?,
+        Some(id) => serde_json::to_value(id).unwrap_or_default(),
         None => Json::Null,
     };
     let app = match &n.app {
-        Some(app) => parse_json(&value_string(&app.to_value()), "app")?,
+        Some(app) => serde_json::to_value(app.to_value()).unwrap_or_default(),
         None => Json::Null,
     };
     Ok(serde_json::json!({
@@ -1605,8 +1496,10 @@ pub unsafe extern "C" fn ciplink_get_identity(
             Driver::Cip(d) => d.identity_at(route)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("get_identity")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("get_identity")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("get_identity")),
+            Driver::OpcUa(_) => return Err(FfiError::Unsupported("get_identity")),
         };
-        put_string(out_json, value_string(&id.to_value()))
+        put_string(out_json, to_json(&id))
     })
 }
 
@@ -1633,9 +1526,11 @@ pub unsafe extern "C" fn ciplink_get_app(
             Driver::Cip(d) => d.app_at(route)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("get_app")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("get_app")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("get_app")),
+            Driver::OpcUa(_) => return Err(FfiError::Unsupported("get_app")),
         };
         let json = match app {
-            Some(app) => value_string(&app.to_value()),
+            Some(app) => to_json(&app.to_value()),
             None => "null".to_owned(),
         };
         put_string(out_json, json)
@@ -1664,6 +1559,8 @@ pub unsafe extern "C" fn ciplink_get_ports(
             Driver::Cip(d) => d.ports_at(route)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("get_ports")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("get_ports")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("get_ports")),
+            Driver::OpcUa(_) => return Err(FfiError::Unsupported("get_ports")),
         };
         put_string(
             out_json,
@@ -1701,6 +1598,8 @@ pub unsafe extern "C" fn ciplink_browse_port(
             Driver::Cip(d) => d.browse_port(route, port, nodes, workers)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("browse_port")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("browse_port")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("browse_port")),
+            Driver::OpcUa(_) => return Err(FfiError::Unsupported("browse_port")),
         };
         let found = found.iter().map(node_json).collect::<FfiResult<Vec<_>>>()?;
         put_string(out_json, Json::Array(found).to_string())
@@ -1746,6 +1645,8 @@ pub unsafe extern "C" fn ciplink_scan_port(
             Driver::Cip(d) => d.scan_port(route, port, nodes, workers, &mut found)?,
             Driver::Modbus(_) => return Err(FfiError::Unsupported("scan_port")),
             Driver::S7Plus(_) => return Err(FfiError::Unsupported("scan_port")),
+            Driver::S7(_) => return Err(FfiError::Unsupported("scan_port")),
+            Driver::OpcUa(_) => return Err(FfiError::Unsupported("scan_port")),
         }
         failed.map_or(Ok(()), Err)
     })
@@ -1765,12 +1666,7 @@ pub unsafe extern "C" fn ciplink_list_identity(
     guard(None, || {
         check_out(out_json)?;
         let path = arg_str(path, "path")?;
-        let mut out = String::new();
-        match CipDriver::list_identity(path)? {
-            Some(id) => value_json(&id.to_value(), &mut out),
-            None => out.push_str("null"),
-        }
-        put_string(out_json, out)
+        put_string(out_json, to_json(&CipDriver::list_identity(path)?))
     })
 }
 
@@ -1787,15 +1683,7 @@ pub unsafe extern "C" fn ciplink_discover(
     guard(None, || {
         check_out(out_json)?;
         let broadcast = opt_str(broadcast, "broadcast")?.unwrap_or("255.255.255.255");
-        let devices = Value::Array(
-            CipDriver::discover(broadcast)
-                .iter()
-                .map(|d| d.to_value())
-                .collect(),
-        );
-        let mut out = String::new();
-        value_json(&devices, &mut out);
-        put_string(out_json, out)
+        put_string(out_json, to_json(&CipDriver::discover(broadcast)))
     })
 }
 
@@ -1914,7 +1802,7 @@ pub unsafe extern "C" fn ciplink_trend_read(
                 "{{\"timestamp_us\":{},\"elapsed_us\":{},\"values\":",
                 s.timestamp_us, s.elapsed_us
             );
-            value_json(&Value::Array(s.values.clone()), &mut out);
+            out.push_str(&to_json(&s.values));
             out.push('}');
         }
         out.push(']');
@@ -2035,7 +1923,7 @@ pub unsafe extern "C" fn ciplink_server_start(
             }
         }
         let handle = ciplink_server::ServerHandle::start(config, ciplink_server::factory(mock))
-            .map_err(|e| FfiError::Core(Error::Comm(e)))?;
+            .map_err(|e| FfiError::Core(Error::comm(CommKind::Connect, e)))?;
         let server = CiplinkServer {
             handle: Mutex::new(Some(handle)),
         };
@@ -2084,7 +1972,9 @@ pub unsafe extern "C" fn ciplink_server_stop(server: *mut CiplinkServer) -> Cipl
             .unwrap_or_else(|p| p.into_inner())
             .take();
         match handle {
-            Some(h) => h.stop().map_err(|e| FfiError::Core(Error::Comm(e))),
+            Some(h) => h
+                .stop()
+                .map_err(|e| FfiError::Core(Error::comm(CommKind::Other, e))),
             None => Ok(()),
         }
     })
@@ -2094,8 +1984,15 @@ mod adapter;
 pub use adapter::CiplinkAdapter;
 
 mod modbus;
+mod opcua;
+mod s7;
+pub use opcua::{ciplink_opcua_browse, ciplink_opcua_new};
 mod s7plus;
+pub use s7::{ciplink_s7_new, ciplink_s7_pdu_size};
 pub use s7plus::{ciplink_s7plus_fingerprint, ciplink_s7plus_new, ciplink_s7plus_refresh_tags};
+
+mod logging;
+pub use logging::{CiplinkLogCallback, CiplinkLogLevel, ciplink_set_log_callback};
 
 mod session;
 pub use session::{
@@ -2158,6 +2055,17 @@ pub unsafe extern "C" fn ciplink_bytes_free(data: *mut u8, len: usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ciplink_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+}
+
+/// The ABI version this header describes. It goes up by one with every breaking change of the C ABI (a function
+/// removed or its signature, a struct layout, an enum value or an ownership rule changed); additions keep it. A
+/// wrapper compares it with [`ciplink_abi_version`] once, before its first call.
+pub const CIPLINK_ABI_VERSION: u32 = 1;
+
+/// The ABI version of the loaded library: the [`CIPLINK_ABI_VERSION`] of the header it was built with.
+#[unsafe(no_mangle)]
+pub extern "C" fn ciplink_abi_version() -> u32 {
+    CIPLINK_ABI_VERSION
 }
 
 #[cfg(test)]

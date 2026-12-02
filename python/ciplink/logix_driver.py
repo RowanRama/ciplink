@@ -101,6 +101,11 @@ class LogixDriver(CIPDriver, _Session):
     ``reconnect`` (default True): after an open connection is lost, reconnect in the background (keeping the tag
     definitions when the controller's tag table did not change).  ``keep_alive`` (seconds, default 30, None for
     never): after this long without a request, send a small one so the connection is not dropped as idle.
+    ``max_queue`` (default None, no limit): most requests waiting in the driver's queue; one more fails at once
+    with a :class:`~ciplink.exceptions.CommError`.  ``request_deadline`` (seconds, default None, no limit): a request
+    that waited longer in the queue fails with a CommError without being sent.  ``hex_dump`` (default False): log
+    every request and reply frame as hex at DEBUG level on the ``ciplink.traffic`` logger; see :meth:`stats` for the
+    connection's counters.
     The driver can be shared by threads and asyncio tasks: see :meth:`read_async`, :meth:`write_async`,
     :meth:`subscribe` and :meth:`on_connection`.
 
@@ -123,10 +128,13 @@ class LogixDriver(CIPDriver, _Session):
         tag_cache_file: Optional[str] = None,
         reconnect: bool = True,
         keep_alive: Optional[float] = 30.0,
+        max_queue: Optional[int] = None,
+        request_deadline: Optional[float] = None,
+        hex_dump: bool = False,
         **kwargs,
     ):
         self._init_session()
-        self._session_options = (bool(reconnect), keep_alive)
+        self._session_options = (bool(reconnect), keep_alive, max_queue, request_deadline, bool(hex_dump))
         self._init_args = {
             "init_tags": init_tags and not lazy_tags,
             "init_program_tags": init_program_tags,
@@ -397,7 +405,8 @@ class LogixDriver(CIPDriver, _Session):
         """
         :meth:`read` for asyncio: the arguments and results are those of :meth:`read`, and awaiting does not block
         the event loop.  Reads queued while the driver is busy, from any task or thread, go out as one read.
-        Cancelling the awaiting task does not cancel the read.
+        Cancelling the awaiting task (``asyncio.wait_for`` timing out, say) takes the read back if it is still
+        queued; one already sent finishes.
         """
         if not tags:
             return []
@@ -413,7 +422,8 @@ class LogixDriver(CIPDriver, _Session):
         """
         :meth:`write` for asyncio: the arguments and results are those of :meth:`write`.  Writes run in the order
         they were made, after everything queued before them, and are never sent twice.  Cancelling the awaiting
-        task does not cancel the write.
+        task (``asyncio.wait_for`` timing out, say) takes the write back if it is still queued, so it is never
+        sent; one already sent finishes.
         """
         if not tags_values:
             return []

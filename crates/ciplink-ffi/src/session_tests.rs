@@ -315,11 +315,27 @@ fn session_options_are_checked() {
         r#"{"reconnect": false, "reconnect_min": 0.5, "reconnect_max": 2, "keep_alive": null}"#,
     );
     driver(ciplink_slc_new, &server, r#"{"keep_alive": 5}"#);
+    let parse = |text: &str| {
+        let json: Json = serde_json::from_str(text).unwrap();
+        session::session_options(json.as_object().unwrap())
+            .ok()
+            .unwrap()
+    };
+    let limits = parse(r#"{"max_queue": 10, "request_deadline": 2.5}"#);
+    assert_eq!(limits.max_queue, Some(10));
+    assert_eq!(limits.request_deadline, Some(Duration::from_millis(2500)));
+    let none = parse(r#"{"max_queue": null, "request_deadline": null}"#);
+    assert_eq!((none.max_queue, none.request_deadline), (None, None));
+    assert!(!none.hex_dump, "off by default");
+    assert!(parse(r#"{"hex_dump": true}"#).hex_dump);
     for bad in [
         r#"{"reconnect": 1}"#,
         r#"{"reconnect_min": 0}"#,
         r#"{"reconnect_max": "x"}"#,
         r#"{"keep_alive": -1}"#,
+        r#"{"max_queue": -1}"#,
+        r#"{"request_deadline": 0}"#,
+        r#"{"hex_dump": 1}"#,
     ] {
         let path = cstr("127.0.0.1");
         let options = cstr(bad);
@@ -329,6 +345,19 @@ fn session_options_are_checked() {
         assert_eq!(st, CiplinkStatus::InvalidArgument, "{bad}");
         assert!(h.is_null());
     }
+}
+
+#[test]
+fn a_full_queue_fails_a_request_at_once() {
+    let (_sim, server) = serve("example_controller.json");
+    // no room at all: the read is refused before it is queued
+    let d = driver(ciplink_logix_new, &server, r#"{"max_queue": 0}"#);
+    let (st, r) = read_async(&d, &["dint1"], None);
+    assert_eq!(st, CiplinkStatus::Ok);
+    let (st, message) = wait(r, -1);
+    free(r);
+    assert_eq!(st, CiplinkStatus::Comm);
+    assert_eq!(message, "request queue full: 0 requests waiting");
 }
 
 // ------------------------------------------------------------------------------------------------ subscriptions
@@ -401,27 +430,111 @@ fn subscribe_checks_its_arguments() {
         assert_ne!(st, CiplinkStatus::Ok, "{options}");
         assert!(sub.is_null());
     }
-    let tag = cstr("dint1");
-    let ptrs = [tag.as_ptr()];
-    let mut sub = ptr::null_mut();
-    // SAFETY: valid pointers; NULL callback is checked.
-    let st = unsafe {
-        ciplink_subscribe(
-            d.0,
-            ptrs.as_ptr(),
-            1,
-            ptr::null(),
-            None,
-            ptr::null_mut(),
-            &mut sub,
-        )
-    };
-    assert_eq!(st, CiplinkStatus::InvalidArgument);
+    let (st, sub) = subscribe(&d, &["dint1"], "{}", &seen);
+    assert_eq!(st, CiplinkStatus::Ok);
+    let (st, message) = next(sub, 0);
+    assert_eq!(
+        st,
+        CiplinkStatus::InvalidArgument,
+        "a callback subscription"
+    );
+    assert_eq!(
+        message,
+        "this subscription passes its changes to its callback"
+    );
+    // SAFETY: a live subscription, freed once.
+    unsafe { ciplink_subscription_free(sub) };
     let cip = driver(ciplink_cip_new, &server, "");
     assert_eq!(
         subscribe(&cip, &["dint1"], "{}", &seen).0,
         CiplinkStatus::Unsupported
     );
+}
+
+/// A pull subscription (NULL callback).
+fn subscribe_pull(d: &Driver, tags: &[&str], options: &str) -> *mut CiplinkSubscription {
+    let names: Vec<CString> = tags.iter().map(|t| cstr(t)).collect();
+    let ptrs: Vec<*const c_char> = names.iter().map(|c| c.as_ptr()).collect();
+    let options = cstr(options);
+    let mut sub = ptr::null_mut();
+    // SAFETY: valid pointers.
+    let st = unsafe {
+        ciplink_subscribe(
+            d.0,
+            ptrs.as_ptr(),
+            ptrs.len(),
+            options.as_ptr(),
+            None,
+            ptr::null_mut(),
+            &mut sub,
+        )
+    };
+    assert_eq!(st, CiplinkStatus::Ok, "{}", thread_error());
+    sub
+}
+
+/// The next batch of a subscription: status and JSON (or error message).
+fn next(sub: *mut CiplinkSubscription, timeout_ms: i64) -> (CiplinkStatus, String) {
+    let mut out = ptr::null_mut();
+    // SAFETY: a live subscription; `out` is writable.
+    let st = unsafe { ciplink_subscription_next(sub, timeout_ms, &mut out) };
+    if st == CiplinkStatus::Ok {
+        (st, take(out))
+    } else {
+        assert!(out.is_null());
+        (st, thread_error())
+    }
+}
+
+#[test]
+fn a_pull_subscription_gives_batches_and_counts_the_changes_it_dropped() {
+    let (sim, server) = serve("example_controller.json");
+    let d = open(ciplink_logix_new, &server, "{}");
+    let sub = subscribe_pull(&d, &["dint_ary[4]", "int1"], r#"{"interval": 0.02}"#);
+
+    let (st, json) = next(sub, 5000);
+    assert_eq!(st, CiplinkStatus::Ok, "{json}");
+    let first: Json = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        first["results"].as_array().unwrap().len(),
+        2,
+        "every tag first"
+    );
+    assert_eq!(first["results"][0]["value"], serde_json::json!(400));
+    assert_eq!(first["dropped"], 0);
+    assert_eq!(next(sub, 0).0, CiplinkStatus::Timeout, "nothing changed");
+
+    // two changes, each seen by a poll, while nobody takes them: the first is dropped for the second
+    for value in [401, 402] {
+        sim.set_value("dint_ary[4]", &serde_json::json!(value))
+            .unwrap();
+        // a poll received after the change has delivered it once the next poll arrives
+        let after = sim.requests();
+        assert!(until(|| sim.requests() >= after + 2), "polls stopped");
+    }
+    let (st, json) = next(sub, 0);
+    assert_eq!(st, CiplinkStatus::Ok, "{json}");
+    let batch: Json = serde_json::from_str(&json).unwrap();
+    assert_eq!(batch["results"].as_array().unwrap().len(), 1, "{json}");
+    assert_eq!(batch["results"][0]["value"], serde_json::json!(402));
+    assert_eq!(batch["dropped"], 1, "{json}");
+
+    // SAFETY: a live handle.
+    assert_eq!(unsafe { ciplink_close(d.0) }, CiplinkStatus::Ok);
+    let (st, message) = next(sub, -1);
+    assert_eq!(
+        (st, message.as_str()),
+        (CiplinkStatus::Comm, "the subscription has ended")
+    );
+    // SAFETY: a live subscription, freed once; NULL is an argument error.
+    unsafe {
+        ciplink_subscription_free(sub);
+        let mut out = ptr::null_mut();
+        assert_eq!(
+            ciplink_subscription_next(ptr::null(), 0, &mut out),
+            CiplinkStatus::InvalidArgument
+        );
+    }
 }
 
 #[test]
@@ -439,6 +552,120 @@ fn slc_subscriptions_and_async_reads_work() {
     assert_eq!(sim.value("N7:2").unwrap(), serde_json::json!(4321));
     // SAFETY: a live subscription, freed once.
     unsafe { ciplink_subscription_free(sub) };
+}
+
+#[test]
+fn a_subscription_read_that_times_out_delivers_the_comm_kind() {
+    let (sim, server) = serve("example_controller.json");
+    let d = open(
+        ciplink_logix_new,
+        &server,
+        r#"{"socket_timeout": 0.3, "reconnect_min": 0.02, "reconnect_max": 0.1}"#,
+    );
+    let seen = Seen::default();
+    let (st, sub) = subscribe(&d, &["dint1"], r#"{"interval": 0.02}"#, &seen);
+    assert_eq!(st, CiplinkStatus::Ok, "{}", thread_error());
+    assert!(seen.wait_for(|s| !s.is_empty()));
+    sim.inject(Fault::DropReplies(1));
+    assert!(seen.wait_for(|s| s.iter().any(|(_, t)| t.contains("\"comm\":\""))));
+    let failed: Json = seen
+        .texts()
+        .iter()
+        .map(|t| serde_json::from_str::<Json>(t).unwrap())
+        .find(|j| j[0]["error"].is_object())
+        .unwrap();
+    assert_eq!(failed[0]["error"]["kind"], "comm", "{failed}");
+    assert_eq!(failed[0]["error"]["comm"], "timeout", "{failed}");
+    // SAFETY: a live subscription, freed once.
+    unsafe { ciplink_subscription_free(sub) };
+}
+
+// ------------------------------------------------------------------------------------------------ stats
+
+fn stats(d: &Driver) -> Json {
+    let mut out = ptr::null_mut();
+    // SAFETY: a live handle and a writable out pointer.
+    let st = unsafe { ciplink_stats(d.0, &mut out) };
+    assert_eq!(st, CiplinkStatus::Ok, "{}", thread_error());
+    serde_json::from_str(&take(out)).unwrap()
+}
+
+fn until(mut f: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
+fn stats_count_requests_an_induced_timeout_and_a_reconnect() {
+    let (sim, server) = serve("example_controller.json");
+    let d = open(
+        ciplink_logix_new,
+        &server,
+        r#"{"socket_timeout": 0.3, "reconnect_min": 0.02, "reconnect_max": 0.1, "hex_dump": true}"#,
+    );
+    let s = stats(&d);
+    assert_eq!(s["state"], "connected");
+    assert!(s["requests"].as_u64().unwrap() > 0, "{s}");
+    assert_eq!(s["requests"], s["replies"]);
+    assert!(s["rtt_avg"].as_f64().unwrap() > 0.0);
+    assert_eq!(
+        (s["errors"].as_u64(), s["reconnects"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert!(s["last_error"].is_null() && s["oldest_queued"].is_null());
+
+    sim.inject(Fault::DropReplies(1));
+    let (_, r) = read_async(&d, &["dint1"], None);
+    let (st, message) = wait(r, -1);
+    free(r);
+    assert_eq!(st, CiplinkStatus::Comm);
+    let s = stats(&d);
+    assert_eq!(
+        (s["errors"].as_u64(), s["timeouts"].as_u64()),
+        (Some(1), Some(1)),
+        "{s}"
+    );
+    assert_eq!(s["last_error"], message.as_str());
+    assert!(s["last_error_time"].as_f64().unwrap() > 1.7e9);
+    assert!(until(|| stats(&d)["reconnects"] == 1), "{}", stats(&d));
+
+    // SAFETY: a live handle.
+    assert_eq!(unsafe { ciplink_reset_stats(d.0) }, CiplinkStatus::Ok);
+    let s = stats(&d);
+    assert_eq!(
+        (s["requests"].as_u64(), s["reconnects"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert_eq!(s["state"], "connected");
+}
+
+#[test]
+fn stats_are_unsupported_for_a_plain_cip_driver() {
+    let (_sim, server) = serve("example_controller.json");
+    let d = driver(ciplink_cip_new, &server, "");
+    let mut out = ptr::null_mut();
+    // SAFETY: a live handle and a writable out pointer.
+    assert_eq!(
+        unsafe { ciplink_stats(d.0, &mut out) },
+        CiplinkStatus::Unsupported
+    );
+    assert!(out.is_null());
+    // SAFETY: a live handle.
+    assert_eq!(
+        unsafe { ciplink_reset_stats(d.0) },
+        CiplinkStatus::Unsupported
+    );
+    // SAFETY: NULL is allowed.
+    assert_ne!(
+        unsafe { ciplink_stats(ptr::null(), &mut out) },
+        CiplinkStatus::Ok
+    );
 }
 
 // ------------------------------------------------------------------------------------------------ connection state
@@ -483,9 +710,14 @@ fn connection_events_follow_a_lost_link_and_its_reconnect() {
         .collect();
     assert_eq!(events[1]["event"], "disconnected");
     assert!(events[1]["error"].is_string());
+    assert_eq!(events[1]["comm"], "lost", "{}", events[1]);
     assert_eq!(events[2]["event"], "reconnecting");
     assert_eq!(events[2]["attempt"], 1);
     assert_eq!(events[2]["delay"], 0.02);
+    assert_eq!(
+        events[2]["error"], events[1]["error"],
+        "the cause: the loss"
+    );
     assert_eq!(events.last().unwrap()["event"], "connected");
     // SAFETY: a live handle.
     assert_eq!(
@@ -571,6 +803,48 @@ fn close_fails_queued_requests_and_every_done_fires() {
 }
 
 #[test]
+fn a_queued_request_is_cancelled_and_one_in_flight_finishes() {
+    let (sim, server) = serve("example_controller.json");
+    let d = open(ciplink_logix_new, &server, "{}");
+    let seen = Seen::default();
+    sim.set_value("dint_ary[5]", &serde_json::json!(5)).unwrap();
+    // a long hold, so queueing and cancelling the write fits in it even on a slow machine
+    sim.inject(Fault::Delay(Duration::from_millis(2000)));
+    let before = sim.requests();
+    let (st, r) = read_async(&d, &["dint1"], None);
+    assert_eq!(st, CiplinkStatus::Ok);
+    assert!(until(|| sim.requests() > before), "the read never arrived");
+    // the read is in flight (held by the delay), so the write waits in the queue behind it
+    let w = write_async(&d, r#"[["dint_ary[5]", 55]]"#, Some(&seen));
+    // SAFETY: live requests.
+    unsafe {
+        assert!(!ciplink_request_cancel(r), "in flight: not cancelled");
+        assert!(ciplink_request_cancel(w));
+        assert!(!ciplink_request_cancel(w), "already cancelled");
+        assert!(!ciplink_request_cancel(ptr::null()));
+    }
+    assert!(seen.wait_for(|s| s.len() == 1));
+    assert_eq!(
+        seen.items.lock().unwrap()[0],
+        (CiplinkStatus::Cancelled, "request cancelled".to_owned())
+    );
+    assert_eq!(
+        wait(w, 0),
+        (CiplinkStatus::Cancelled, "request cancelled".to_owned())
+    );
+    free(w);
+    let (st, json) = wait(r, -1);
+    assert_eq!(st, CiplinkStatus::Ok, "{json}");
+    free(r);
+    sim.clear_faults();
+    assert_eq!(
+        sim.value("dint_ary[5]").unwrap(),
+        serde_json::json!(5),
+        "never written"
+    );
+}
+
+#[test]
 fn free_with_pending_work_runs_every_callback_before_it_returns() {
     static DONE: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "C" fn count(_: *mut c_void, _: CiplinkStatus, _: *const c_char) {
@@ -645,4 +919,81 @@ fn a_callback_can_call_back_into_the_driver() {
     let (st, text) = ctx.seen.items.lock().unwrap()[0].clone();
     assert_eq!(st, CiplinkStatus::Ok, "{text}");
     assert_eq!(value_of(&text, 0), serde_json::json!(200));
+}
+
+// ------------------------------------------------------------------------------------------------ log
+
+unsafe extern "C" fn on_log(
+    user: *mut c_void,
+    level: CiplinkLogLevel,
+    target: *const c_char,
+    message: *const c_char,
+) {
+    // SAFETY: the test passes a `Seen` that outlives the callback, and strings valid during the call.
+    let (seen, target, message) = unsafe {
+        (
+            &*user.cast::<Seen>(),
+            CStr::from_ptr(target),
+            CStr::from_ptr(message),
+        )
+    };
+    let line = format!(
+        "{level:?} {} {}",
+        target.to_str().unwrap(),
+        message.to_str().unwrap()
+    );
+    seen.push(CiplinkStatus::Ok, &line);
+}
+
+#[test]
+fn the_log_and_the_hex_dump_reach_the_callback_until_it_is_removed() {
+    let (_sim, server) = serve("example_controller.json");
+    // leaked: other tests running now may log through it until it is removed
+    let seen: &'static Seen = Box::leak(Box::default());
+    // SAFETY: a callback that does not unwind; `seen` lives forever.
+    unsafe {
+        assert_eq!(
+            ciplink_set_log_callback(Some(on_log), seen.as_user(), 9),
+            CiplinkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ciplink_set_log_callback(Some(on_log), seen.as_user(), CiplinkLogLevel::Debug as i32),
+            CiplinkStatus::Ok,
+            "{}",
+            thread_error()
+        );
+    }
+    let d = open(ciplink_logix_new, &server, r#"{"hex_dump": true}"#);
+    let names = [cstr("dint1")];
+    let ptrs = [names[0].as_ptr()];
+    let mut out = ptr::null_mut();
+    // SAFETY: valid pointers for the call.
+    assert_eq!(
+        unsafe { ciplink_read(d.0, ptrs.as_ptr(), 1, &mut out) },
+        CiplinkStatus::Ok
+    );
+    take(out);
+    let port = format!("127.0.0.1:{}", server.port());
+    assert!(seen.wait_for(|s| {
+        s.iter().any(|(_, l)| {
+            l.starts_with("Debug ciplink::traffic ") && l.contains(&port) && l.contains(">>>")
+        })
+    }));
+    // SAFETY: NULL turns it off.
+    assert_eq!(
+        unsafe { ciplink_set_log_callback(None, ptr::null_mut(), 0) },
+        CiplinkStatus::Ok
+    );
+    let count = seen.texts().len();
+    // SAFETY: as above.
+    assert_eq!(
+        unsafe { ciplink_read(d.0, ptrs.as_ptr(), 1, &mut out) },
+        CiplinkStatus::Ok
+    );
+    take(out);
+    assert_eq!(
+        seen.texts().len(),
+        count,
+        "nothing after the callback was removed"
+    );
 }

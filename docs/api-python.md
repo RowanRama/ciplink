@@ -90,7 +90,8 @@ with S7PlusDriver("10.20.30.40") as plc:
 - Reads are batched by the PLC's item limit (100 items per request on most CPUs); a tag that fails has its
   `error` set and the others are unaffected.
 - `tags` holds the data blocks and the I, Q and M PLC tags; `data_types` the structure types they use.
-  Descriptions (tag comments) are not read.
+  A data block's comment is its `description` in `tags` (None without one); member comments are not read.
+  `tags_version` changes whenever a browse finds a different symbol table.
 - The certificate is not verified by default. To pin it, pass the fingerprint seen once:
   `S7PlusDriver("10.20.30.40", tls_fingerprint="AB:CD:...")`; another certificate fails `open` with a
   `CommError`.
@@ -98,6 +99,41 @@ with S7PlusDriver("10.20.30.40") as plc:
   multi-dimensional arrays are refused (read or write the whole array).
 
 ::: ciplink.S7PlusDriver
+
+## S7Driver
+
+A Siemens S7-300 / S7-400, or an S7-1200 / S7-1500 with PUT/GET enabled, over classic S7comm. See
+[Siemens S7 (classic S7comm)](s7.md) for the address syntax, the types and setting up the CPU.
+
+```python
+from ciplink import S7Driver
+
+with S7Driver("192.0.2.50", rack=0, slot=2) as plc:
+    speed, label = plc.read("DB1.DBD0:REAL", "DB2.DBB0:STRING[20]")
+    plc.write(("DB1.DBW4:INT", -3), ("Q0.0", True))
+    print(plc.pdu_size, plc.get_plc_info())
+```
+
+::: ciplink.S7Driver
+
+## OPC UA
+
+`OpcUaDriver` is a client for any OPC UA server; see [OPC UA client](opcua-client.md) for security, the NodeId
+syntax and the type mapping. It runs on the same session as `LogixDriver`; its subscriptions are OPC UA monitored
+items.
+
+```python
+from ciplink import OpcUaDriver
+
+with OpcUaDriver("opc.tcp://192.0.2.50:4840", security_policy="Basic256Sha256", security_mode="SignAndEncrypt",
+                 username="operator", password="...", pki_dir="C:/ProgramData/myapp/pki") as ua:
+    print(ua.read("ns=2;s=Line1.Speed", "nsu=urn:example:plc;s=Line1.Count"))
+    ua.write("ns=2;s=Line1.Speed", 2.5)
+    for node in ua.browse("ns=2;s=Line1"):
+        print(node["node_id"], node["data_type"])
+```
+
+::: ciplink.OpcUaDriver
 
 ## Async, subscriptions and connection events
 
@@ -124,10 +160,12 @@ with LogixDriver("10.20.30.100") as plc:
 ```
 
 - `read_async` and `write_async` take the arguments of `read` and `write` and give the same results. Cancelling
-  the awaiting task does not cancel the request.
+  the awaiting task (an `asyncio.wait_for` that times out, say) takes the request back if it is still queued, so it
+  is never sent; one already sent finishes.
 - `subscribe` delivers only the tags that changed (the first delivery has every tag). A tag that fails is
-  delivered with its `error` set, and again once it reads fine. Keep the `Subscription`: dropping it
-  unsubscribes. Closing the driver ends every subscription.
+  delivered with its `error` set, and again once it reads fine. A slow consumer gets the latest value of each
+  changed tag, and `sub.dropped` counts the older changes the last delivery replaced. Keep the `Subscription`:
+  dropping it unsubscribes. Closing the driver ends every subscription.
 - Callbacks (`callback=`, `on_connection`) run on the driver's callback thread, never on the thread doing I/O, so
   they may call the driver. An exception in a callback is reported as unraisable and dropped.
 - `reconnect=True` (default): after an open connection is lost the driver reconnects in the background, waiting
@@ -189,3 +227,25 @@ The CIP types used to decode generic message replies (`data_type=`) and to encod
 ::: ciplink.custom_types
     options:
       show_root_heading: false
+
+## Lookup tables and low-level modules
+
+Besides the classes above, these modules are part of the package and keep their pycomm3 names:
+
+| Module | What |
+|---|---|
+| `ciplink.cip` | the data types above, CIP services and class codes ([CIP reference](cip-reference.md)), path segments, and the tables of `ciplink.cip.status_info` |
+| `ciplink.cip.status_info` | dicts of status and identity texts: `SERVICE_STATUS` and `EXTEND_CODES` (CIP general and extended status), `STATUS` (encapsulation), `PCCC_ERROR_CODE`, `VENDORS` and `PRODUCT_TYPES` (by code and by name), `STATES`, `KEYSWITCH`, `EXTERNAL_ACCESS` |
+| `ciplink.packets` | request and response packets, for `CIPDriver.send`; `ciplink.packets.util` has `request_path`, `get_service_status`, `get_extended_status`, `status_kind`... |
+| `ciplink.const`, `ciplink.logger`, `ciplink.exceptions`, `ciplink.tag` | constants, logging setup ([Logging](logging.md)), exceptions and results |
+
+The status tables and texts are the Rust core's (the same tables every binding uses), built into these dicts when
+the package is imported:
+
+```python
+from ciplink.cip import SERVICE_STATUS, VENDORS
+from ciplink.packets.util import get_service_status
+
+print(SERVICE_STATUS[0x0F], VENDORS[1])      # Permission denied, Rockwell Automation/Allen-Bradley
+print(get_service_status(0x05))
+```

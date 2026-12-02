@@ -5,6 +5,8 @@
 
 mod common;
 
+use ciplink::CommKind;
+use ciplink::prelude::*;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
@@ -317,10 +319,13 @@ fn list_identity_closes_after_a_comm_error() {
     // test_list_identity_skips_subclass_open_and_always_closes (CommError case)
     let fake = Fake::new();
     fake.reply(fake::register_reply(5))
-        .reply_err(Error::comm("timeout"));
+        .reply_err(Error::comm(CommKind::Timeout, "timeout"));
     let result =
         CipDriver::list_identity_with("127.0.0.1/1", CipOptions::default(), fake.connector(), true);
-    assert_eq!(result, Err(Error::comm("failed to receive reply")));
+    assert_eq!(
+        result,
+        Err(Error::comm(CommKind::Timeout, "failed to receive reply"))
+    );
     assert_eq!(fake.closes(), 1);
     assert_eq!(fake.sent().len(), 2); // no unregister on the dropped connection
 }
@@ -392,7 +397,7 @@ fn get_module_info_raises_response_error_on_failed_reply_and_lets_comm_errors_th
     let fake = Fake::new();
     fake.reply(fake::register_reply(1))
         .reply(fake::rr_reply(0x01, 0x05, &[0], &[]))
-        .reply_err(Error::comm("reset"));
+        .reply_err(Error::comm(CommKind::Lost, "reset"));
     let d = driver("192.168.1.100", &fake);
     d.open().unwrap();
     assert_eq!(
@@ -401,7 +406,7 @@ fn get_module_info_raises_response_error_on_failed_reply_and_lets_comm_errors_th
     );
     assert_eq!(
         d.get_module_info(1),
-        Err(Error::comm("failed to receive reply"))
+        Err(Error::comm(CommKind::Lost, "failed to receive reply"))
     );
     assert!(!d.connected());
 }
@@ -440,8 +445,11 @@ fn close_raises_comm_error_when_unregister_fails() {
     fake.reply(fake::register_reply(1));
     let d = driver("192.168.1.100", &fake);
     d.open().unwrap();
-    fake.fail_send(Error::comm("broken"));
-    assert_eq!(d.close(), Err(Error::comm("failed to send message")));
+    fake.fail_send(Error::comm(CommKind::Lost, "broken"));
+    assert_eq!(
+        d.close(),
+        Err(Error::comm(CommKind::Lost, "failed to send message"))
+    );
     assert!(!d.connected());
     assert_eq!(fake.closes(), 1);
 }
@@ -450,12 +458,27 @@ fn close_raises_comm_error_when_unregister_fails() {
 fn open_raises_comm_error_on_connect_fail_and_can_retry() {
     // test_open_raises_commerror_on_connect_fail, test_open_connect_error_leaves_driver_closed
     let fake = Fake::new();
-    fake.fail_connect(Error::comm("Failed to open socket to 192.168.1.100:44818"))
-        .fail_connect(Error::comm("again"));
+    fake.fail_connect(Error::comm(
+        CommKind::Connect,
+        "Failed to open socket to 192.168.1.100:44818",
+    ))
+    .fail_connect(Error::comm(CommKind::Connect, "again"));
     let d = driver("192.168.1.100", &fake);
-    assert_eq!(d.open(), Err(Error::comm("failed to open a connection")));
+    assert_eq!(
+        d.open(),
+        Err(Error::comm(
+            CommKind::Connect,
+            "failed to open a connection"
+        ))
+    );
     assert!(!d.connected());
-    assert_eq!(d.open(), Err(Error::comm("failed to open a connection")));
+    assert_eq!(
+        d.open(),
+        Err(Error::comm(
+            CommKind::Connect,
+            "failed to open a connection"
+        ))
+    );
     assert_eq!(fake.connects().len(), 2);
     fake.reply(fake::register_reply(3));
     assert!(d.open().unwrap());
@@ -581,10 +604,10 @@ fn send_drops_connection_when_reply_does_not_finish() {
     let fake = Fake::new();
     let d = connected_driver(&fake);
     let before = fake.sent().len();
-    fake.reply_err(Error::comm("timed out"));
+    fake.reply_err(Error::comm(CommKind::Timeout, "timed out"));
     assert_eq!(
         d.lock().list_identity(),
-        Err(Error::comm("failed to receive reply"))
+        Err(Error::comm(CommKind::Timeout, "failed to receive reply"))
     );
     let c = d.lock();
     assert!(!c.connected() && !c.target_connected());
@@ -600,10 +623,10 @@ fn send_failure_drops_connection_without_receiving() {
     let fake = Fake::new();
     let d = connected_driver(&fake);
     let receives = fake.receives();
-    fake.fail_send(Error::comm("timed out"));
+    fake.fail_send(Error::comm(CommKind::Timeout, "timed out"));
     assert_eq!(
         d.lock().list_identity(),
-        Err(Error::comm("failed to send message"))
+        Err(Error::comm(CommKind::Timeout, "failed to send message"))
     );
     assert_eq!(fake.receives(), receives);
     assert!(!d.connected());
@@ -727,10 +750,10 @@ fn transport_error_in_forward_open_fallback_keeps_large_forward_open() {
     let fake = Fake::new();
     let d = fo_rejecting(&fake);
     fake.reply(fake::rr_reply(0x5B, 0x08, &[], &[]))
-        .reply_err(Error::comm("timeout"));
+        .reply_err(Error::comm(CommKind::Timeout, "timeout"));
     assert_eq!(
         d.lock().ensure_forward_open("read"),
-        Err(Error::comm("failed to receive reply"))
+        Err(Error::comm(CommKind::Timeout, "failed to receive reply"))
     );
     let c = d.lock();
     assert!(c.extended_forward_open());
@@ -829,11 +852,17 @@ fn unconnected_requests_before_open_are_send_failures() {
     let d = driver("1.2.3.4/bp/0", &fake);
     assert_eq!(
         d.generic_message(&unconnected("u", false, RoutePath::Current)),
-        Err(Error::comm("failed to send message"))
+        Err(Error::comm(
+            CommKind::NotConnected,
+            "failed to send message"
+        ))
     );
     assert_eq!(
         d.get_module_info(1),
-        Err(Error::comm("failed to send message"))
+        Err(Error::comm(
+            CommKind::NotConnected,
+            "failed to send message"
+        ))
     );
     assert!(fake.sent().is_empty() && fake.connects().is_empty());
     assert!(!d.connected());
@@ -890,8 +919,11 @@ fn close_skips_unregister_after_forward_close_drops_the_connection() {
     let fake = Fake::new();
     let d = connected_driver(&fake);
     let before = fake.sent().len();
-    fake.fail_send(Error::comm("timed out"));
-    assert_eq!(d.close(), Err(Error::comm("failed to send message")));
+    fake.fail_send(Error::comm(CommKind::Timeout, "timed out"));
+    assert_eq!(
+        d.close(),
+        Err(Error::comm(CommKind::Timeout, "failed to send message"))
+    );
     assert_eq!(fake.sent().len(), before + 1);
     assert!(!d.connected());
     assert_eq!(fake.closes(), 1);
@@ -944,10 +976,13 @@ fn tcp_connect_failure_is_a_comm_error() {
     let err = TcpTransport::connect("127.0.0.1", port, Some(Duration::from_secs(2)))
         .err()
         .unwrap();
-    assert_eq!(
-        err,
-        Error::comm(format!("Failed to open socket to 127.0.0.1:{port}"))
-    );
+    // the OS error follows the address
+    let Error::Comm { message, .. } = err else {
+        panic!("{err:?}")
+    };
+    let prefix = format!("Failed to open socket to 127.0.0.1:{port}: ");
+    assert!(message.starts_with(&prefix), "{message}");
+    assert!(message.len() > prefix.len(), "{message}");
 }
 
 #[test]

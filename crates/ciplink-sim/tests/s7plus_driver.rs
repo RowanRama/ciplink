@@ -2,6 +2,8 @@
 //! to end over TLS: browse, every type, arrays and structures, batching by the PLC's limits, writes, item
 //! errors, keep-alive, reconnect, async handles, subscriptions and certificate pinning.
 
+use ciplink::CommKind;
+use ciplink::prelude::*;
 use ciplink::s7plus::wire::function;
 use ciplink::s7plus::{S7PlusDriver, S7PlusOptions};
 use ciplink::session::{ConnectionEvent, ConnectionState, SessionOptions, SubscribeOptions};
@@ -75,11 +77,9 @@ fn start(config: &str) -> (S7PlusSimulator, S7PlusServer) {
 }
 
 fn options(pin: Option<String>) -> S7PlusOptions {
-    S7PlusOptions {
-        socket_timeout: Some(Duration::from_secs(5)),
-        init_tags: true,
-        tls_fingerprint: pin,
-    }
+    S7PlusOptions::default()
+        .with_socket_timeout(Some(Duration::from_secs(5)))
+        .with_tls_fingerprint(pin)
 }
 
 fn driver(server: &S7PlusServer, session: SessionOptions) -> S7PlusDriver {
@@ -579,15 +579,26 @@ fn concurrent_async_reads_share_requests_and_writes_keep_their_order() {
     let (sim, server) = start(CONFIG);
     let d = open(&server);
     sim.record(true);
-    sim.inject(S7PlusFault::Delay(Duration::from_millis(200)));
+    // hold the first read in the simulator until the others are queued behind it
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held) = std::sync::mpsc::channel();
+    let mut armed = true;
+    sim.on_request(move |_| {
+        if std::mem::take(&mut armed) {
+            let _ = held_tx.send(());
+            let _ = gate.recv();
+        }
+    });
     let first = d.read_async(&["Line1.Count"]);
-    std::thread::sleep(Duration::from_millis(50));
+    held.recv_timeout(Duration::from_secs(5))
+        .expect("first read held");
     let handles: Vec<_> = ["Line1.Conveyor.Speed", "Mode", "Line1.Count"]
         .iter()
         .map(|t| d.read_async(&[t]))
         .collect();
     let write = d.write_async(&[("Line1.Count", Value::DInt(5))]);
     let after = d.read_async(&["Line1.Count"]);
+    release.send(()).expect("release");
     assert_eq!(
         first.wait().expect("first")[0].value,
         Some(Value::DInt(-300))
@@ -652,9 +663,11 @@ fn keep_alive_requests_go_out_when_idle() {
     let d = driver(&server, session);
     assert!(d.open().expect("open"));
     sim.record(true);
-    std::thread::sleep(Duration::from_millis(400));
-    let keep_alives = requests(&sim, function::GET_VAR_SUB_STREAMED).len();
-    assert!(keep_alives >= 3, "{keep_alives}");
+    let mut keep_alives = 0;
+    wait_for("three keep-alives", || {
+        keep_alives += requests(&sim, function::GET_VAR_SUB_STREAMED).len();
+        keep_alives >= 3
+    });
     assert!(d.connected());
     assert_eq!(value(&d, "Line1.Count"), Value::DInt(-300));
 }
@@ -734,11 +747,11 @@ fn requests_fail_fast_while_the_plc_refuses_and_recover_after() {
     sim.inject(S7PlusFault::RefuseConnections);
     sim.inject(S7PlusFault::CloseConnections);
     let err = d.read(&["Line1.Count"]).expect_err("lost");
-    assert!(matches!(err, Error::Comm(_)), "{err}");
+    assert!(matches!(err, Error::Comm { .. }), "{err}");
     wait_for("reconnecting", || {
         d.connection_state() == ConnectionState::Reconnecting
     });
-    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm(_))));
+    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm { .. })));
     sim.clear_faults();
     wait_for("reconnect", || {
         d.connection_state() == ConnectionState::Connected
@@ -762,14 +775,14 @@ fn error_pdus_and_negative_system_events_drop_the_link() {
     assert_eq!(value(&d, "Line1.Count"), Value::DInt(-300));
 
     sim.inject(S7PlusFault::ErrorPdu);
-    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm(_))));
+    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm { .. })));
     wait_for("reconnect", || {
         d.connection_state() == ConnectionState::Connected
     });
     assert_eq!(value(&d, "Line1.Count"), Value::DInt(-300));
 
     sim.inject(S7PlusFault::SystemEvent { return_value: -1 });
-    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm(_))));
+    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm { .. })));
     wait_for("reconnect", || {
         d.connection_state() == ConnectionState::Connected
     });
@@ -788,10 +801,7 @@ fn a_lost_reply_times_out_and_reconnects() {
     let (sim, server) = start(CONFIG);
     let d = S7PlusDriver::with_session(
         &format!("127.0.0.1:{}", server.port()),
-        S7PlusOptions {
-            socket_timeout: Some(Duration::from_millis(300)),
-            ..options(None)
-        },
+        options(None).with_socket_timeout(Some(Duration::from_millis(300))),
         SessionOptions {
             keep_alive: None,
             ..S7PlusOptions::default_session()
@@ -800,7 +810,7 @@ fn a_lost_reply_times_out_and_reconnects() {
     .expect("driver");
     assert!(d.open().expect("open"));
     sim.inject(S7PlusFault::DropReplies(1));
-    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm(_))));
+    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm { .. })));
     wait_for("reconnect", || {
         d.connection_state() == ConnectionState::Connected
     });
@@ -854,7 +864,7 @@ fn the_certificate_can_be_pinned() {
         .expect("driver");
     let err = d.open().expect_err("wrong pin");
     assert!(
-        matches!(&err, Error::Comm(m) if m.contains("does not match") && m.contains(&other)),
+        matches!(&err, Error::Comm { message: m, kind: CommKind::Tls } if m.contains("does not match") && m.contains(&other)),
         "{err}"
     );
     assert!(!d.connected());
@@ -890,7 +900,7 @@ fn close_deletes_the_session() {
         [function::DELETE_OBJECT]
     );
     wait_for("the connection to end", || sim.connections() == 0);
-    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm(_))));
+    assert!(matches!(d.read(&["Line1.Count"]), Err(Error::Comm { .. })));
 }
 
 #[test]
@@ -931,5 +941,139 @@ fn failed_items_with_a_negative_return_value_keep_the_link() {
     assert_eq!(r[0].error_kind(), Some(ErrorKind::Device));
     assert_eq!(r[1].value, Some(Value::Real(4.0)));
     assert!(d.connected());
+    d.close().expect("close");
+}
+
+/// FBs, a large array of structures and comments (all names invented).
+const PROGRAM: &str = r#"{"s7plus": {
+  "max_read": 5,
+  "max_struct_array_bytes": 40,
+  "types": {"Part": {"members": {"Weight": "REAL", "Count": "DINT"}}},
+  "fbs": {
+    "Valve": {"members": {"Open": "BOOL", "Position": "REAL"}},
+    "Pump": {"members": {
+      "Speed": "INT",
+      "Inlet": "Valve",
+      "Last": "Part",
+      "Stamp": "DTL"}}},
+  "dbs": [{"name": "Plant", "number": 3, "comment": "Pumps of line 1", "members": {
+    "Pump1": "Pump",
+    "Parts": "ARRAY[1..12] OF Part",
+    "Few": "ARRAY[0..1] OF Part"}}]
+}}"#;
+
+#[test]
+fn a_large_array_of_structures_is_read_element_by_element() {
+    let (sim, server) = start(PROGRAM);
+    sim.set_value("Plant.Parts[12].Count", &json!(12))
+        .expect("set");
+    sim.set_value("Plant.Parts[1].Weight", &json!(0.5))
+        .expect("set");
+    sim.set_value("Plant.Few[1].Count", &json!(7)).expect("set");
+    let d = open(&server);
+    sim.record(true);
+    let r = d.read(&["Plant.Parts", "Plant.Few"]).expect("read");
+    let Some(Value::Array(parts)) = &r[0].value else {
+        panic!("Parts: {:?}", r[0].error)
+    };
+    assert_eq!(parts.len(), 12);
+    let Value::Struct(first) = &parts[0] else {
+        panic!("a struct")
+    };
+    assert_eq!(first["Weight"], Value::Real(0.5));
+    let Value::Struct(last) = &parts[11] else {
+        panic!("a struct")
+    };
+    assert_eq!(last["Count"], Value::DInt(12));
+    assert_eq!(r[0].data_type.as_deref(), Some("Part[12]"));
+    // the small array came whole in the first request
+    let Some(Value::Array(few)) = &r[1].value else {
+        panic!("Few: {:?}", r[1].error)
+    };
+    assert_eq!(few.len(), 2);
+    // one request with both, then the 12 elements in requests of the PLC's max_read (5)
+    let sizes: Vec<u32> = requests(&sim, function::GET_MULTI_VARIABLES)
+        .iter()
+        .map(|p| item_count(p))
+        .collect();
+    assert_eq!(sizes, vec![2, 5, 5, 2]);
+    // an element that fails fails the array, with the element named
+    sim.inject(S7PlusFault::ItemError {
+        tag: "Plant.Parts[3]".into(),
+        code: 0x8104_8800_0000_FF80,
+    });
+    let r = d.read(&["Plant.Parts"]).expect("read");
+    let e = r[0].error.as_ref().expect("an error");
+    assert_eq!(e.kind, ErrorKind::Device);
+    assert!(e.message.contains("Plant.Parts[3]"), "{}", e.message);
+    d.close().expect("close");
+}
+
+#[test]
+fn udt_names_and_block_comments_come_from_the_block_list() {
+    let (_sim, server) = start(PROGRAM);
+    let d = open(&server);
+    let tags = d.tags();
+    assert_eq!(
+        tags["Plant"].description.as_deref(),
+        Some("Pumps of line 1")
+    );
+    let types = d.data_types();
+    assert!(types.contains_key("Part"), "{:?}", types.keys());
+    let pump = types
+        .values()
+        .find(|t| t.members.contains_key("Inlet"))
+        .expect("the Pump FB type");
+    assert_eq!(pump.members["Last"].type_name, "Part");
+    let info = d.get_tag_info("Plant.Parts[2]").expect("info");
+    assert_eq!(info.type_name, "Part");
+    assert_eq!(d.tags_version(), 1);
+    d.close().expect("close");
+}
+
+#[test]
+fn an_fb_instance_reads_as_a_structure_of_its_members() {
+    let (sim, server) = start(PROGRAM);
+    sim.set_value("Plant.Pump1.Inlet.Open", &json!(true))
+        .expect("set");
+    sim.set_value("Plant.Pump1.Inlet.Position", &json!(12.5))
+        .expect("set");
+    sim.set_value("Plant.Pump1.Speed", &json!(1450))
+        .expect("set");
+    sim.set_value("Plant.Pump1.Stamp", &json!("2026-11-18T16:34:46.1"))
+        .expect("set");
+    let d = open(&server);
+    assert_eq!(value(&d, "Plant.Pump1.Speed"), Value::Int(1450));
+    let r = d.read(&["Plant.Pump1"]).expect("read").remove(0);
+    let Some(Value::Struct(pump)) = r.value else {
+        panic!("Pump1: {:?} {:?}", r.value, r.error)
+    };
+    assert_eq!(
+        pump.keys().collect::<Vec<_>>(),
+        vec!["Speed", "Inlet", "Last", "Stamp"]
+    );
+    assert_eq!(pump["Speed"], Value::Int(1450));
+    let Value::Struct(inlet) = &pump["Inlet"] else {
+        panic!("a nested FB instance is a struct too")
+    };
+    assert_eq!(inlet["Open"], Value::Bool(true));
+    assert_eq!(inlet["Position"], Value::Real(12.5));
+    let Value::Struct(last) = &pump["Last"] else {
+        panic!("a UDT member is a struct")
+    };
+    assert_eq!(last["Count"], Value::DInt(0));
+    assert_eq!(pump["Stamp"], s("2026-11-18T16:34:46.100000000"));
+    // a member that fails fails the instance, with the member named
+    sim.inject(S7PlusFault::ItemError {
+        tag: "Plant.Pump1.Inlet.Position".into(),
+        code: 0x8104_8800_0000_FF80,
+    });
+    let r = d.read(&["Plant.Pump1"]).expect("read").remove(0);
+    let e = r.error.expect("an error");
+    assert!(
+        e.message.contains("Plant.Pump1.Inlet.Position"),
+        "{}",
+        e.message
+    );
     d.close().expect("close");
 }

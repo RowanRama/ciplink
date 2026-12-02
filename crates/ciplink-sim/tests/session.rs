@@ -2,9 +2,13 @@
 //! write order, reconnect, keep-alive, subscriptions and shutdown, checked on the wire.
 #![allow(clippy::unwrap_used)]
 
+use ciplink::CommKind;
 use ciplink::cip::{CipOptions, TagResult};
+use ciplink::codes::service::{GET_INSTANCE_ATTRIBUTE_LIST, READ_TAG, WRITE_TAG};
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
+use ciplink::logix::types::WithProbes;
+use ciplink::prelude::*;
 use ciplink::session::{ConnectionEvent, ConnectionState, SessionOptions, SubscribeOptions};
 use ciplink::slc::driver::SlcDriver;
 use ciplink::transport::Connector;
@@ -18,9 +22,6 @@ use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE: [u8; 8] = [0x0E, 0x03, 0x20, 0x01, 0x24, 0x01, 0x30, 0x01];
-const READ_TAG: u8 = 0x4C;
-const WRITE_TAG: u8 = 0x4D;
-const SYMBOL_LIST: u8 = 0x55;
 
 fn sim() -> Simulator {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/sim/");
@@ -47,6 +48,7 @@ fn reconnecting(min_ms: u64, max_ms: u64) -> SessionOptions {
         reconnect_min: Duration::from_millis(min_ms),
         reconnect_max: Duration::from_millis(max_ms),
         keep_alive: None,
+        ..SessionOptions::default()
     }
 }
 
@@ -78,6 +80,20 @@ fn hold_next(sim: &Simulator) -> (Sender<()>, Receiver<()>) {
         }
     });
     (release, started)
+}
+
+/// Runs `f` on another thread while `release` holds a request in the simulator: its result, or an error if it did
+/// not answer within WAIT (it waited for the request in flight). The request is released either way.
+fn while_held<R: Send>(release: &Sender<()>, f: impl FnOnce() -> R + Send) -> Result<R, String> {
+    let (tx, rx) = channel();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let _ = tx.send(f());
+        });
+        let answered = rx.recv_timeout(WAIT).map_err(|e| e.to_string());
+        release.send(()).unwrap();
+        answered
+    })
 }
 
 /// The CIP message of a SendUnitData or SendRRData frame.
@@ -132,7 +148,7 @@ fn reconnected(rx: &Receiver<ConnectionEvent>) -> bool {
     false
 }
 
-fn until(what: impl Fn() -> bool) -> bool {
+fn until(mut what: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + WAIT;
     while Instant::now() < deadline {
         if what() {
@@ -141,6 +157,20 @@ fn until(what: impl Fn() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(2));
     }
     false
+}
+
+/// The frames received from now on, once `n` of them are keep-alives (or WAIT has passed).
+fn until_keep_alives(sim: &Simulator, n: usize) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    until(|| {
+        frames.extend(sim.take_received());
+        frames
+            .iter()
+            .filter(|f| message(f) == Some(&KEEP_ALIVE[..]))
+            .count()
+            >= n
+    });
+    frames
 }
 
 // ------------------------------------------------------------------------------------------------ packing
@@ -257,7 +287,7 @@ fn logix_reconnects_after_close_connections() {
     sim.inject(Fault::RefuseConnections);
     sim.inject(Fault::CloseConnections);
     let err = plc.read(&["dint1"]).unwrap_err();
-    assert!(matches!(err, Error::Comm(_)), "{err:?}");
+    assert!(matches!(err, Error::Comm { .. }), "{err:?}");
     assert_eq!(plc.connection_state(), ConnectionState::Reconnecting);
     let fast = plc.read(&["dint1"]).unwrap_err();
     assert!(
@@ -274,8 +304,23 @@ fn logix_reconnects_after_close_connections() {
     let mut delays = Vec::new();
     loop {
         match rx.recv_timeout(WAIT).unwrap() {
-            ConnectionEvent::Reconnecting { attempt, delay } => {
+            ConnectionEvent::Reconnecting {
+                attempt,
+                delay,
+                cause,
+            } => {
                 assert_eq!(attempt as usize, delays.len() + 1);
+                if attempt > 1 {
+                    // the connect's own error, not open()'s `failed to open a connection`
+                    assert_eq!(
+                        cause,
+                        Error::comm(
+                            CommKind::Refused,
+                            "Failed to open socket to 192.0.2.1:44818"
+                        )
+                    );
+                }
+                assert!(matches!(cause, Error::Comm { .. }), "{cause:?}");
                 delays.push(delay);
             }
             ConnectionEvent::Connected => break,
@@ -311,7 +356,7 @@ fn reconnect_keeps_tags_when_the_table_is_unchanged() {
     let plc = logix(&sim, reconnecting(5, 5));
     let tags = plc.tags();
     assert!(!tags.is_empty());
-    let info = plc.info_py();
+    let info = plc.info();
     let description = || {
         plc.get_tag_description("Program:MainProgram.p_dint", 0x7F, TextEncoding::Utf8)
             .unwrap()
@@ -328,10 +373,10 @@ fn reconnect_keeps_tags_when_the_table_is_unchanged() {
         count(&frames, 0x54) + count(&frames, 0x5B) > 0,
         "reconnected"
     );
-    assert_eq!(count(&frames, SYMBOL_LIST), 0);
+    assert_eq!(count(&frames, GET_INSTANCE_ATTRIBUTE_LIST), 0);
     assert_eq!(plc.tags(), tags);
     // the programs, tasks and modules are kept with the tags: program-scoped descriptions still resolve
-    assert_eq!(plc.info_py(), info);
+    assert_eq!(plc.info(), info);
     assert_eq!(description(), described);
 }
 
@@ -353,15 +398,11 @@ fn gated(sim: &Simulator) -> (Connector, Sender<()>, Receiver<()>) {
     (connector, release, entered)
 }
 
-/// Runs `f`, asserting it returns well before a stalled connect would let it.
+/// Runs `f`, asserting it returns before a stalled connect (held for WAIT) would let it.
 fn quick<T>(f: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let got = f();
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        start.elapsed()
-    );
+    assert!(start.elapsed() < WAIT / 2, "{:?}", start.elapsed());
     got
 }
 
@@ -418,7 +459,7 @@ fn reconnect_uploads_when_the_table_changed() {
     sim.record(true);
     sim.clear_faults();
     assert!(reconnected(&rx));
-    assert!(count(&sim.take_received(), SYMBOL_LIST) > 0);
+    assert!(count(&sim.take_received(), GET_INSTANCE_ATTRIBUTE_LIST) > 0);
     assert!(plc.tags().contains_key("fresh"));
     assert_eq!(value(&plc.read(&["fresh"]).unwrap(), 0), Value::DInt(5));
 }
@@ -436,8 +477,7 @@ fn idle_logix_sends_keep_alive() {
         },
     );
     sim.record(true);
-    std::thread::sleep(Duration::from_millis(300));
-    let frames = sim.take_received();
+    let frames = until_keep_alives(&sim, 3);
     let sequences: Vec<u16> = frames
         .iter()
         .filter(|f| message(f) == Some(&KEEP_ALIVE[..]))
@@ -523,8 +563,10 @@ fn dropped_subscription_stops_polling() {
     sub.recv_timeout(WAIT).unwrap();
     assert!(until(|| sim.requests() > 0));
     drop(sub);
-    std::thread::sleep(Duration::from_millis(30));
+    // a read queued after the drop returns once any poll queued before it is done
+    plc.read(&["dint1"]).unwrap();
     let requests = sim.requests();
+    // ten intervals without a poll (a slow machine can only hide a failure here, not cause one)
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(sim.requests(), requests);
 }
@@ -542,7 +584,10 @@ fn close_with_queued_requests_fails_them() {
     std::thread::scope(|s| {
         let closer = s.spawn(|| plc.close());
         for q in queued {
-            assert_eq!(q.wait(), Err(Error::comm("driver closed")));
+            assert_eq!(
+                q.wait(),
+                Err(Error::comm(CommKind::Closed, "driver closed"))
+            );
         }
         release.send(()).unwrap();
         assert_eq!(closer.join().unwrap(), Ok(()));
@@ -551,6 +596,33 @@ fn close_with_queued_requests_fails_them() {
     assert!(!plc.connected());
     assert_eq!(plc.connection_state(), ConnectionState::Closed);
     sim.clear_hook();
+}
+
+#[test]
+fn logix_accessors_answer_while_a_request_is_in_flight() {
+    let sim = sim();
+    let plc = logix(&sim, off());
+    let snapshot = |plc: &LogixDriver| {
+        (
+            plc.connection_size(),
+            plc.socket_timeout(),
+            plc.name(),
+            plc.tags().len(),
+            serde_json::to_string(&WithProbes::new(&plc.tags(), &plc.aoi_probes())).unwrap(),
+            serde_json::to_string(&WithProbes::new(&plc.data_types(), &plc.aoi_probes())).unwrap(),
+            plc.definitions().tags.len(),
+            plc.to_string(),
+        )
+    };
+    let before = snapshot(&plc);
+    assert!(before.3 > 0, "tags uploaded on open");
+    let (release, held) = hold_next(&sim);
+    let first = plc.read_async(&["bool1"]);
+    held.recv_timeout(WAIT).unwrap();
+    let during = while_held(&release, || snapshot(&plc));
+    first.wait().unwrap();
+    sim.clear_hook();
+    assert_eq!(during.unwrap(), before);
 }
 
 // ------------------------------------------------------------------------------------------------ SLC
@@ -576,6 +648,38 @@ fn slc(sim: &Simulator, session: SessionOptions) -> SlcDriver {
     .unwrap();
     assert!(d.open().unwrap());
     d
+}
+
+#[test]
+fn slc_accessors_answer_while_a_request_is_in_flight() {
+    let sim = slc_sim();
+    let d = slc(&sim, off());
+    d.set_socket_timeout(Some(Duration::from_millis(700)))
+        .unwrap();
+    // the connection's lock held here: the session thread waits for it inside the read
+    let (release, gate) = channel::<()>();
+    let (locked_tx, locked) = channel();
+    let (during, first) = std::thread::scope(|s| {
+        let d = &d;
+        let holder = s.spawn(move || {
+            let _conn = d.cip().lock();
+            let first = d.read_async(&["N7:0"]);
+            locked_tx.send(()).unwrap();
+            let _ = gate.recv();
+            first
+        });
+        locked.recv_timeout(WAIT).unwrap();
+        let during = while_held(&release, || (d.connection_size(), d.socket_timeout()));
+        (during, holder.join().unwrap())
+    });
+    first.wait().unwrap();
+    assert_eq!(
+        during.unwrap(),
+        (
+            SlcDriver::default_options().connection_size,
+            Some(Duration::from_millis(700))
+        )
+    );
 }
 
 #[test]
@@ -624,6 +728,35 @@ fn slc_bad_address_fails_only_its_caller() {
 }
 
 #[test]
+fn slc_reconnecting_events_carry_the_connect_error() {
+    let sim = slc_sim();
+    let d = slc(&sim, reconnecting(5, 5));
+    d.read(&["N7:0"]).unwrap();
+    let rx = events(|cb| d.set_connection_callback(Some(cb)));
+    sim.inject(Fault::RefuseConnections);
+    sim.inject(Fault::CloseConnections);
+    assert!(d.read(&["N7:0"]).is_err());
+    let cause = loop {
+        if let ConnectionEvent::Reconnecting {
+            attempt: 2, cause, ..
+        } = rx.recv_timeout(WAIT).unwrap()
+        {
+            break cause;
+        }
+    };
+    // the connect's own error, not open()'s `failed to open a connection`
+    assert_eq!(
+        cause,
+        Error::comm(
+            CommKind::Refused,
+            "Failed to open socket to 192.0.2.1:44818"
+        )
+    );
+    sim.clear_faults();
+    assert!(reconnected(&rx));
+}
+
+#[test]
 fn slc_reconnects_and_keeps_alive() {
     let sim = slc_sim();
     let d = slc(
@@ -635,8 +768,7 @@ fn slc_reconnects_and_keeps_alive() {
     );
     d.read(&["N7:0"]).unwrap();
     sim.record(true);
-    std::thread::sleep(Duration::from_millis(150));
-    let idle = sim.take_received();
+    let idle = until_keep_alives(&sim, 2);
     assert!(
         idle.iter()
             .filter(|f| message(f) == Some(&KEEP_ALIVE[..]))

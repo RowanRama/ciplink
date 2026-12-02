@@ -3,6 +3,7 @@
 
 mod common;
 
+use ciplink::prelude::*;
 use std::time::{Duration, Instant};
 
 use ciplink::Value;

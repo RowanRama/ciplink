@@ -24,6 +24,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      CIPLINK_DIFF_REQUIRED: "1"  # the differential harness fails, rather than skips, without the reference Python
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -40,6 +42,64 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
+  # the oldest Rust the workspace builds with: keep it in step with rust-version in Cargo.toml
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets
+      # the Node addon's napi code builds only with its feature (see crates/ciplink-node/Cargo.toml)
+      - run: cargo check -p ciplink-node --features addon --all-targets
+
+  # the frozen reference driver, the fixtures and tables generated from it, the generated C header and hardware page
+  generated:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # for the v0.2.0 tag
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10.3.0
+      - name: the reference driver is v0.2.0's ciplink package, unchanged
+        run: git diff --exit-code v0.2.0:ciplink HEAD:tools/reference/ciplink_ref
+      - name: reference driver tests
+        run: uv run --no-project --isolated -p 3.12 --with pytest python -m pytest tools/reference/tests -q -p no:cacheprovider
+      - name: the fixtures and tables regenerate unchanged
+        run: |
+          uv run --no-project --isolated -p 3.12 --with pytest python tools/fixtures/gen_all.py
+          git diff --text --exit-code crates/ciplink/tests/fixtures crates/ciplink/src/tables.rs crates/ciplink/src/logix/bundle_data.rs
+          test -z "$(git ls-files --others --exclude-standard crates/ciplink/tests/fixtures crates/ciplink/src)"
+      - name: the hardware compatibility page is generated from docs/hardware/results.jsonl
+        run: uv run --no-project --isolated -p 3.12 python tools/hw/gen_matrix.py --check
+      - name: ciplink.h is cbindgen's output
+        run: |
+          cargo install cbindgen --version 0.29.4 --locked
+          cd crates/ciplink-ffi
+          cbindgen --config cbindgen.toml --crate ciplink-ffi --output include/ciplink.h
+          git diff --exit-code include/ciplink.h
+
+  # each fuzz target for a minute (cargo-fuzz needs nightly)
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - name: cargo fuzz
+        working-directory: fuzz
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" -- -max_total_time=60
+          done
+
   python:
     name: python ${{ matrix.python }} (${{ matrix.os }})
     strategy:
@@ -52,6 +112,7 @@ jobs:
           - { os: ubuntu-latest, python: "3.9" }
         include:
           - { os: ubuntu-24.04, python: "3.9" }
+          - { os: macos-latest, python: "3.13" }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -84,6 +145,7 @@ jobs:
       matrix:
         include:
           - { name: g++, os: ubuntu-latest, build: cxx }
+          - { name: g++ asan+ubsan, os: ubuntu-latest, build: cxx, sanitize: "1" }
           - { name: msvc, os: windows-latest, build: cmake }
     runs-on: ${{ matrix.os }}
     steps:
@@ -94,6 +156,7 @@ jobs:
         shell: bash
         env:
           BUILD: ${{ matrix.build }}
+          SANITIZE: ${{ matrix.sanitize }}
         run: bash bindings/cpp/build_and_test.sh
 
   dotnet:
@@ -114,6 +177,148 @@ jobs:
         run: cargo build --release -p ciplink-ffi
       - name: dotnet test
         run: dotnet test bindings/dotnet
+
+  # the Go binding (cgo) against the simulators, at the go.mod minimum; with the race detector on Linux
+  go:
+    name: go (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: bindings/go
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: bindings/go/go.mod
+          cache: false  # no dependencies
+      - name: build the native library
+        working-directory: .
+        run: cargo build --release -p ciplink-ffi
+      - name: build the simulator
+        # the tests build it too; building it here keeps that compile out of go test's timeout
+        working-directory: .
+        run: cargo build -p ciplink-sim
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            # ciplink.dll is loaded from PATH
+            PATH="$(cygpath -u "$GITHUB_WORKSPACE")/target/release:$PATH" go test -count=1 ./...
+          else
+            go test -race -count=1 ./...
+          fi
+
+  java:
+    name: java (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # compiled for Java 11 (maven.compiler.release), run on 21
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: build the native library
+        run: cargo build --release -p ciplink-ffi
+      - name: mvn test
+        working-directory: bindings/java
+        run: mvn -B -P release "-Dgpg.skip" verify   # the tests, and the javadoc the release needs
+
+  # the Node.js binding: the addon (crates/ciplink-node) built by the napi CLI, its TypeScript, the example's type
+  # check and the node:test suite against ciplink-sim. Node 18 is the oldest supported. The napi CLI itself needs
+  # Node 20.17+, so it always builds with Node 24; the built addon (N-API 8) and JavaScript then run on the matrix Node.
+  node:
+    name: node ${{ matrix.node }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: ["24"]
+        include:
+          - { os: ubuntu-latest, node: "18" }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: bindings/node
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: cargo clippy (the addon feature)
+        run: cargo clippy -p ciplink-node --features addon --all-targets -- -D warnings
+      - run: npm ci
+      - name: build the native addon and the TypeScript
+        run: npm run build
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm run typecheck
+      - run: npm test
+
+  # the Node-RED nodes (bindings/node-red) on the Node.js package built from source: their mocha suite against
+  # ciplink-sim and a headless Node-RED, as two jobs that each report: node-red 5 on Node 24, and the oldest supported
+  # pair, node-red 3 on Node 18. ciplink-sim is built in its own step, so the build does not count against mocha's
+  # hook timeout; the tests run that executable (CIPLINK_SIM).
+  node-red:
+    name: node-red ${{ matrix.node-red }} (Node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { node: "24", node-red: "5" }
+          - { node: "18", node-red: "3" }
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CIPLINK_SIM: ${{ github.workspace }}/target/debug/ciplink-sim
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build ciplink-sim
+        run: cargo build -p ciplink-sim
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - name: build the native addon and the TypeScript
+        working-directory: bindings/node
+        run: npm ci && npm run build
+      - name: npm ci
+        working-directory: bindings/node-red
+        run: npm ci
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+      - name: node-red ${{ matrix.node-red }}
+        if: matrix.node-red != '5'
+        working-directory: bindings/node-red
+        run: npm install --no-save node-red@${{ matrix.node-red }}
+      - name: npm test
+        working-directory: bindings/node-red
+        run: npm test
 
   # the wiki builds without warnings: no broken links, missing pages or failed API docs
   docs:

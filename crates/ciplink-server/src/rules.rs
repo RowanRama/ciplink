@@ -1,12 +1,13 @@
 //! Tag settings: decorators attached by UDT member or tag path, then the match-pattern rules and poll groups.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json};
 
 use crate::config::{Config, py_repr};
+use crate::tagpath::{canonical, map_indexes, parts, program_split, split_bit};
 
 /// Settings of a tag path: `writable`, `min`, `max`, `units`, `description`, `deadband`, `always`, `bits`,
 /// `together`, `rate_ms` (with `group`, the name that set it).
@@ -41,43 +42,6 @@ pub fn truthy(value: Option<&Json>) -> bool {
         Some(Json::Array(a)) => !a.is_empty(),
         Some(Json::Object(o)) => !o.is_empty(),
     }
-}
-
-/// `X.<n>` as (`X`, `n`): Logix member names never start with a digit.
-pub fn split_bit(tag: &str) -> Option<(&str, &str)> {
-    let (word, bit) = tag.rsplit_once('.')?;
-    (!word.is_empty() && !bit.is_empty() && bit.bytes().all(|b| b.is_ascii_digit()))
-        .then_some((word, bit))
-}
-
-/// Replaces each `[...]` of `path` with `f(inside)`.
-fn map_indexes(path: &str, f: impl Fn(&str) -> Option<String>) -> String {
-    let mut out = String::with_capacity(path.len());
-    let mut rest = path;
-    while let Some(open) = rest.find('[') {
-        let Some(close) = rest[open..].find(']').map(|c| open + c) else {
-            break;
-        };
-        out.push_str(&rest[..open]);
-        match f(&rest[open + 1..close]) {
-            Some(text) => out.push_str(&text),
-            None => out.push_str(&rest[open..=close]),
-        }
-        rest = &rest[close + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// `[02]` and `[ 2]` address element 2 in ciplink and the mock, so settings must see `[2]`.
-pub fn canonical(path: &str) -> String {
-    map_indexes(path, |inside| {
-        let numbers: Option<Vec<String>> = inside
-            .split(',')
-            .map(|i| i.trim().parse::<i64>().ok().map(|n| n.to_string()))
-            .collect();
-        numbers.map(|n| format!("[{}]", n.join(",")))
-    })
 }
 
 /// A path without its indexes.
@@ -127,45 +91,6 @@ fn matches(table: &Map<String, Json>, name: &str) -> bool {
     patterns(table).iter().any(|p| glob_match(p, name))
 }
 
-/// The tag path tokens of `rest`: `[...]` groups and names (Python's `\[[^\]]*\]|[^.\[\]]+`).
-fn parts(rest: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    let bytes = rest.as_bytes();
-    while i < bytes.len() {
-        match bytes[i] {
-            b'[' => match rest[i..].find(']') {
-                Some(close) => {
-                    out.push(&rest[i..=i + close]);
-                    i += close + 1;
-                }
-                None => i += 1,
-            },
-            b'.' | b']' => i += 1,
-            _ => {
-                let end = rest[i..]
-                    .find(['.', '[', ']'])
-                    .map_or(rest.len(), |e| i + e);
-                out.push(&rest[i..end]);
-                i = end;
-            }
-        }
-    }
-    out
-}
-
-/// (`Program:X.`, rest) of a program-scoped path, ("", path) otherwise.
-fn program_split(tag: &str) -> (String, &str) {
-    if tag.len() >= 8 && tag.is_char_boundary(8) && tag[..8].eq_ignore_ascii_case("program:") {
-        match tag.find('.') {
-            None => (format!("{tag}."), ""),
-            Some(dot) => (tag[..=dot].to_owned(), &tag[dot + 1..]),
-        }
-    } else {
-        (String::new(), tag)
-    }
-}
-
 static WARNED: Mutex<Option<HashSet<(String, String)>>> = Mutex::new(None);
 
 /// The decorator fields of a table; unknown keys are logged and dropped, a bad rate_ms is an error.
@@ -181,10 +106,10 @@ fn fields(table: &Map<String, Json>, where_: &str) -> Result<Settings, String> {
             }
         }
     }
-    if let Some(rate) = table.get("rate_ms") {
-        if !rate.as_u64().is_some_and(|r| r > 0) {
-            return Err(format!("{where_}: rate_ms must be an integer > 0"));
-        }
+    if let Some(rate) = table.get("rate_ms")
+        && !rate.as_u64().is_some_and(|r| r > 0)
+    {
+        return Err(format!("{where_}: rate_ms must be an integer > 0"));
     }
     Ok(table
         .iter()
@@ -445,10 +370,10 @@ impl Resolver {
                 .cloned()
                 .unwrap_or_default();
             let stripped = strip_indexes(&key);
-            if stripped != key {
-                if let Some(s) = self.tags.get(&stripped) {
-                    found.extend(s.clone());
-                }
+            if stripped != key
+                && let Some(s) = self.tags.get(&stripped)
+            {
+                found.extend(s.clone());
             }
             if let Some(s) = self.tags.get(&key) {
                 found.extend(s.clone());
@@ -494,20 +419,20 @@ impl Resolver {
         for rule in &self.rules {
             if matches(rule, tag) {
                 for key in RULE_KEYS {
-                    if let Some(v) = rule.get(key) {
-                        if !result.contains_key(key) {
-                            result.insert(key.into(), v.clone());
-                        }
+                    if let Some(v) = rule.get(key)
+                        && !result.contains_key(key)
+                    {
+                        result.insert(key.into(), v.clone());
                     }
                 }
             }
         }
         if let Some((word, _)) = split_bit(tag) {
             result.retain(|k, _| !NOT_FOR_BITS.contains(&k.as_str()));
-            if !result.contains_key("writable") {
-                if let Some(w) = self.effective(word).get("writable") {
-                    result.insert("writable".into(), w.clone());
-                }
+            if !result.contains_key("writable")
+                && let Some(w) = self.effective(word).get("writable")
+            {
+                result.insert("writable".into(), w.clone());
             }
         }
         result
@@ -722,14 +647,18 @@ fn join(index: &[u64]) -> String {
         .join(",")
 }
 
+/// PLC -> lowercase tag path -> its settings.
+type Memo = HashMap<String, IndexMap<String, Arc<Settings>>>;
+
 /// The resolvers of every PLC in a Config, memoized; `set_types` clears the memo.
 #[derive(Debug)]
 pub struct Rules {
     resolvers: HashMap<String, RwLock<Resolver>>,
     groups: HashMap<String, Vec<Map<String, Json>>>,
-    memo: Mutex<HashMap<(String, String), Settings>>,
+    memo: RwLock<Memo>,
 }
 
+/// Memoized paths per PLC; past it one is forgotten per new one.
 const MEMO_MAX: usize = 10_000;
 
 impl Rules {
@@ -752,7 +681,7 @@ impl Rules {
         Ok(Rules {
             resolvers,
             groups,
-            memo: Mutex::new(HashMap::new()),
+            memo: RwLock::default(),
         })
     }
 
@@ -771,28 +700,30 @@ impl Rules {
                 .set_types(tag_list, types);
         }
         self.memo
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
     }
 
-    /// See [`Resolver::effective`].
-    pub fn effective(&self, plc: &str, tag: &str) -> Settings {
-        let key = (plc.to_owned(), tag.to_lowercase());
+    /// See [`Resolver::effective`]; memoized and shared, so the per-value paths (deadband, info) copy nothing.
+    pub fn effective(&self, plc: &str, tag: &str) -> Arc<Settings> {
+        let key = tag.to_lowercase();
         if let Some(s) = self
             .memo
-            .lock()
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
+            .get(plc)
+            .and_then(|m| m.get(&key))
         {
-            return s.clone();
+            return Arc::clone(s);
         }
-        let settings = self.with(plc, |r| r.effective(tag));
-        let mut memo = self.memo.lock().unwrap_or_else(PoisonError::into_inner);
-        if memo.len() >= MEMO_MAX {
-            memo.clear();
+        let settings = Arc::new(self.with(plc, |r| r.effective(tag)));
+        let mut memo = self.memo.write().unwrap_or_else(PoisonError::into_inner);
+        let paths = memo.entry(plc.to_owned()).or_default();
+        if paths.len() >= MEMO_MAX {
+            paths.swap_remove_index(0); // forget one, not all
         }
-        memo.insert(key, settings.clone());
+        paths.insert(key, Arc::clone(&settings));
         settings
     }
 
@@ -859,23 +790,8 @@ mod tests {
 
     #[test]
     fn canonical_indexes() {
-        assert_eq!(canonical("A[02].B[ 3, 4]"), "A[2].B[3,4]");
-        assert_eq!(canonical("A[x]"), "A[x]");
         assert_eq!(normalize("Tank[01].Level"), "tank[1].level");
         assert_eq!(strip_indexes("a[1].b[2,3]"), "a.b");
-    }
-
-    #[test]
-    fn parts_and_bits() {
-        assert_eq!(parts("A[1].B.3"), vec!["A", "[1]", "B", "3"]);
-        assert_eq!(split_bit("X.3"), Some(("X", "3")));
-        assert_eq!(split_bit("X.Y"), None);
-        assert_eq!(split_bit(".3"), None);
-        assert_eq!(
-            program_split("Program:Main.Tag.X"),
-            ("Program:Main.".into(), "Tag.X")
-        );
-        assert_eq!(program_split("Program:Main"), ("Program:Main.".into(), ""));
     }
 
     fn resolver() -> Resolver {
@@ -1039,7 +955,7 @@ mod tests {
                    {"match": ["Bench.*", "Other"], "units": "rpm", "max": 5, "writable": false, "nonsense": 1}]),
             json!([]),
         );
-        let eff = |tag: &str| Json::Object(r.effective("P", tag));
+        let eff = |tag: &str| Json::Object((*r.effective("P", tag)).clone());
         assert_eq!(
             eff("bench.speedsp"),
             json!({"writable": true, "max": 1800, "units": "rpm"})
@@ -1057,7 +973,7 @@ mod tests {
                    {"match": "V.*", "max": 3, "description": "bit"}, {"match": "V", "writable": true}]),
             json!([]),
         );
-        let eff = |tag: &str| Json::Object(r.effective("P", tag));
+        let eff = |tag: &str| Json::Object((*r.effective("P", tag)).clone());
         assert_eq!(eff("W.3"), json!({"writable": true}));
         // max never applies to a bit
         assert_eq!(eff("V.0"), json!({"description": "bit", "writable": true}));
@@ -1069,11 +985,16 @@ mod tests {
         let r = rules(json!([{"match": "*", "units": "u"}]), json!([]));
         for i in 0..MEMO_MAX + 10 {
             assert_eq!(
-                Json::Object(r.effective("P", &format!("T{i}"))),
+                Json::Object((*r.effective("P", &format!("T{i}"))).clone()),
                 json!({"units": "u"})
             );
         }
-        assert!(r.memo.lock().unwrap().len() <= MEMO_MAX);
+        let memo = r.memo.read().unwrap();
+        assert_eq!(memo["P"].len(), MEMO_MAX); // full, not cleared
+        assert!(memo["P"].contains_key("t10009")); // the newest stays
+        drop(memo);
+        // the same Settings, shared, until the types change
+        assert!(Arc::ptr_eq(&r.effective("P", "X"), &r.effective("P", "x")));
     }
 
     #[test]
@@ -1532,7 +1453,10 @@ mod tests {
         )
         .unwrap();
         let rules = Rules::new(&crate::config::load_config(&path).unwrap()).unwrap();
-        assert_eq!(Json::Object(rules.effective("P", "A")), json!({"min": 1}));
+        assert_eq!(
+            Json::Object((*rules.effective("P", "A")).clone()),
+            json!({"min": 1})
+        );
     }
 
     #[test]

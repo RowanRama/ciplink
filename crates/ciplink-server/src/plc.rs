@@ -1,6 +1,7 @@
 //! The PLC side of the server: the driver calls it makes ([`Plc`], a real controller or the mock) and the
 //! controller structure it serves ([`Catalog`]).
 
+use ciplink::prelude::*;
 use std::collections::HashMap;
 
 use ciplink::Value;
@@ -8,7 +9,7 @@ use ciplink::cip::TagResult;
 use ciplink::logix::driver::{LogixDriver, LogixOptions};
 use ciplink::logix::metadata::TextEncoding;
 use ciplink::logix::types::TypeRef;
-use ciplink::session::SessionOptions;
+use ciplink::session::{SessionOptions, SessionStats};
 use ciplink::transport::tcp_connector;
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json, json};
@@ -39,6 +40,10 @@ pub trait Plc: Send {
     /// The controller descriptions of tags, None for each the controller has none of (or can't tell).
     fn descriptions(&mut self, tags: &[&str]) -> Result<Vec<Option<String>>, String> {
         Ok(vec![None; tags.len()])
+    }
+    /// The driver's connection diagnostics, None for a driver without a session (the mock).
+    fn session_stats(&self) -> Option<SessionStats> {
+        None
     }
 }
 
@@ -72,12 +77,17 @@ pub struct Node {
     pub instance_id: Option<u32>,
     /// Bytes of a value of a structure or string type.
     pub structure_size: Option<u64>,
+    /// The protocol holds a BOOL array in DWORDs (Logix): a `DWORD` array is a BOOL array.
+    pub bool_words: bool,
+    /// The declared lower bound of each dimension (S7comm-plus `Array[1..3]`: 1), as a tag path indexes it; empty:
+    /// every dimension starts at 0.
+    pub lower: Vec<i64>,
 }
 
 impl Node {
-    /// A BOOL array: a DWORD array.
+    /// A BOOL array: a DWORD array where the protocol holds BOOL arrays in DWORDs.
     pub fn bool_array(&self) -> bool {
-        self.type_name == "DWORD" && !self.dims.is_empty()
+        self.bool_words && self.type_name == "DWORD" && !self.dims.is_empty()
     }
 
     /// The type as clients see it: `BOOL` for a BOOL array, `STRING` for any string type.
@@ -94,10 +104,10 @@ impl Node {
     /// The dims as clients see them: a BOOL array's words as BOOLs.
     pub fn client_dims(&self) -> Vec<u64> {
         let mut dims = self.dims.clone();
-        if self.bool_array() {
-            if let Some(last) = dims.last_mut() {
-                *last *= 32;
-            }
+        if self.bool_array()
+            && let Some(last) = dims.last_mut()
+        {
+            *last *= 32;
         }
         dims
     }
@@ -238,11 +248,10 @@ impl Catalog {
                 if !node.dims.is_empty() {
                     entry.insert("dims".into(), json!(node.client_dims()));
                 }
-                if node.kind == Kind::Struct {
-                    if let Some(aoi) = self.types.get(&node.type_name).and_then(|t| t.aoi.as_ref())
-                    {
-                        entry.insert("aoi_readable".into(), json!(aoi.readable));
-                    }
+                if node.kind == Kind::Struct
+                    && let Some(aoi) = self.types.get(&node.type_name).and_then(|t| t.aoi.as_ref())
+                {
+                    entry.insert("aoi_readable".into(), json!(aoi.readable));
                 }
                 Json::Object(entry)
             })
@@ -376,12 +385,18 @@ fn node_of(data_type: &TypeRef, dims: Vec<u64>, member: bool, instance_id: Optio
         member,
         instance_id,
         structure_size,
+        bool_words: true,
+        lower: Vec::new(),
     }
 }
 
 impl Plc for LogixPlc {
     fn open(&mut self) -> Result<(), String> {
-        self.driver.open().map(|_| ()).map_err(|e| e.to_string())
+        match self.driver.open() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("the PLC refused the session (Register Session)".to_owned()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn close(&mut self) {
@@ -475,6 +490,10 @@ impl Plc for LogixPlc {
         true
     }
 
+    fn session_stats(&self) -> Option<SessionStats> {
+        Some(self.driver.stats())
+    }
+
     fn descriptions(&mut self, tags: &[&str]) -> Result<Vec<Option<String>>, String> {
         let results = self
             .driver
@@ -503,6 +522,8 @@ mod tests {
             member,
             instance_id: None,
             structure_size: None,
+            bool_words: true,
+            lower: Vec::new(),
         }
     }
 
@@ -528,6 +549,8 @@ mod tests {
                 member: false,
                 instance_id: Some(5),
                 structure_size: Some(8),
+                bool_words: true,
+                lower: Vec::new(),
             },
         );
         let mut types = IndexMap::new();

@@ -5,19 +5,25 @@
 //! thread or a subscription runs with the GIL released, so a callback waiting for the GIL never deadlocks a
 //! thread that holds it.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use ciplink::Error;
+use ciplink::Driver;
 use ciplink::cip::TagResult;
+use ciplink::session::Canceller;
 use ciplink::session::{
-    Changes, ConnectionCallback, ConnectionEvent, ConnectionState, SessionOptions,
+    Changes, ConnectionCallback, ConnectionEvent, ConnectionState, SessionOptions, SessionStats,
     SubscribeOptions, Subscription,
 };
+use ciplink::{CommKind, Error};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyList;
+use pyo3::types::{PyDict, PyList};
 
-use crate::{make_py_err, tag_results, written_results};
+use crate::{
+    IntoPy, make_py_err, pairs, sync_log_level, tag_results, write_items, written_results,
+};
 
 /// Session options from the drivers' `reconnect` and `keep_alive` (seconds or None) arguments.
 pub(crate) fn session_options(
@@ -38,6 +44,64 @@ pub(crate) fn session_options(
         keep_alive,
         ..SessionOptions::default()
     })
+}
+
+/// `options` with the drivers' `max_queue` (most requests waiting, None: no limit), `request_deadline`
+/// (seconds a request may wait in the queue, None: no limit) and `hex_dump` (log every frame as hex) arguments.
+pub(crate) fn with_limits(
+    options: SessionOptions,
+    max_queue: Option<usize>,
+    request_deadline: Option<f64>,
+    hex_dump: bool,
+) -> PyResult<SessionOptions> {
+    let request_deadline = match request_deadline {
+        None => None,
+        Some(s) if s.is_finite() && s > 0.0 => Some(Duration::from_secs_f64(s)),
+        Some(_) => {
+            return Err(PyValueError::new_err(
+                "request_deadline must be a positive finite number of seconds or None",
+            ));
+        }
+    };
+    Ok(SessionOptions {
+        max_queue,
+        request_deadline,
+        hex_dump,
+        ..options
+    })
+}
+
+/// A driver's `stats()`: a dict of the [`SessionStats`] fields, times in seconds (None when there is nothing yet),
+/// `last_error_time` in seconds since 1970 UTC.
+pub(crate) fn stats_dict<'py>(py: Python<'py>, s: &SessionStats) -> PyResult<Bound<'py, PyDict>> {
+    let secs = |d: Option<Duration>| d.map(|d| d.as_secs_f64());
+    let d = PyDict::new(py);
+    d.set_item("state", state_name(s.state))?;
+    d.set_item("state_seconds", s.state_duration.as_secs_f64())?;
+    d.set_item("requests", s.requests)?;
+    d.set_item("replies", s.replies)?;
+    d.set_item("errors", s.errors)?;
+    d.set_item("timeouts", s.timeouts)?;
+    d.set_item("rejected", s.rejected)?;
+    d.set_item("reconnects", s.reconnects)?;
+    d.set_item("last_reconnect_cause", s.last_reconnect_cause.as_deref())?;
+    d.set_item("last_error", s.last_error.as_deref())?;
+    d.set_item(
+        "last_error_time",
+        s.last_error_time
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64()),
+    )?;
+    d.set_item("rtt_last", secs(s.rtt_last))?;
+    d.set_item("rtt_avg", secs(s.rtt_avg))?;
+    d.set_item("rtt_max", secs(s.rtt_max))?;
+    d.set_item("queue_depth", s.queue_depth)?;
+    d.set_item("oldest_queued", secs(s.oldest_queued))?;
+    d.set_item("bytes_sent", s.bytes_sent)?;
+    d.set_item("bytes_received", s.bytes_received)?;
+    d.set_item("crc_errors", s.crc_errors)?;
+    d.set_item("bad_frames", s.bad_frames)?;
+    Ok(d)
 }
 
 pub(crate) fn subscribe_options(
@@ -108,9 +172,13 @@ fn exception(py: Python<'_>, err: &Error) -> Py<PyAny> {
     }
 }
 
-/// A subscription callback: `f(tags)` with the changed tags as a Tag list.
-fn changes_callback(f: Py<PyAny>) -> impl Fn(Changes) + Send + Sync + 'static {
+/// A subscription callback: `f(tags)` with the changed tags as a Tag list; stores the batch's drop count.
+fn changes_callback(
+    f: Py<PyAny>,
+    dropped: Arc<AtomicU64>,
+) -> impl Fn(Changes) + Send + Sync + 'static {
     move |changes| {
+        dropped.store(changes.dropped, Ordering::Relaxed);
         Python::try_attach(|py| match tag_results(py, &changes.results) {
             Ok(list) => call_reporting(py, &f, (list,)),
             Err(err) => err.write_unraisable(py, Some(f.bind(py))),
@@ -118,21 +186,31 @@ fn changes_callback(f: Py<PyAny>) -> impl Fn(Changes) + Send + Sync + 'static {
     }
 }
 
-/// The connection callback: `f(event, error, attempt, delay)` with `event` 'connected', 'disconnected'
-/// (`error` its message) or 'reconnecting' (`attempt` from 1, `delay` in seconds).
+/// The connection callback: `f(event, error, attempt, delay, comm)` with `event` 'connected', 'disconnected'
+/// (`error` its message) or 'reconnecting' (`attempt` from 1, `delay` in seconds, `error` why the link is down:
+/// the loss for attempt 1, else the previous attempt's failure); `comm` is that error's comm kind.
 pub(crate) fn connection_callback(f: Py<PyAny>) -> ConnectionCallback {
     Box::new(move |event| {
         Python::try_attach(|py| {
             let args = match event {
-                ConnectionEvent::Connected => ("connected", None, None, None),
-                ConnectionEvent::Disconnected { error } => {
-                    ("disconnected", Some(error.to_string()), None, None)
-                }
-                ConnectionEvent::Reconnecting { attempt, delay } => (
-                    "reconnecting",
+                ConnectionEvent::Connected => ("connected", None, None, None, None),
+                ConnectionEvent::Disconnected { error } => (
+                    "disconnected",
+                    Some(error.to_string()),
                     None,
+                    None,
+                    error.comm_kind().map(CommKind::as_str),
+                ),
+                ConnectionEvent::Reconnecting {
+                    attempt,
+                    delay,
+                    cause,
+                } => (
+                    "reconnecting",
+                    Some(cause.to_string()),
                     Some(*attempt),
                     Some(delay.as_secs_f64()),
+                    cause.comm_kind().map(CommKind::as_str),
                 ),
             };
             call_reporting(py, &f, args);
@@ -144,11 +222,29 @@ pub(crate) fn connection_callback(f: Py<PyAny>) -> ConnectionCallback {
 #[pyclass(frozen, module = "ciplink._core", name = "Subscription")]
 pub(crate) struct PySubscription {
     inner: Subscription,
+    /// `Changes::dropped` of the last batch received.
+    dropped: Arc<AtomicU64>,
 }
 
 impl PySubscription {
     pub(crate) fn new(inner: Subscription) -> Self {
-        PySubscription { inner }
+        PySubscription {
+            inner,
+            dropped: Arc::default(),
+        }
+    }
+
+    fn changes_list<'py>(
+        &self,
+        py: Python<'py>,
+        changes: Option<Changes>,
+    ) -> PyResult<Option<Bound<'py, PyList>>> {
+        changes
+            .map(|c| {
+                self.dropped.store(c.dropped, Ordering::Relaxed);
+                tag_results(py, &c.results)
+            })
+            .transpose()
     }
 }
 
@@ -157,13 +253,6 @@ impl Drop for PySubscription {
     fn drop(&mut self) {
         Python::try_attach(|py| py.detach(|| self.inner.close()));
     }
-}
-
-fn changes_list<'py>(
-    py: Python<'py>,
-    changes: Option<Changes>,
-) -> PyResult<Option<Bound<'py, PyList>>> {
-    changes.map(|c| tag_results(py, &c.results)).transpose()
 }
 
 #[pymethods]
@@ -188,19 +277,26 @@ impl PySubscription {
                 .inner
                 .recv_timeout(Duration::from_secs_f64(s.clamp(0.0, 1e9))),
         });
-        changes_list(py, changes)
+        self.changes_list(py, changes)
     }
 
     /// The pending changed tags without waiting, None if there are none.
     fn try_recv<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyList>>> {
         let changes = py.detach(|| self.inner.try_recv());
-        changes_list(py, changes)
+        self.changes_list(py, changes)
     }
 
     /// Delivers pending and later changes to `f(tags)` on the driver's callback thread instead of `recv`.
     fn on_changes(&self, py: Python<'_>, f: Py<PyAny>) {
-        let callback = changes_callback(f);
+        let callback = changes_callback(f, Arc::clone(&self.dropped));
         py.detach(|| self.inner.on_changes(callback));
+    }
+
+    /// How many changes the last batch received replaced: a tag changed again before its change was taken, so
+    /// the batch has only its latest result.
+    #[getter]
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// True once unsubscribed, or the driver was closed.
@@ -213,4 +309,100 @@ impl PySubscription {
     fn close(&self, py: Python<'_>) {
         py.detach(|| self.inner.close());
     }
+}
+
+// ------------------------------------------------------------------------------------------------ driver calls
+
+/// Takes back a `read_async` / `write_async` request still waiting in the driver's queue.
+#[pyclass(frozen, module = "ciplink._core", name = "Canceller")]
+pub(crate) struct PyCanceller(Canceller);
+
+#[pymethods]
+impl PyCanceller {
+    /// True if the request was still queued: it is never sent, and its `done` gets a cancelled CommError.
+    fn cancel(&self, py: Python<'_>) -> bool {
+        py.detach(|| self.0.cancel())
+    }
+}
+
+/// The `read` of every session driver.
+pub(crate) fn read<'py, D: Driver + Sync + ?Sized>(
+    py: Python<'py>,
+    d: &D,
+    tags: Vec<String>,
+) -> PyResult<Bound<'py, PyList>> {
+    sync_log_level(py);
+    let results = py
+        .detach(|| {
+            let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+            d.read(&refs)
+        })
+        .py()?;
+    tag_results(py, &results)
+}
+
+/// The `write` of every session driver.
+pub(crate) fn write<'py, D: Driver + Sync + ?Sized>(
+    py: Python<'py>,
+    d: &D,
+    items: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyList>> {
+    let (names, values, objects) = write_items(items)?;
+    sync_log_level(py);
+    let results = py.detach(|| d.write(&pairs(&names, values))).py()?;
+    written_results(py, &results, &objects)
+}
+
+/// Queues a read; `done(results, error)` is called on the driver's callback thread.
+pub(crate) fn read_async<D: Driver + Sync + ?Sized>(
+    py: Python<'_>,
+    d: &D,
+    tags: Vec<String>,
+    done: Py<PyAny>,
+) -> PyCanceller {
+    sync_log_level(py);
+    let callback = completion(done, None);
+    py.detach(|| {
+        let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+        let handle = d.read_async(&refs);
+        let canceller = handle.canceller();
+        handle.on_complete(callback);
+        PyCanceller(canceller)
+    })
+}
+
+/// Queues a write; `done(results, error)` is called on the driver's callback thread.
+pub(crate) fn write_async<D: Driver + Sync + ?Sized>(
+    py: Python<'_>,
+    d: &D,
+    items: &Bound<'_, PyAny>,
+    done: Py<PyAny>,
+) -> PyResult<PyCanceller> {
+    let (names, values, objects) = write_items(items)?;
+    let callback = completion(done, Some(objects.into_iter().map(Bound::unbind).collect()));
+    sync_log_level(py);
+    Ok(py.detach(|| {
+        let handle = d.write_async(&pairs(&names, values));
+        let canceller = handle.canceller();
+        handle.on_complete(callback);
+        PyCanceller(canceller)
+    }))
+}
+
+/// The `subscribe` of every session driver.
+pub(crate) fn subscribe<D: Driver + Sync + ?Sized>(
+    py: Python<'_>,
+    d: &D,
+    tags: Vec<String>,
+    interval: f64,
+    deadband: Option<f64>,
+) -> PyResult<PySubscription> {
+    let options = subscribe_options(interval, deadband)?;
+    let sub = py
+        .detach(|| {
+            let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+            d.subscribe(&refs, options)
+        })
+        .py()?;
+    Ok(PySubscription::new(sub))
 }

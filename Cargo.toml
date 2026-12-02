@@ -1,11 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/ciplink", "crates/ciplink-sim", "crates/ciplink-py", "crates/ciplink-ffi", "crates/ciplink-server"]
+members = ["crates/ciplink", "crates/ciplink-sim", "crates/ciplink-py", "crates/ciplink-ffi", "crates/ciplink-server", "crates/ciplink-node"]
+exclude = ["fuzz"]  # cargo-fuzz targets, built with nightly
 
 [workspace.package]
 version = "0.3.7"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 authors = ["Rowan Ramamurthy <rramamurthy@factoryautomation.com>"]
 repository = "https://github.com/RowanRama/ciplink"
@@ -18,6 +19,13 @@ unsafe_code = "forbid"
 dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
+
+# RSA key generation (OPC UA test certificates) takes seconds unoptimized
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

@@ -4,8 +4,10 @@
 //! subscriptions.
 #![allow(clippy::unwrap_used)]
 
+use ciplink::CommKind;
 use ciplink::cip::TagResult;
 use ciplink::modbus::{ModbusDriver, ModbusOptions, TagMap, modbus_connector};
+use ciplink::prelude::*;
 use ciplink::session::{ConnectionEvent, ConnectionState, SessionOptions, SubscribeOptions};
 use ciplink::{Error, ErrorKind, Value};
 use ciplink_sim::{Framing, ModbusFault, ModbusServer, ModbusSim};
@@ -224,6 +226,7 @@ fn reconnecting(min_ms: u64, max_ms: u64) -> SessionOptions {
         reconnect_min: Duration::from_millis(min_ms),
         reconnect_max: Duration::from_millis(max_ms),
         keep_alive: None,
+        ..SessionOptions::default()
     }
 }
 
@@ -278,6 +281,17 @@ impl Rig {
                 },
             })
             .collect()
+    }
+
+    /// The requests received from now on, once there are at least `n` (or WAIT has passed).
+    fn at_least(&self, n: usize) -> Vec<Request> {
+        let deadline = Instant::now() + WAIT;
+        let mut got = self.requests();
+        while got.len() < n && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+            got.extend(self.requests());
+        }
+        got
     }
 
     fn spans(&self) -> Vec<(u8, u16, u16)> {
@@ -842,7 +856,7 @@ fn tcp_timeout_fails_the_call_and_reconnects() {
     rig.sim.inject(ModbusFault::DropReplies(1));
     let err = plc.read(&["hr0"]).unwrap_err();
     assert!(
-        matches!(err, Error::Comm(ref m) if m.contains("no reply")),
+        matches!(err, Error::Comm { ref message, kind: CommKind::Timeout } if message.contains("no reply")),
         "{err:?}"
     );
     assert!(reconnected(&rx));
@@ -861,7 +875,7 @@ fn reconnects_after_the_sim_closes_connections() {
         assert_eq!(value(&plc.read(&["hr0"]).unwrap(), 0), Value::UInt(3));
         rig.sim.inject(ModbusFault::CloseConnections);
         let err = plc.read(&["hr0"]).unwrap_err();
-        assert!(matches!(err, Error::Comm(_)), "{mode:?} {err:?}");
+        assert!(matches!(err, Error::Comm { .. }), "{mode:?} {err:?}");
         assert!(reconnected(&rx), "{mode:?}");
         assert_eq!(plc.connection_state(), ConnectionState::Connected);
         assert_eq!(value(&plc.read(&["hr0"]).unwrap(), 0), Value::UInt(3));
@@ -888,8 +902,7 @@ fn keep_alive_sends_fc08_when_idle_and_any_reply_counts() {
                 },
             );
             rig.sim.record(true);
-            std::thread::sleep(Duration::from_millis(300));
-            let requests = rig.requests();
+            let requests = rig.at_least(3);
             assert!(requests.len() >= 3, "{mode:?} {requests:?}");
             assert!(
                 requests
@@ -917,9 +930,8 @@ fn keep_alive_address_reads_instead() {
             },
         );
         rig.sim.record(true);
-        std::thread::sleep(Duration::from_millis(200));
-        let requests = rig.requests();
-        assert!(!requests.is_empty());
+        let requests = rig.at_least(2);
+        assert!(requests.len() >= 2, "{mode:?} {requests:?}");
         assert!(
             requests
                 .iter()

@@ -26,7 +26,9 @@ public sealed class TagServerTests
         string health = "";
         for (int i = 0; i < 50 && !health.Contains("\"connected\""); i++)
         {
-            health = await http.GetStringAsync($"http://{server.Address}/health");
+            // 503, with the same body, until the PLC is connected
+            using var response = await http.GetAsync($"http://{server.Address}/health");
+            health = await response.Content.ReadAsStringAsync();
             await Task.Delay(50);
         }
         Assert.Contains("\"P\":{\"state\":\"connected\"", health);

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -47,6 +48,8 @@ pub(crate) struct State {
     pub connections: usize,
     /// Answer the system-limits read with a negative return value and no items.
     pub refuse_limits: bool,
+    /// Hold the next Explore: send on the first channel once it arrived, answer it once the second receives.
+    pub hold_explore: Option<(Sender<()>, Receiver<()>)>,
 }
 
 pub(crate) struct FakePlc {
@@ -299,6 +302,14 @@ fn serve(
             .map_or(0, |i| u32::from(header.sequence).wrapping_add(i));
         let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
         s.functions.push(header.function);
+        if header.function == function::EXPLORE
+            && let Some((arrived, release)) = s.hold_explore.take()
+        {
+            drop(s);
+            let _ = arrived.send(());
+            let _ = release.recv();
+            s = state.lock().unwrap_or_else(PoisonError::into_inner);
+        }
         if let Some(n) = s.drop_after.as_mut() {
             if *n == 0 {
                 s.drop_after = None;

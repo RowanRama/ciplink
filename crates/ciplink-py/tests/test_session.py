@@ -5,6 +5,7 @@ connection events and reconnect, closing with work pending, and the callback and
 
 import asyncio
 import gc
+import logging
 import os
 import sys
 import threading
@@ -178,6 +179,38 @@ def test_subscribe_iterates_and_reports_quality(sim, plc):
     assert sub.closed and list(sub) == []
 
 
+def test_a_slow_subscriber_learns_how_many_changes_it_missed(sim, plc):
+    with plc.subscribe("dint_ary[4]", interval=0.02) as sub:
+        first = sub.recv(timeout=5)
+        assert first[0].value == 400 and sub.dropped == 0
+        try:
+            # two changes, each seen by a poll, while nobody receives them: the first is dropped for the second
+            for value in (401, 402):
+                sim.cmd("set", path="dint_ary[4]", value=value)
+                # a poll received after the change has delivered it once the next poll arrives
+                after = sim.cmd("requests")
+                assert wait_for(lambda: sim.cmd("requests") >= after + 2), "polls stopped"
+            batch = sub.recv(timeout=0)
+            assert [t.value for t in batch] == [402] and sub.dropped == 1
+        finally:
+            sim.cmd("set", path="dint_ary[4]", value=400)
+
+
+def test_a_subscription_read_that_times_out_carries_the_comm_kind(sim):
+    plc = LogixDriver(sim.address, socket_timeout=0.3, keep_alive=None)
+    try:
+        assert plc.open()
+        with plc.subscribe("dint1", interval=0.02) as sub:
+            assert sub.recv(timeout=5)[0].error is None
+            sim.cmd("fault", fault={"drop_replies": 1})
+            failed = sub.recv(timeout=5)
+            assert failed is not None and failed[0].error_kind == "comm"
+            assert failed[0].error.comm == "timeout"
+    finally:
+        sim.cmd("clear_faults")
+        plc.close()
+
+
 def test_subscribe_async_iterator(sim, plc):
     async def main():
         sub = plc.subscribe("dint_ary[9]", interval=0.05)
@@ -230,9 +263,12 @@ def test_connection_events_and_reconnect(sim):
             plc.read("dint1")  # the request that finds the link lost returns its error
         assert plc.connection_state == "reconnecting"
         start = time.perf_counter()
-        with pytest.raises(CommError, match="not connected, reconnecting"):
+        with pytest.raises(CommError, match="not connected, reconnecting") as lost:
             plc.read("dint1")  # fails fast while reconnecting
-        assert time.perf_counter() - start < 0.5
+        assert lost.value.comm_kind == "reconnecting"
+        assert time.perf_counter() - start < 2  # well under a socket timeout
+        assert wait_for(lambda: any(e.event == "disconnected" for e in events))
+        assert [e.comm for e in events if e.event == "disconnected"] == ["lost"]
 
         async def fails():
             return await plc.read_async("dint1")
@@ -252,6 +288,8 @@ def test_connection_events_and_reconnect(sim):
     assert kinds[:3] == ["connected", "disconnected", "reconnecting"] and kinds[-1] == "connected"
     assert events[1].error  # why the link was lost
     attempts = [e for e in events if e.event == "reconnecting"]
+    assert attempts[0].error == events[1].error  # attempt 1: the loss
+    assert all(e.error for e in attempts)  # later: the previous attempt's failure
     assert [e.attempt for e in attempts[:3]] == [1, 2, 3][:len(attempts[:3])]
     assert attempts[0].delay == pytest.approx(0.1)
     assert all(b.delay >= a.delay for a, b in zip(attempts, attempts[1:]))  # backoff doubles
@@ -271,9 +309,13 @@ def test_close_stops_reconnecting(sim):
         assert wait_for(lambda: any(e.event == "reconnecting" for e in events))
         plc.close()
         assert plc.connection_state == "closed"
-        seen = len(events)
-        time.sleep(0.4)
-        assert len(events) == seen  # no attempts after close
+        # with the faults cleared, a reconnect attempt after close would succeed and report "connected"; events
+        # posted before close may still arrive, but none of them is a connect. Wait past the next attempt: a
+        # deliberate negative window, where a slow machine can only hide a failure, not cause one.
+        sim.cmd("clear_faults")
+        time.sleep(2 * max(e.delay for e in events if e.event == "reconnecting") + 0.2)
+        assert [e.event for e in events].count("connected") == 1  # the open's, no attempts after close
+        assert plc.connection_state == "closed"
     finally:
         sim.cmd("clear_faults")
 
@@ -301,6 +343,152 @@ def test_bad_session_options_are_value_errors(sim):
             plc.subscribe("dint1", interval=0)
 
 
+# ---- diagnostics
+
+
+STATS_KEYS = {"state", "state_seconds", "requests", "replies", "errors", "timeouts", "rejected", "reconnects",
+              "last_reconnect_cause", "last_error", "last_error_time", "rtt_last", "rtt_avg", "rtt_max",
+              "queue_depth", "oldest_queued", "bytes_sent", "bytes_received", "crc_errors", "bad_frames"}
+
+
+def test_stats_count_requests_a_timeout_and_a_reconnect(sim, caplog):
+    caplog.set_level(logging.DEBUG, logger="ciplink")
+    plc = LogixDriver(sim.address, socket_timeout=0.3, keep_alive=None, hex_dump=True)
+    try:
+        assert plc.open()
+        assert plc.read("dint1").error is None
+        s = plc.stats()
+        assert set(s) == STATS_KEYS
+        assert s["state"] == "connected" and s["requests"] > 0 and s["replies"] == s["requests"]
+        assert s["bytes_sent"] > 0 and 0 < s["rtt_avg"] <= s["rtt_max"]
+        assert (s["errors"], s["timeouts"], s["reconnects"], s["last_error"]) == (0, 0, 0, None)
+        dump = [r.getMessage() for r in caplog.records if r.name == "ciplink.traffic"]
+        assert any(" >>> " in m for m in dump) and any(" <<< " in m for m in dump)
+        assert all(m.startswith(sim.address) for m in dump), dump[:1]
+
+        # the dropped reply times out, fails the read and loses the link, which reconnects
+        sim.cmd("fault", fault={"drop_replies": 1})
+        with pytest.raises(CommError) as failed:
+            plc.read("dint1")
+        s = plc.stats()
+        assert (s["errors"], s["timeouts"]) == (1, 1)
+        assert s["last_error"] == str(failed.value)
+        assert abs(s["last_error_time"] - time.time()) < 60 and s["last_reconnect_cause"]
+        assert wait_for(lambda: plc.stats()["reconnects"] == 1, timeout=10), plc.stats()
+
+        plc.reset_stats()
+        s = plc.stats()
+        assert (s["requests"], s["reconnects"], s["last_error"]) == (0, 0, None)
+    finally:
+        plc.close()
+
+
+_STATS_WHILE_RECONNECTING = """
+import socket, sys, threading, time
+from ciplink import ModbusDriver
+
+listener = socket.create_server(("127.0.0.1", 0))
+port = listener.getsockname()[1]
+accepted = []
+threading.Thread(target=lambda: accepted.append(listener.accept()[0]), daemon=True).start()
+plc = ModbusDriver(f"tcp://127.0.0.1:{port}", keep_alive=None, socket_timeout=1.0)
+events = []
+plc.on_connection(events.append)
+assert plc.open()
+while not accepted:
+    time.sleep(0.01)
+accepted[0].close()
+listener.close()  # every reconnect attempt is refused, and each one logs a warning
+try:
+    plc.read("hr0")
+except Exception:
+    pass
+deadline = time.monotonic() + 30
+while sum(e.event == "reconnecting" for e in events) < 4:  # stats() with the GIL held, as a health check would
+    plc.stats()
+    assert time.monotonic() < deadline, events
+plc.close()
+print("ok")
+"""
+
+
+def test_stats_while_reconnect_attempts_fail_does_not_deadlock():
+    # stats() polled while failed reconnect attempts log warnings (which take the GIL) must not hang
+    import subprocess
+
+    try:
+        done = subprocess.run([sys.executable, "-c", _STATS_WHILE_RECONNECTING], capture_output=True, text=True,
+                              timeout=60)
+    except subprocess.TimeoutExpired:
+        pytest.fail("stats() deadlocked against a failed reconnect attempt")
+    assert done.returncode == 0 and done.stdout.strip() == "ok", done.stderr[-2000:]
+
+
+def test_stats_of_every_session_driver_have_the_same_keys(sim):
+    from ciplink import ModbusDriver, S7PlusDriver
+
+    with SLCDriver(sim.address) as slc:
+        assert set(slc.stats()) == STATS_KEYS and slc.stats()["requests"] > 0
+    for driver in (ModbusDriver("tcp://127.0.0.1:1"), S7PlusDriver("127.0.0.1:1")):
+        s = driver.stats()
+        assert set(s) == STATS_KEYS and s["state"] == "closed" and s["requests"] == 0
+
+
+def test_max_queue_fails_a_request_beyond_it_at_once(sim):
+    plc = LogixDriver(sim.address, max_queue=0)
+    with pytest.raises(CommError, match="request queue full: 0 requests waiting"):
+        plc.read("dint1")
+    from ciplink import ModbusDriver, S7PlusDriver
+
+    for driver, tag in ((SLCDriver(sim.address, max_queue=0), "N7:0"),
+                        (ModbusDriver("tcp://127.0.0.1:1", max_queue=0, request_deadline=1), "hr0"),
+                        (S7PlusDriver("127.0.0.1:1", max_queue=0, request_deadline=1), "x")):
+        with pytest.raises(CommError, match="request queue full"):
+            driver.read(tag)
+
+
+def test_request_deadline_fails_a_request_that_waited_too_long(sim):
+    with pytest.raises(ValueError):
+        LogixDriver(sim.address, request_deadline=0)
+    with LogixDriver(sim.address, request_deadline=0.2) as plc:
+        value = plc.read("dint_ary[4]").value  # written back unchanged: other tests read it
+        sim.cmd("fault", fault={"delay_ms": 1000})
+        try:
+            async def main():
+                # the write runs alone for at least 1 s; the read queued behind it waits that long
+                write = asyncio.ensure_future(plc.write_async("dint_ary[4]", value))
+                read = asyncio.ensure_future(plc.read_async("dint1"))
+                return await asyncio.gather(write, read, return_exceptions=True)
+
+            write, read = asyncio.run(main())
+        finally:
+            sim.cmd("clear_faults")
+        assert write.error is None
+        assert isinstance(read, CommError) and "deadline" in str(read)
+        assert plc.read("dint1").error is None  # fresh requests run
+
+
+def test_cancelling_the_awaiting_task_takes_a_queued_write_back(sim, plc):
+    before = plc.read("dint_ary[6]").value
+    sim.cmd("fault", fault={"delay_ms": 2000})  # long enough to queue and cancel the write on a slow machine
+    try:
+        async def main():
+            sent = sim.cmd("requests")
+            read = asyncio.ensure_future(plc.read_async("dint1"))
+            while sim.cmd("requests") == sent:  # until the read is in flight, held by the delay
+                await asyncio.sleep(0.005)
+            # the write waits in the queue behind the read; wait_for gives up on it
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(plc.write_async("dint_ary[6]", before + 1), 0.05)
+            return await read
+
+        read = asyncio.run(main())
+    finally:
+        sim.cmd("clear_faults")
+    assert read.error is None  # the read in flight finished
+    assert plc.read("dint_ary[6]").value == before  # the write was never sent
+
+
 # ---- closing with work pending
 
 
@@ -312,11 +500,13 @@ def test_close_fails_pending_requests(sim):
     sim.cmd("fault", fault={"delay_ms": 300})
     try:
         async def main():
+            sent = sim.cmd("requests")
             first = asyncio.ensure_future(plc.read_async("dint1"))
-            await asyncio.sleep(0.1)  # in flight on the session thread
+            while sim.cmd("requests") == sent:  # until the read is in flight, held by the delay
+                await asyncio.sleep(0.005)
             queued = [asyncio.ensure_future(plc.read_async(t)) for t in ("int1", "sint1")]
             queued.append(asyncio.ensure_future(plc.write_async("dint_ary[2]", 1)))
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0)  # the tasks queue their requests
             await asyncio.get_running_loop().run_in_executor(None, plc.close)
             return await asyncio.gather(first, *queued, return_exceptions=True)
 

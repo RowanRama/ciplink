@@ -10,10 +10,12 @@ use super::dispatch::Dispatcher;
 use crate::cip::TagResult;
 use crate::{Error, ErrorKind, Result, TagError};
 
-/// How a subscription polls and what it delivers.
-#[derive(Clone, Debug, PartialEq)]
+/// How a subscription polls and what it delivers. JSON: an object of these fields, durations in seconds, missing ones default.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SubscribeOptions {
     /// Poll period. Default 1 s. Must be more than zero.
+    #[serde(with = "crate::json::secs")]
     pub interval: Duration,
     /// Numeric tags: a change smaller than this (absolute) since the last delivered value is not delivered.
     /// None delivers every change. Default None.
@@ -37,6 +39,9 @@ pub struct Changes {
     /// The changed tags, in subscription order. Quality is the result's `error`: None is good, Some is failed
     /// with that error (kind Comm for a whole-read failure or a lost link).
     pub results: Vec<TagResult>,
+    /// Changes lost since the previous batch: the consumer was slow, so a tag changed again before its change was
+    /// taken and only the newer one is in `results` (each tag keeps one pending result, its latest).
+    pub dropped: u64,
 }
 
 type ChangesFn = Arc<dyn Fn(Changes) + Send + Sync>;
@@ -46,6 +51,8 @@ struct SubState {
     last: Vec<Option<TagResult>>,
     /// Tag index to its latest undelivered result: a slow consumer gets the latest state of each tag.
     pending: IndexMap<usize, TagResult>,
+    /// Pending results replaced by a newer one since the last batch.
+    dropped: u64,
     time: SystemTime,
     callback: Option<ChangesFn>,
     /// A delivery task is posted and has not taken `pending` yet.
@@ -119,7 +126,10 @@ fn failed(tag: &str, error: &Error) -> TagResult {
         tag: tag.to_owned(),
         value: None,
         data_type: None,
-        error: Some(TagError::new(error.to_string(), ErrorKind::Comm)),
+        error: Some(TagError {
+            comm: error.comm_kind(),
+            ..TagError::new(error.to_string(), ErrorKind::Comm)
+        }),
     }
 }
 
@@ -139,6 +149,7 @@ impl SubShared {
             state: Mutex::new(SubState {
                 last: vec![None; count],
                 pending: IndexMap::new(),
+                dropped: 0,
                 time: SystemTime::now(),
                 callback: None,
                 posted: false,
@@ -181,15 +192,29 @@ impl SubShared {
             Ok(results) => results,
             Err(err) => self.tags.iter().map(|t| failed(t, &err)).collect(),
         };
+        self.deliver_items(results.into_iter().enumerate());
+    }
+
+    /// Takes new results of some tags, by their index in [`tags`](Self::tags) (a pushed subscription's
+    /// notification): those that changed go on to the consumer like a poll's.
+    pub(crate) fn deliver_items(
+        self: &Arc<Self>,
+        items: impl IntoIterator<Item = (usize, TagResult)>,
+    ) {
         let mut state = self.lock();
         if self.is_closed() {
             return;
         }
         let mut any = false;
-        for (i, new) in results.into_iter().enumerate().take(self.tags.len()) {
+        for (i, new) in items {
+            if i >= self.tags.len() {
+                continue;
+            }
             if changed(state.last[i].as_ref(), &new, self.options.deadband) {
                 state.last[i] = Some(new.clone());
-                state.pending.insert(i, new);
+                if state.pending.insert(i, new).is_some() {
+                    state.dropped += 1;
+                }
                 any = true;
             }
         }
@@ -249,6 +274,7 @@ fn take_changes(state: &mut SubState) -> Option<Changes> {
     Some(Changes {
         time: state.time,
         results: pending.into_values().collect(),
+        dropped: std::mem::take(&mut state.dropped),
     })
 }
 
@@ -361,6 +387,7 @@ impl std::fmt::Debug for Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CommKind;
     use crate::Value;
     use std::sync::mpsc::channel;
 
@@ -431,15 +458,15 @@ mod tests {
         let (s, sub) = sub(&["a", "b"], None);
         s.deliver(Ok(vec![result("a", 1), result("b", 2)]));
         sub.try_recv();
-        s.deliver(Err(Error::comm("lost")));
+        s.deliver(Err(Error::comm(CommKind::Lost, "lost")));
         let got = sub.try_recv().expect("changes").results;
         assert_eq!(got.len(), 2);
         assert!(
             got.iter()
-                .all(|r| r.error == Some(TagError::new("lost", ErrorKind::Comm))
+                .all(|r| r.error == Some(TagError::comm(CommKind::Lost, "lost"))
                     && r.value.is_none())
         );
-        s.deliver(Err(Error::comm("lost")));
+        s.deliver(Err(Error::comm(CommKind::Lost, "lost")));
         assert_eq!(sub.try_recv(), None);
         s.deliver(Ok(vec![result("a", 1), result("b", 2)]));
         assert_eq!(sub.try_recv().expect("back").results.len(), 2);
@@ -451,10 +478,11 @@ mod tests {
         s.deliver(Ok(vec![result("a", 1), result("b", 1)]));
         s.deliver(Ok(vec![result("a", 2), result("b", 1)]));
         s.deliver(Ok(vec![result("a", 3), result("b", 1)]));
-        assert_eq!(
-            sub.try_recv().expect("changes").results,
-            [result("a", 3), result("b", 1)]
-        );
+        let changes = sub.try_recv().expect("changes");
+        assert_eq!(changes.results, [result("a", 3), result("b", 1)]);
+        assert_eq!(changes.dropped, 2, "a=1 and a=2 were replaced");
+        s.deliver(Ok(vec![result("a", 4), result("b", 1)]));
+        assert_eq!(sub.try_recv().expect("changes").dropped, 0, "counted once");
     }
 
     #[test]

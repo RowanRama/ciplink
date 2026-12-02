@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use super::handle::Completer;
+use super::handle::{Completer, Token};
 use super::subscribe::SubShared;
 use crate::cip::TagResult;
 use crate::{Error, Result, Value};
@@ -30,8 +30,8 @@ pub(crate) enum Job<P> {
     },
     /// The user's `open()`.
     Open { done: Completer<bool> },
-    /// Anything else.
-    Call(CallFn<P>),
+    /// Anything else, with its request's token.
+    Call(CallFn<P>, Token),
 }
 
 impl<P> Job<P> {
@@ -48,6 +48,27 @@ impl<P> Job<P> {
         )
     }
 
+    /// Marks the job taken by the session thread; false for a request cancelled while queued, which must not run
+    /// (it is complete already).
+    pub(crate) fn start(&self) -> bool {
+        match self {
+            Job::Read { done, .. } | Job::Write { done, .. } => done.start(),
+            Job::Open { done } => done.start(),
+            Job::Poll { .. } => true,
+            Job::Call(_, token) => token.start(),
+        }
+    }
+
+    /// True for a request cancelled while queued.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        match self {
+            Job::Read { done, .. } | Job::Write { done, .. } => done.is_cancelled(),
+            Job::Open { done } => done.is_cancelled(),
+            Job::Poll { .. } => false,
+            Job::Call(_, token) => token.is_cancelled(),
+        }
+    }
+
     /// Completes the job with `error` without running it (a poll just ends; its subscription is told
     /// separately).
     pub(crate) fn fail(self, error: Error) {
@@ -55,16 +76,16 @@ impl<P> Job<P> {
             Job::Read { done, .. } | Job::Write { done, .. } => done.complete(Err(error)),
             Job::Open { done } => done.complete(Err(error)),
             Job::Poll { sub } => sub.poll_done(),
-            Job::Call(f) => f(Err(error)).1(),
+            Job::Call(f, _) => f(Err(error)).1(),
         }
     }
 }
 
-/// The jobs the session thread runs next: every Read or Poll at the head of the queue up to the first other
-/// job, or that one other job alone.
-pub(crate) fn take_batch<P>(jobs: &mut VecDeque<Job<P>>) -> Vec<Job<P>> {
+/// The jobs the session thread runs next: every Read or Poll (`is_read`) at the head of the queue up to the
+/// first other job, or that one other job alone.
+pub(crate) fn take_batch<T>(jobs: &mut VecDeque<T>, is_read: impl Fn(&T) -> bool) -> Vec<T> {
     let mut batch = Vec::new();
-    while jobs.front().is_some_and(Job::is_read) {
+    while jobs.front().is_some_and(&is_read) {
         batch.extend(jobs.pop_front());
     }
     if batch.is_empty() {
@@ -104,12 +125,17 @@ pub(crate) fn merge_reads(lists: &[&[String]]) -> (Vec<String>, Vec<Vec<usize>>)
     (merged, positions)
 }
 
-/// Each caller's results (cloned from `results` by position), or each caller the same error.
+/// Each caller's results (cloned from `results` by position, moved to a single caller), or each caller the
+/// same error.
 pub(crate) fn split_reads(
     results: Result<Vec<TagResult>>,
     positions: &[Vec<usize>],
 ) -> Vec<Result<Vec<TagResult>>> {
     match results {
+        // a single caller's list went in unchanged, so its positions are 0..n
+        Ok(results) if positions.len() == 1 && positions[0].len() == results.len() => {
+            vec![Ok(results)]
+        }
         Ok(results) => positions
             .iter()
             .map(|at| {
@@ -130,6 +156,7 @@ pub(crate) fn split_reads(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CommKind;
     use crate::session::dispatch::Dispatcher;
     use crate::session::handle::Handle;
 
@@ -160,7 +187,7 @@ mod tests {
                 Job::Poll { .. } => 'p',
                 Job::Write { .. } => 'w',
                 Job::Open { .. } => 'o',
-                Job::Call(_) => 'c',
+                Job::Call(..) => 'c',
             })
             .collect()
     }
@@ -177,18 +204,18 @@ mod tests {
     #[test]
     fn take_batch_takes_reads_up_to_a_write() {
         let mut q: VecDeque<_> = [read(&["a"]), read(&["b"]), write(), read(&["c"])].into();
-        assert_eq!(kinds(&take_batch(&mut q)), "rr");
-        assert_eq!(kinds(&take_batch(&mut q)), "w");
-        assert_eq!(kinds(&take_batch(&mut q)), "r");
-        assert!(take_batch(&mut q).is_empty());
+        assert_eq!(kinds(&take_batch(&mut q, Job::is_read)), "rr");
+        assert_eq!(kinds(&take_batch(&mut q, Job::is_read)), "w");
+        assert_eq!(kinds(&take_batch(&mut q, Job::is_read)), "r");
+        assert!(take_batch(&mut q, Job::is_read).is_empty());
     }
 
     #[test]
     fn take_batch_takes_one_non_read() {
         let mut q: VecDeque<_> = [write(), write(), read(&["a"])].into();
-        assert_eq!(kinds(&take_batch(&mut q)), "w");
-        assert_eq!(kinds(&take_batch(&mut q)), "w");
-        assert_eq!(kinds(&take_batch(&mut q)), "r");
+        assert_eq!(kinds(&take_batch(&mut q, Job::is_read)), "w");
+        assert_eq!(kinds(&take_batch(&mut q, Job::is_read)), "w");
+        assert_eq!(kinds(&take_batch(&mut q, Job::is_read)), "r");
     }
 
     #[test]
@@ -221,11 +248,31 @@ mod tests {
     }
 
     #[test]
+    fn split_gives_a_single_caller_all_results_or_too_few() {
+        let results = vec![result("a"), result("a")];
+        assert_eq!(
+            split_reads(Ok(results.clone()), &[vec![0, 1]]),
+            [Ok(results)]
+        );
+        let short = split_reads(Ok(vec![result("a")]), &[vec![0, 1]]);
+        assert_eq!(
+            short,
+            [Err(Error::data("a merged read returned too few results"))]
+        );
+    }
+
+    #[test]
     fn split_gives_every_caller_the_error() {
-        let split = split_reads(Err(Error::comm("lost")), &[vec![0], vec![0, 1]]);
+        let split = split_reads(
+            Err(Error::comm(CommKind::Lost, "lost")),
+            &[vec![0], vec![0, 1]],
+        );
         assert_eq!(
             split,
-            vec![Err(Error::comm("lost")), Err(Error::comm("lost"))]
+            vec![
+                Err(Error::comm(CommKind::Lost, "lost")),
+                Err(Error::comm(CommKind::Lost, "lost"))
+            ]
         );
     }
 }

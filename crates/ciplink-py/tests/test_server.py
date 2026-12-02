@@ -2,6 +2,7 @@
 
 import json
 import time
+import urllib.error
 import urllib.request
 
 import pytest
@@ -32,8 +33,12 @@ def get(address, path, token=None):
     request = urllib.request.Request(f"http://{address[0]}:{address[1]}{path}")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(request, timeout=5) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as err:  # /health answers 503, with the same body, while a PLC is down
+        with err:
+            return json.load(err)
 
 
 def test_tag_server_serves_the_mock_until_stopped(config):

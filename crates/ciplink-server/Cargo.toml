@@ -15,19 +15,33 @@ repository.workspace = true
 [dependencies]
 ciplink = { path = "../ciplink", version = "0.3.7" }
 axum = { version = "0.8", features = ["ws"] }
+async-opcua = { version = "0.19", features = ["server"] }
+async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 indexmap = "2"
 log = "0.4"
+prost = "0.14"
 regex = "1"
+rumqttc = { version = "0.25.1", default-features = false, features = ["use-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 toml = { version = "0.9", features = ["preserve_order"] }
 tower-http = { version = "0.6", features = ["cors"] }
 
 [dev-dependencies]
+async-opcua = { version = "0.19", features = ["client"] }
+# the OPC UA client driver, against the server
+ciplink = { path = "../ciplink", features = ["opcua"] }
 ciplink-sim = { path = "../ciplink-sim" }
+rumqttd = { version = "0.20", default-features = false }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tokio = { version = "1", features = ["test-util"] }
 tokio-tungstenite = "0.29"
 

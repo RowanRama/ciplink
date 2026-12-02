@@ -1,0 +1,53 @@
+# cargo-fuzz targets for the decoders that read what a device sends. Not part of the workspace; needs nightly:
+#   cargo install cargo-fuzz
+#   cd fuzz && cargo +nightly fuzz run cip_reply -- -max_total_time=60
+[package]
+name = "ciplink-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+ciplink = { path = "../crates/ciplink" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "cip_reply"
+path = "fuzz_targets/cip_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "s7plus_pdu"
+path = "fuzz_targets/s7plus_pdu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "s7_pdu"
+path = "fuzz_targets/s7_pdu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "modbus_frame"
+path = "fuzz_targets/modbus_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "epath"
+path = "fuzz_targets/epath.rs"
+test = false
+doc = false
+bench = false
+
+# its own workspace, so the repository's workspace does not take it in
+[workspace]

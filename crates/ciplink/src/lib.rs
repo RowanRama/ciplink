@@ -6,13 +6,20 @@
 pub mod adapter;
 pub mod browse;
 pub mod cip;
+pub mod codes;
+mod cotp;
+mod driver;
 pub mod epath;
 mod error;
 pub mod identity;
+mod json;
 pub mod logix;
 pub mod modbus;
+#[cfg(feature = "opcua")]
+pub mod opcua;
 pub mod packets;
 pub mod reader;
+pub mod s7;
 pub mod s7plus;
 pub mod session;
 pub mod slc;
@@ -23,5 +30,13 @@ pub mod transport;
 pub mod types;
 mod value;
 
-pub use error::{Error, ErrorKind, Result, TagError};
+pub use driver::{Cip, Driver};
+pub use error::{CommKind, Error, ErrorKind, Result, TagError};
 pub use value::Value;
+
+/// The driver traits, for `use ciplink::prelude::*;`: [`Driver`] (open, read, write, subscribe, connection
+/// state and stats of every driver on a session) and [`Cip`] (the CIP drivers' connection settings, generic
+/// messages and browsing). Imported anonymously, so they never clash with a name of the caller's.
+pub mod prelude {
+    pub use crate::driver::{Cip as _, Driver as _};
+}

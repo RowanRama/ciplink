@@ -8,8 +8,8 @@
 
 use super::*;
 use ciplink_core::session::{
-    ConnectionCallback, ConnectionEvent, ConnectionState, Handle, SessionOptions, SubscribeOptions,
-    Subscription,
+    Canceller, ConnectionCallback, ConnectionEvent, ConnectionState, Handle, SessionOptions,
+    SubscribeOptions, Subscription,
 };
 use std::sync::{Arc, Condvar};
 use std::time::Instant;
@@ -43,8 +43,10 @@ pub type CiplinkChanges =
     Option<unsafe extern "C" fn(user: *mut c_void, results_json: *const c_char)>;
 
 /// Called with each change of the link, on the driver's callback thread, as JSON (valid only during the call):
-/// `{"event":"connected"}`, `{"event":"disconnected","error":"..."}` or
-/// `{"event":"reconnecting","attempt":3,"delay":0.4}` (the attempt number from 1, the wait before it in seconds).
+/// `{"event":"connected"}`, `{"event":"disconnected","error":"...","comm":"lost"}` or
+/// `{"event":"reconnecting","attempt":3,"delay":0.4,"error":"...","comm":"refused"}` (the attempt number from 1, the
+/// wait before it in seconds, and why the link is down: the loss for attempt 1, the previous attempt's failure after
+/// that; `comm` is the failure's comm kind, see the crate docs, or null when it was not a comm failure).
 pub type CiplinkConnectionCallback =
     Option<unsafe extern "C" fn(user: *mut c_void, event_json: *const c_char)>;
 
@@ -64,7 +66,7 @@ impl User {
     }
 }
 
-fn c_text(text: &str) -> CString {
+pub(crate) fn c_text(text: &str) -> CString {
     CString::new(text.replace('\0', " ")).unwrap_or_default()
 }
 
@@ -77,8 +79,9 @@ fn seconds(j: &Json, key: &str) -> FfiResult<Duration> {
         .ok_or_else(|| FfiError::Invalid(format!("option {key} must be positive seconds")))
 }
 
-/// The session keys of a Logix, SLC or Modbus options object: `reconnect`, `reconnect_min`, `reconnect_max`,
-/// `keep_alive`.
+/// The session keys of a Logix, SLC, Modbus, S7comm-plus, classic S7 or OPC UA options object: `reconnect`, `reconnect_min`,
+/// `reconnect_max`, `keep_alive`, `max_queue` (most requests waiting, null for no limit), `request_deadline`
+/// (seconds a request may wait in the queue, null for no limit), `hex_dump` (log every frame as hex, false).
 pub(crate) fn session_options(o: &Map<String, Json>) -> FfiResult<SessionOptions> {
     session_options_with(o, SessionOptions::default())
 }
@@ -90,6 +93,7 @@ pub(crate) fn session_options_with(
 ) -> FfiResult<SessionOptions> {
     let mut s = SessionOptions {
         reconnect: get_bool(o, "reconnect", true)?,
+        hex_dump: get_bool(o, "hex_dump", false)?,
         ..base
     };
     if let Some(j) = o.get("reconnect_min") {
@@ -102,6 +106,22 @@ pub(crate) fn session_options_with(
         None => {}
         Some(Json::Null) => s.keep_alive = None,
         Some(j) => s.keep_alive = Some(seconds(j, "keep_alive")?),
+    }
+    match o.get("max_queue") {
+        None | Some(Json::Null) => {}
+        Some(j) => {
+            s.max_queue = Some(
+                j.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        FfiError::Invalid("option max_queue must be a count or null".into())
+                    })?,
+            );
+        }
+    }
+    match o.get("request_deadline") {
+        None | Some(Json::Null) => {}
+        Some(j) => s.request_deadline = Some(seconds(j, "request_deadline")?),
     }
     Ok(s)
 }
@@ -125,9 +145,11 @@ fn subscribe_options(o: &Map<String, Json>) -> FfiResult<SubscribeOptions> {
 // ------------------------------------------------------------------------------------------------ requests
 
 /// A read or write queued by [`ciplink_read_async`] or [`ciplink_write_async`]: poll it with
-/// [`ciplink_request_done`], wait for it with [`ciplink_request_wait`], free it with [`ciplink_request_free`].
+/// [`ciplink_request_done`], wait for it with [`ciplink_request_wait`], cancel it with [`ciplink_request_cancel`],
+/// free it with [`ciplink_request_free`].
 pub struct CiplinkRequest {
     slot: Arc<Slot>,
+    canceller: Canceller,
 }
 
 #[derive(Default)]
@@ -155,6 +177,7 @@ fn submit(
     if !out_request.is_null() {
         let request = Box::new(CiplinkRequest {
             slot: Arc::clone(&slot),
+            canceller: pending.canceller(),
         });
         // SAFETY: not NULL, and the caller passes a writable location.
         unsafe { *out_request = Box::into_raw(request) };
@@ -162,7 +185,7 @@ fn submit(
     let user = User(user);
     pending.on_complete(move |result| {
         let (status, text) = match result {
-            Ok(results) => (CiplinkStatus::Ok, results_json(&results)),
+            Ok(results) => (CiplinkStatus::Ok, to_json(&results)),
             Err(e) => status_of(&FfiError::Core(e)),
         };
         let c = c_text(&text);
@@ -208,13 +231,7 @@ pub unsafe extern "C" fn ciplink_read_async(
     with_handle(handle, |h| {
         clear_out(out_request);
         let names = arg_names(tags, count)?;
-        let pending = match &h.driver {
-            Driver::Logix(d) => d.read_async(&names),
-            Driver::Slc(d) => d.read_async(&names),
-            Driver::Cip(_) => return Err(FfiError::Unsupported("read_async")),
-            Driver::Modbus(d) => d.read_async(&names),
-            Driver::S7Plus(d) => d.read_async(&names),
-        };
+        let pending = h.driver.session("read_async")?.read_async(&names);
         submit(pending, done, user, out_request);
         Ok(())
     })
@@ -238,13 +255,7 @@ pub unsafe extern "C" fn ciplink_write_async(
         clear_out(out_request);
         let (names, values) = write_items(items_json)?;
         let pairs: Vec<(&str, Value)> = names.iter().map(String::as_str).zip(values).collect();
-        let pending = match &h.driver {
-            Driver::Logix(d) => d.write_async(&pairs),
-            Driver::Slc(d) => d.write_async(&pairs),
-            Driver::Cip(_) => return Err(FfiError::Unsupported("write_async")),
-            Driver::Modbus(d) => d.write_async(&pairs),
-            Driver::S7Plus(d) => d.write_async(&pairs),
-        };
+        let pending = h.driver.session("write_async")?.write_async(&pairs);
         submit(pending, done, user, out_request);
         Ok(())
     })
@@ -322,6 +333,22 @@ pub unsafe extern "C" fn ciplink_request_wait(
     })
 }
 
+/// Cancels a request still waiting in the driver's queue: it is never sent, and it completes at once with
+/// [`CiplinkStatus::Cancelled`] (comm kind `cancelled`): `done` gets that status, as does
+/// [`ciplink_request_wait`]. True if it was cancelled. False for NULL, for a request the session thread already
+/// took (it finishes normally: a write in flight may be written) and for one already done.
+///
+/// # Safety
+/// `request` is NULL or a live request.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ciplink_request_cancel(request: *const CiplinkRequest) -> bool {
+    // SAFETY: NULL or a live request (caller contract).
+    let Some(r) = (unsafe { request.as_ref() }) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| r.canceller.cancel())).unwrap_or(false)
+}
+
 /// Frees a request handle; NULL is ignored. It can be freed at any time: a pending request still runs and its
 /// `done` is still called.
 ///
@@ -339,12 +366,17 @@ pub unsafe extern "C" fn ciplink_request_free(request: *mut CiplinkRequest) {
 
 /// A running subscription, made by [`ciplink_subscribe`] and ended by [`ciplink_subscription_free`].
 pub struct CiplinkSubscription {
-    _subscription: Subscription,
+    subscription: Subscription,
+    /// Made without a callback: [`ciplink_subscription_next`] takes its changes.
+    pull: bool,
 }
 
 /// Subscribes to `count` tags: they are read every interval (packed with the driver's other reads) and the tags
 /// whose value or error changed are passed to `on_changes` on the driver's callback thread. The first call has
 /// every tag. A failed read (or a lost link) is a change to a tag result with an error of kind `comm`.
+///
+/// With a NULL `on_changes` nothing is called: take the changes with [`ciplink_subscription_next`] instead (for a
+/// language without safe native callbacks).
 ///
 /// `options_json` may be NULL or `{}`; keys (all optional): `interval` (seconds, default 1), `deadband` (numeric
 /// tags: a change smaller than this since the last value passed is not passed; null for none). Unsupported for a
@@ -352,8 +384,8 @@ pub struct CiplinkSubscription {
 ///
 /// # Safety
 /// `handle` is NULL or a live handle; `tags` points to `count` NUL-terminated strings; `options_json` is NULL or
-/// NUL-terminated; `on_changes` does not unwind and `user` is whatever it expects, usable from another thread
-/// until [`ciplink_subscription_free`] returns; `out_subscription` is writable.
+/// NUL-terminated; `on_changes` is NULL or does not unwind and `user` is whatever it expects, usable from another
+/// thread until [`ciplink_subscription_free`] returns; `out_subscription` is writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ciplink_subscribe(
     handle: *const CiplinkDriver,
@@ -367,28 +399,83 @@ pub unsafe extern "C" fn ciplink_subscribe(
     with_handle(handle, |h| {
         check_out(out_subscription)?;
         let names = arg_names(tags, count)?;
-        let on_changes =
-            on_changes.ok_or_else(|| FfiError::Invalid("on_changes is NULL".into()))?;
         let options = subscribe_options(&options_map(options_json)?)?;
-        let subscription = match &h.driver {
-            Driver::Logix(d) => d.subscribe(&names, options)?,
-            Driver::Slc(d) => d.subscribe(&names, options)?,
-            Driver::Cip(_) => return Err(FfiError::Unsupported("subscribe")),
-            Driver::Modbus(d) => d.subscribe(&names, options)?,
-            Driver::S7Plus(d) => d.subscribe(&names, options)?,
-        };
-        let user = User(user);
-        subscription.on_changes(move |changes| {
-            let c = c_text(&results_json(&changes.results));
-            // SAFETY: the caller passes a callback taking `user` and a string valid during the call.
-            unsafe { on_changes(user.ptr(), c.as_ptr()) };
-        });
+        let subscription = h.driver.session("subscribe")?.subscribe(&names, options)?;
+        if let Some(on_changes) = on_changes {
+            let user = User(user);
+            subscription.on_changes(move |changes| {
+                let c = c_text(&to_json(&changes.results));
+                // SAFETY: the caller passes a callback taking `user` and a string valid during the call.
+                unsafe { on_changes(user.ptr(), c.as_ptr()) };
+            });
+        }
         let boxed = Box::new(CiplinkSubscription {
-            _subscription: subscription,
+            subscription,
+            pull: on_changes.is_none(),
         });
         // SAFETY: `out_subscription` was checked not NULL by check_out.
         unsafe { *out_subscription = Box::into_raw(boxed) };
         Ok(())
+    })
+}
+
+/// Takes the next batch of changes of a subscription made with a NULL `on_changes`, waiting up to `timeout_ms`
+/// milliseconds for one (0 does not wait, a negative value waits forever). On success writes
+/// `{"results": [tag result, ...], "dropped": n}` to `*out_json` (free it with [`ciplink_string_free`]):
+/// `results` are the tags that changed since the previous batch, in subscription order (every tag the first time),
+/// as [`ciplink_subscribe`] passes them to a callback.
+///
+/// The buffer is bounded: it holds one pending result per tag, the latest. When a tag changes again before its
+/// change was taken (the caller polls slower than the tags change), the older change is dropped, and the number
+/// of changes dropped since the previous batch is the next batch's `dropped`. So a slow caller always gets the
+/// latest state of every tag, and learns that it missed some changes.
+///
+/// [`CiplinkStatus::Timeout`] when nothing changed in time; a [`CiplinkStatus::Comm`] error once the subscription
+/// has ended (the driver was closed or freed) and nothing is pending; [`CiplinkStatus::InvalidArgument`] for a
+/// subscription with a callback. Several threads may wait on one subscription; each batch goes to one of them.
+///
+/// # Safety
+/// `subscription` is NULL or a live subscription, not freed while this runs; `out_json` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ciplink_subscription_next(
+    subscription: *const CiplinkSubscription,
+    timeout_ms: i64,
+    out_json: *mut *mut c_char,
+) -> CiplinkStatus {
+    guard(None, || {
+        check_out(out_json)?;
+        // SAFETY: NULL or a live subscription (caller contract).
+        let s = unsafe { subscription.as_ref() }
+            .ok_or_else(|| FfiError::Invalid("subscription is NULL".into()))?;
+        if !s.pull {
+            return Err(FfiError::Invalid(
+                "this subscription passes its changes to its callback".into(),
+            ));
+        }
+        let sub = &s.subscription;
+        let changes = match u64::try_from(timeout_ms) {
+            Err(_) => sub.recv(),
+            Ok(0) => sub.try_recv(),
+            Ok(ms) => sub.recv_timeout(Duration::from_millis(ms)),
+        };
+        match changes {
+            Some(c) => put_string(
+                out_json,
+                format!(
+                    "{{\"results\":{},\"dropped\":{}}}",
+                    to_json(&c.results),
+                    c.dropped
+                ),
+            ),
+            None if sub.is_closed() => Err(FfiError::Core(Error::comm(
+                CommKind::Closed,
+                "the subscription has ended",
+            ))),
+            None => Err(FfiError::Status(
+                CiplinkStatus::Timeout,
+                "no change yet".into(),
+            )),
+        }
     })
 }
 
@@ -408,29 +495,14 @@ pub unsafe extern "C" fn ciplink_subscription_free(subscription: *mut CiplinkSub
 
 // ------------------------------------------------------------------------------------------------ connection state
 
-fn event_json(event: &ConnectionEvent) -> String {
-    match event {
-        ConnectionEvent::Connected => serde_json::json!({"event": "connected"}),
-        ConnectionEvent::Disconnected { error } => {
-            serde_json::json!({"event": "disconnected", "error": status_of(&FfiError::Core(error.clone())).1})
-        }
-        ConnectionEvent::Reconnecting { attempt, delay } => serde_json::json!({
-            "event": "reconnecting",
-            "attempt": attempt,
-            "delay": delay.as_secs_f64(),
-        }),
-    }
-    .to_string()
-}
-
 /// Sets the callback told of connection changes (see [`CiplinkConnectionCallback`]), or removes it with a NULL
 /// `callback`. Once this returns the old callback is not running and will not be called again (unless this is
 /// called from the callback thread), so its `user` can be freed. Unsupported for a plain CIP driver.
 ///
-/// A Logix, SLC or Modbus driver reconnects by itself after an open link is lost (option `reconnect`, default
-/// true): the events are `disconnected`, then `reconnecting` before each attempt (100 ms, then doubling up to
-/// 10 s), then `connected`. [`ciplink_close`] stops it. Neither [`ciplink_close`] nor a failed [`ciplink_open`]
-/// sends an event.
+/// A Logix, SLC, Modbus, S7comm-plus, classic S7 or OPC UA driver reconnects by itself after an open link is lost
+/// (option `reconnect`, default true): the events are `disconnected`, then `reconnecting` before each attempt
+/// (100 ms, then doubling up to 10 s), then `connected`. [`ciplink_close`] stops it. Neither [`ciplink_close`] nor
+/// a failed [`ciplink_open`] sends an event.
 ///
 /// # Safety
 /// `handle` is NULL or a live handle; `callback` does not unwind and `user` is whatever it expects, usable from
@@ -445,18 +517,14 @@ pub unsafe extern "C" fn ciplink_set_connection_callback(
         let callback = callback.map(|f| {
             let user = User(user);
             Box::new(move |event: &ConnectionEvent| {
-                let c = c_text(&event_json(event));
+                let c = c_text(&to_json(event));
                 // SAFETY: the caller passes a callback taking `user` and a string valid during the call.
                 unsafe { f(user.ptr(), c.as_ptr()) };
             }) as ConnectionCallback
         });
-        match &h.driver {
-            Driver::Logix(d) => d.set_connection_callback(callback),
-            Driver::Slc(d) => d.set_connection_callback(callback),
-            Driver::Cip(_) => return Err(FfiError::Unsupported("set_connection_callback")),
-            Driver::Modbus(d) => d.set_connection_callback(callback),
-            Driver::S7Plus(d) => d.set_connection_callback(callback),
-        }
+        h.driver
+            .session("set_connection_callback")?
+            .set_connection_callback(callback);
         Ok(())
     })
 }
@@ -481,6 +549,8 @@ pub unsafe extern "C" fn ciplink_connection_state(
         Driver::Cip(_) => ConnectionState::Closed,
         Driver::Modbus(d) => d.connection_state(),
         Driver::S7Plus(d) => d.connection_state(),
+        Driver::S7(d) => d.connection_state(),
+        Driver::OpcUa(d) => d.connection_state(),
     }))
     .unwrap_or(ConnectionState::Closed);
     match state {
@@ -488,6 +558,44 @@ pub unsafe extern "C" fn ciplink_connection_state(
         ConnectionState::Connected => CiplinkConnectionState::Connected,
         ConnectionState::Reconnecting => CiplinkConnectionState::Reconnecting,
     }
+}
+
+/// The driver's connection diagnostics as a JSON object; never waits for I/O. Keys: `state` (`"closed"`,
+/// `"connected"`, `"reconnecting"`), `state_seconds` (time in that state), `requests` and `replies` (frames
+/// sent and received), `errors` (requests that failed as a whole; a Modbus request that failed on the wire comes
+/// back as per-tag errors instead), `timeouts` (frames without a reply in time), `rejected` (requests failed
+/// unsent: queue full, deadline, reconnecting or closing, made on the session thread), `reconnects` (background
+/// reconnects that succeeded), `last_reconnect_cause` (why the link was last lost, or null), `last_error` and
+/// `last_error_time` (seconds since 1970 UTC, or null), `rtt_last`, `rtt_avg`, `rtt_max` (round trip of a request
+/// frame in seconds, null before the first reply), `queue_depth` and `oldest_queued` (seconds the oldest queued
+/// request has waited, or null), `bytes_sent`, `bytes_received`, and for Modbus `crc_errors` and `bad_frames`.
+/// Unsupported for a plain CIP driver.
+///
+/// # Safety
+/// `handle` is NULL or a live handle; `out_json` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ciplink_stats(
+    handle: *const CiplinkDriver,
+    out_json: *mut *mut c_char,
+) -> CiplinkStatus {
+    with_handle(handle, |h| {
+        check_out(out_json)?;
+        let stats = h.driver.session("stats")?.stats();
+        put_string(out_json, to_json(&stats))
+    })
+}
+
+/// Zeroes the counters of [`ciplink_stats`] and forgets the last error and reconnect cause. Unsupported for a
+/// plain CIP driver.
+///
+/// # Safety
+/// `handle` is NULL or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ciplink_reset_stats(handle: *const CiplinkDriver) -> CiplinkStatus {
+    with_handle(handle, |h| {
+        h.driver.session("reset_stats")?.reset_stats();
+        Ok(())
+    })
 }
 
 #[cfg(test)]

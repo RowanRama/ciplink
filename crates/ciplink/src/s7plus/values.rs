@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 
 use super::browse::{Address, Member, SymbolTree};
 use super::codec::{Payload, Scalar, Struct, WireValue, dt};
-use super::types::softdatatype_name;
+use super::types::{sdt, softdatatype_name};
 use crate::{ErrorKind, TagError, Value};
 
 /// RID of the DTL system type (its packed-struct ID).
@@ -44,15 +44,15 @@ fn weekday(days: i64) -> u8 {
 }
 
 const DAY_NS: u64 = 86_400_000_000_000;
-const DATE_EPOCH_1990: i64 = 7305; // days from 1970-01-01 to 1990-01-01
+pub(crate) const DATE_EPOCH_1990: i64 = 7305; // days from 1970-01-01 to 1990-01-01
 
-fn fmt_date(days: i64) -> String {
+pub(crate) fn fmt_date(days: i64) -> String {
     let (y, m, d) = civil_from_days(days);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// `HH:MM:SS` and the fraction with `digits` digits of `ns`.
-fn fmt_time(ns_of_day: u64, digits: usize) -> String {
+pub(crate) fn fmt_time(ns_of_day: u64, digits: usize) -> String {
     let secs = ns_of_day / 1_000_000_000;
     let frac = ns_of_day % 1_000_000_000;
     let base = format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
@@ -67,7 +67,7 @@ fn fmt_datetime(ns_since_1970: i128, digits: usize) -> String {
 }
 
 /// Parses `HH:MM:SS[.fffffffff]` to ns of day.
-fn parse_time(s: &str) -> Option<u64> {
+pub(crate) fn parse_time(s: &str) -> Option<u64> {
     let (hms, frac) = match s.split_once('.') {
         Some((a, b)) => (a, b),
         None => (s, ""),
@@ -96,7 +96,7 @@ fn parse_time(s: &str) -> Option<u64> {
 }
 
 /// Parses `YYYY-MM-DD` to days since 1970-01-01.
-fn parse_date(s: &str) -> Option<i64> {
+pub(crate) fn parse_date(s: &str) -> Option<i64> {
     let mut it = s.split('-');
     let y: i64 = it.next()?.parse().ok()?;
     let m: u32 = it.next()?.parse().ok()?;
@@ -123,11 +123,11 @@ fn parse_datetime(s: &str) -> Option<i128> {
     Some(i128::from(days) * i128::from(DAY_NS) + i128::from(ns))
 }
 
-fn bcd(b: u8) -> u32 {
+pub(crate) fn bcd(b: u8) -> u32 {
     u32::from(b >> 4) * 10 + u32::from(b & 0x0F)
 }
 
-fn to_bcd(v: u32) -> u8 {
+pub(crate) fn to_bcd(v: u32) -> u8 {
     (((v / 10) % 10) << 4 | (v % 10)) as u8
 }
 
@@ -212,7 +212,7 @@ pub(crate) fn generic(v: &WireValue) -> Value {
     }
 }
 
-fn latin1(bytes: &[u8]) -> String {
+pub(crate) fn latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| char::from(b)).collect()
 }
 
@@ -245,13 +245,23 @@ fn s7_wstring(items: &[Scalar]) -> Option<String> {
     Some(String::from_utf16_lossy(chars))
 }
 
-fn s5time_ms(w: u16) -> i32 {
+pub(crate) fn s5time_ms(w: u16) -> i32 {
     let base = [10, 100, 1000, 10_000][usize::from((w >> 12) & 3)];
     let digits = bcd((w >> 8) as u8 & 0x0F) * 100 + bcd(w as u8);
     (digits * base) as i32
 }
 
-fn dt_string(b: &[u8]) -> Option<String> {
+/// The S5TIME word of `ms` milliseconds (the finest time base that holds it), None outside 0 to 9990 s.
+pub(crate) fn s5time_word(ms: i64) -> Option<u16> {
+    let (base, unit) = [(0u16, 10i64), (1, 100), (2, 1000), (3, 10_000)]
+        .into_iter()
+        .find(|(_, unit)| ms >= 0 && ms <= 999 * unit)?;
+    let n = (ms / unit) as u32;
+    let digits = u16::from(to_bcd(n / 100)) << 8 | u16::from(to_bcd(n % 100));
+    Some(base << 12 | digits)
+}
+
+pub(crate) fn dt_string(b: &[u8]) -> Option<String> {
     if b.len() != 8 {
         return None;
     }
@@ -265,7 +275,7 @@ fn dt_string(b: &[u8]) -> Option<String> {
     Some(format!("{}T{}", fmt_date(days), fmt_time(ns, 3)))
 }
 
-fn dtl_string(b: &[u8]) -> Option<String> {
+pub(crate) fn dtl_string(b: &[u8]) -> Option<String> {
     if b.len() < 12 {
         return None;
     }
@@ -278,34 +288,38 @@ fn dtl_string(b: &[u8]) -> Option<String> {
 }
 
 /// One scalar of softdatatype `sdt`; None if the wire type is not the expected one.
-fn decode_scalar(sdt: u8, s: &Scalar) -> Option<Value> {
-    Some(match (sdt, s) {
-        (1 | 40, Scalar::Bool(v)) => Value::Bool(*v),
-        (2, Scalar::Byte(v) | Scalar::USInt(v)) => Value::USInt(*v),
-        (3, Scalar::USInt(v) | Scalar::Byte(v)) => Value::String(latin1(&[*v])),
-        (4, Scalar::Word(v)) => Value::UInt(*v),
-        (5, Scalar::Int(v)) => Value::Int(*v),
-        (6, Scalar::DWord(v)) => Value::UDInt(*v),
-        (7, Scalar::DInt(v)) => Value::DInt(*v),
-        (8, Scalar::Real(v)) => Value::Real(*v),
-        (9, Scalar::UInt(v)) => Value::String(fmt_date(DATE_EPOCH_1990 + i64::from(*v))),
-        (10, Scalar::UDInt(v)) => Value::String(fmt_time(u64::from(*v) * 1_000_000, 3)),
-        (11, Scalar::DInt(v)) => Value::DInt(*v),
-        (12, Scalar::Word(v)) => Value::DInt(s5time_ms(*v)),
-        (48, Scalar::LReal(v)) => Value::LReal(*v),
-        (49, Scalar::ULInt(v)) => Value::ULInt(*v),
-        (50, Scalar::LInt(v)) => Value::LInt(*v),
-        (51, Scalar::LWord(v)) => Value::ULInt(*v),
-        (52, Scalar::USInt(v)) => Value::USInt(*v),
-        (53, Scalar::UInt(v)) => Value::UInt(*v),
-        (54, Scalar::UDInt(v)) => Value::UDInt(*v),
-        (55, Scalar::SInt(v)) => Value::SInt(*v),
-        (61, Scalar::UInt(v) | Scalar::Word(v)) => Value::String(String::from_utf16_lossy(&[*v])),
-        (64, Scalar::Timespan(v)) => Value::LInt(*v),
-        (65, Scalar::ULInt(v)) => Value::String(fmt_time(*v % DAY_NS, 9)),
-        (66, Scalar::Timestamp(v)) => Value::String(fmt_datetime(i128::from(*v), 9)),
-        (144..=156, Scalar::Word(v) | Scalar::UInt(v)) => Value::UInt(*v),
-        (208, Scalar::UInt(v) | Scalar::Word(v)) => Value::UInt(*v),
+fn decode_scalar(code: u8, s: &Scalar) -> Option<Value> {
+    Some(match (code, s) {
+        (sdt::BOOL | sdt::BBOOL, Scalar::Bool(v)) => Value::Bool(*v),
+        (sdt::BYTE, Scalar::Byte(v) | Scalar::USInt(v)) => Value::USInt(*v),
+        (sdt::CHAR, Scalar::USInt(v) | Scalar::Byte(v)) => Value::String(latin1(&[*v])),
+        (sdt::WORD, Scalar::Word(v)) => Value::UInt(*v),
+        (sdt::INT, Scalar::Int(v)) => Value::Int(*v),
+        (sdt::DWORD, Scalar::DWord(v)) => Value::UDInt(*v),
+        (sdt::DINT, Scalar::DInt(v)) => Value::DInt(*v),
+        (sdt::REAL, Scalar::Real(v)) => Value::Real(*v),
+        (sdt::DATE, Scalar::UInt(v)) => Value::String(fmt_date(DATE_EPOCH_1990 + i64::from(*v))),
+        (sdt::TIME_OF_DAY, Scalar::UDInt(v)) => {
+            Value::String(fmt_time(u64::from(*v) * 1_000_000, 3))
+        }
+        (sdt::TIME, Scalar::DInt(v)) => Value::DInt(*v),
+        (sdt::S5TIME, Scalar::Word(v)) => Value::DInt(s5time_ms(*v)),
+        (sdt::LREAL, Scalar::LReal(v)) => Value::LReal(*v),
+        (sdt::ULINT, Scalar::ULInt(v)) => Value::ULInt(*v),
+        (sdt::LINT, Scalar::LInt(v)) => Value::LInt(*v),
+        (sdt::LWORD, Scalar::LWord(v)) => Value::ULInt(*v),
+        (sdt::USINT, Scalar::USInt(v)) => Value::USInt(*v),
+        (sdt::UINT, Scalar::UInt(v)) => Value::UInt(*v),
+        (sdt::UDINT, Scalar::UDInt(v)) => Value::UDInt(*v),
+        (sdt::SINT, Scalar::SInt(v)) => Value::SInt(*v),
+        (sdt::WCHAR, Scalar::UInt(v) | Scalar::Word(v)) => {
+            Value::String(String::from_utf16_lossy(&[*v]))
+        }
+        (sdt::LTIME, Scalar::Timespan(v)) => Value::LInt(*v),
+        (sdt::LTOD, Scalar::ULInt(v)) => Value::String(fmt_time(*v % DAY_NS, 9)),
+        (sdt::LDT, Scalar::Timestamp(v)) => Value::String(fmt_datetime(i128::from(*v), 9)),
+        (sdt::HW_ANY..=sdt::HW_ID_LAST, Scalar::Word(v) | Scalar::UInt(v)) => Value::UInt(*v),
+        (sdt::DB_ANY, Scalar::UInt(v) | Scalar::Word(v)) => Value::UInt(*v),
         _ => return None,
     })
 }
@@ -416,9 +430,9 @@ fn decode_array(tree: &SymbolTree, leaf: &Member, v: &WireValue) -> Option<Value
 /// One value (a scalar, a string, a struct, or one element of an array).
 fn decode_one(tree: &SymbolTree, leaf: &Member, v: &WireValue) -> Option<Value> {
     match (&v.payload, leaf.softdatatype) {
-        (Payload::Array(items), 19) => s7_string(items).map(Value::String),
-        (Payload::Array(items), 62) => s7_wstring(items).map(Value::String),
-        (Payload::Array(items), 14) => {
+        (Payload::Array(items), sdt::STRING) => s7_string(items).map(Value::String),
+        (Payload::Array(items), sdt::WSTRING) => s7_wstring(items).map(Value::String),
+        (Payload::Array(items), sdt::DATE_AND_TIME) => {
             let bytes: Vec<u8> = items
                 .iter()
                 .map(|s| match s {
@@ -428,7 +442,7 @@ fn decode_one(tree: &SymbolTree, leaf: &Member, v: &WireValue) -> Option<Value> 
                 .collect::<Option<_>>()?;
             dt_string(&bytes).map(Value::String)
         }
-        (Payload::Array(items), 96) => items
+        (Payload::Array(items), sdt::ANY) => items
             .iter()
             .map(|s| match s {
                 Scalar::USInt(b) | Scalar::Byte(b) => Some(*b),
@@ -452,32 +466,36 @@ fn decode_one(tree: &SymbolTree, leaf: &Member, v: &WireValue) -> Option<Value> 
             }
             Struct::Normal { .. } => None,
         },
-        (Payload::Scalar(s), sdt) => decode_scalar(sdt, s),
+        (Payload::Scalar(s), code) => decode_scalar(code, s),
         _ => None,
     }
 }
 
 /// The scalar a member of `sdt` occupies in a memory image, at `off` (big endian).
-fn memory_scalar(sdt: u8, data: &[u8], off: usize) -> Option<Scalar> {
+fn memory_scalar(code: u8, data: &[u8], off: usize) -> Option<Scalar> {
     let b = |n: usize| data.get(off..off.checked_add(n)?);
-    Some(match sdt {
-        2 => Scalar::Byte(*b(1)?.first()?),
-        3 | 52 => Scalar::USInt(*b(1)?.first()?),
-        55 => Scalar::SInt(*b(1)?.first()? as i8),
-        4 | 12 => Scalar::Word(u16::from_be_bytes(b(2)?.try_into().ok()?)),
-        61 | 144..=156 => Scalar::Word(u16::from_be_bytes(b(2)?.try_into().ok()?)),
-        5 => Scalar::Int(i16::from_be_bytes(b(2)?.try_into().ok()?)),
-        9 | 53 | 208 => Scalar::UInt(u16::from_be_bytes(b(2)?.try_into().ok()?)),
-        6 => Scalar::DWord(u32::from_be_bytes(b(4)?.try_into().ok()?)),
-        7 | 11 => Scalar::DInt(i32::from_be_bytes(b(4)?.try_into().ok()?)),
-        8 => Scalar::Real(f32::from_be_bytes(b(4)?.try_into().ok()?)),
-        10 | 54 => Scalar::UDInt(u32::from_be_bytes(b(4)?.try_into().ok()?)),
-        48 => Scalar::LReal(f64::from_be_bytes(b(8)?.try_into().ok()?)),
-        49 | 65 => Scalar::ULInt(u64::from_be_bytes(b(8)?.try_into().ok()?)),
-        50 => Scalar::LInt(i64::from_be_bytes(b(8)?.try_into().ok()?)),
-        51 => Scalar::LWord(u64::from_be_bytes(b(8)?.try_into().ok()?)),
-        64 => Scalar::Timespan(i64::from_be_bytes(b(8)?.try_into().ok()?)),
-        66 => Scalar::Timestamp(u64::from_be_bytes(b(8)?.try_into().ok()?)),
+    let two = || -> Option<[u8; 2]> { b(2)?.try_into().ok() };
+    let four = || -> Option<[u8; 4]> { b(4)?.try_into().ok() };
+    let eight = || -> Option<[u8; 8]> { b(8)?.try_into().ok() };
+    Some(match code {
+        sdt::BYTE => Scalar::Byte(*b(1)?.first()?),
+        sdt::CHAR | sdt::USINT => Scalar::USInt(*b(1)?.first()?),
+        sdt::SINT => Scalar::SInt(*b(1)?.first()? as i8),
+        sdt::WORD | sdt::S5TIME | sdt::WCHAR | sdt::HW_ANY..=sdt::HW_ID_LAST => {
+            Scalar::Word(u16::from_be_bytes(two()?))
+        }
+        sdt::INT => Scalar::Int(i16::from_be_bytes(two()?)),
+        sdt::DATE | sdt::UINT | sdt::DB_ANY => Scalar::UInt(u16::from_be_bytes(two()?)),
+        sdt::DWORD => Scalar::DWord(u32::from_be_bytes(four()?)),
+        sdt::DINT | sdt::TIME => Scalar::DInt(i32::from_be_bytes(four()?)),
+        sdt::REAL => Scalar::Real(f32::from_be_bytes(four()?)),
+        sdt::TIME_OF_DAY | sdt::UDINT => Scalar::UDInt(u32::from_be_bytes(four()?)),
+        sdt::LREAL => Scalar::LReal(f64::from_be_bytes(eight()?)),
+        sdt::ULINT | sdt::LTOD => Scalar::ULInt(u64::from_be_bytes(eight()?)),
+        sdt::LINT => Scalar::LInt(i64::from_be_bytes(eight()?)),
+        sdt::LWORD => Scalar::LWord(u64::from_be_bytes(eight()?)),
+        sdt::LTIME => Scalar::Timespan(i64::from_be_bytes(eight()?)),
+        sdt::LDT => Scalar::Timestamp(u64::from_be_bytes(eight()?)),
         _ => return None,
     })
 }
@@ -499,19 +517,19 @@ fn packed_member(
         1 => {
             if m.is_bool() {
                 let byte = *data.get(off)?;
-                return Some(Value::Bool(if m.softdatatype == 40 && !classic {
+                return Some(Value::Bool(if m.softdatatype == sdt::BBOOL && !classic {
                     byte != 0
                 } else {
                     byte >> m.bit() & 1 != 0
                 }));
             }
-            if m.softdatatype == 14 {
+            if m.softdatatype == sdt::DATE_AND_TIME {
                 return dt_string(data.get(off..off + 8)?).map(Value::String);
             }
             decode_scalar(m.softdatatype, &memory_scalar(m.softdatatype, data, off)?)
         }
         2 => {
-            if m.softdatatype == 62 {
+            if m.softdatatype == sdt::WSTRING {
                 let unit = |i: usize| -> Option<u16> {
                     Some(u16::from_be_bytes(
                         data.get(off + 2 * i..off + 2 * i + 2)?.try_into().ok()?,
@@ -581,21 +599,21 @@ fn decode_packed(
 
 // ------------------------------------------------------------------------------------------------ encode
 
-fn bad_value(name: &str, value: &Value, why: &str) -> TagError {
+pub(crate) fn bad_value(name: &str, value: &Value, why: &str) -> TagError {
     TagError::new(
         format!("Cannot write {} to {name}: {why}", value.py_repr()),
         ErrorKind::BadValue,
     )
 }
 
-fn int_in<T: TryFrom<i128>>(name: &str, value: &Value) -> Result<T, TagError> {
+pub(crate) fn int_in<T: TryFrom<i128>>(name: &str, value: &Value) -> Result<T, TagError> {
     value
         .as_i128()
         .and_then(|v| T::try_from(v).ok())
         .ok_or_else(|| bad_value(name, value, "not an integer in range"))
 }
 
-fn text<'a>(name: &str, value: &'a Value) -> Result<&'a str, TagError> {
+pub(crate) fn text<'a>(name: &str, value: &'a Value) -> Result<&'a str, TagError> {
     match value {
         Value::String(s) => Ok(s),
         _ => Err(bad_value(name, value, "expected a string")),
@@ -603,12 +621,14 @@ fn text<'a>(name: &str, value: &'a Value) -> Result<&'a str, TagError> {
 }
 
 /// One scalar of softdatatype `sdt` as the PLC returns it (spec 17.3).
-fn encode_scalar(name: &str, sdt: u8, value: &Value) -> Result<Scalar, TagError> {
+fn encode_scalar(name: &str, code: u8, value: &Value) -> Result<Scalar, TagError> {
     let bad = |why: &str| bad_value(name, value, why);
-    Ok(match sdt {
-        1 | 40 => Scalar::Bool(value.as_bool().ok_or_else(|| bad("expected a BOOL"))?),
-        2 => Scalar::Byte(int_in(name, value)?),
-        3 => {
+    Ok(match code {
+        sdt::BOOL | sdt::BBOOL => {
+            Scalar::Bool(value.as_bool().ok_or_else(|| bad("expected a BOOL"))?)
+        }
+        sdt::BYTE => Scalar::Byte(int_in(name, value)?),
+        sdt::CHAR => {
             let s = text(name, value)?;
             let mut chars = s.chars();
             match (chars.next(), chars.next()) {
@@ -616,22 +636,22 @@ fn encode_scalar(name: &str, sdt: u8, value: &Value) -> Result<Scalar, TagError>
                 _ => return Err(bad("expected one ISO-8859-1 character")),
             }
         }
-        4 => Scalar::Word(int_in(name, value)?),
-        5 => Scalar::Int(int_in(name, value)?),
-        6 => Scalar::DWord(int_in(name, value)?),
-        7 | 11 => Scalar::DInt(int_in(name, value)?),
-        8 => Scalar::Real(value.as_f64().ok_or_else(|| bad("expected a number"))? as f32),
-        48 => Scalar::LReal(value.as_f64().ok_or_else(|| bad("expected a number"))?),
-        49 => Scalar::ULInt(int_in(name, value)?),
-        50 => Scalar::LInt(int_in(name, value)?),
-        51 => Scalar::LWord(int_in(name, value)?),
-        52 => Scalar::USInt(int_in(name, value)?),
-        53 | 208 => Scalar::UInt(int_in(name, value)?),
-        54 => Scalar::UDInt(int_in(name, value)?),
-        55 => Scalar::SInt(int_in(name, value)?),
-        144..=156 => Scalar::Word(int_in(name, value)?),
-        64 => Scalar::Timespan(int_in(name, value)?),
-        61 => {
+        sdt::WORD => Scalar::Word(int_in(name, value)?),
+        sdt::INT => Scalar::Int(int_in(name, value)?),
+        sdt::DWORD => Scalar::DWord(int_in(name, value)?),
+        sdt::DINT | sdt::TIME => Scalar::DInt(int_in(name, value)?),
+        sdt::REAL => Scalar::Real(value.as_f64().ok_or_else(|| bad("expected a number"))? as f32),
+        sdt::LREAL => Scalar::LReal(value.as_f64().ok_or_else(|| bad("expected a number"))?),
+        sdt::ULINT => Scalar::ULInt(int_in(name, value)?),
+        sdt::LINT => Scalar::LInt(int_in(name, value)?),
+        sdt::LWORD => Scalar::LWord(int_in(name, value)?),
+        sdt::USINT => Scalar::USInt(int_in(name, value)?),
+        sdt::UINT | sdt::DB_ANY => Scalar::UInt(int_in(name, value)?),
+        sdt::UDINT => Scalar::UDInt(int_in(name, value)?),
+        sdt::SINT => Scalar::SInt(int_in(name, value)?),
+        sdt::HW_ANY..=sdt::HW_ID_LAST => Scalar::Word(int_in(name, value)?),
+        sdt::LTIME => Scalar::Timespan(int_in(name, value)?),
+        sdt::WCHAR => {
             let s = text(name, value)?;
             let units: Vec<u16> = s.encode_utf16().collect();
             match units.as_slice() {
@@ -639,30 +659,23 @@ fn encode_scalar(name: &str, sdt: u8, value: &Value) -> Result<Scalar, TagError>
                 _ => return Err(bad("expected one UTF-16 character")),
             }
         }
-        12 => {
-            let ms: i64 = int_in(name, value)?;
-            let (base, unit) = [(0u16, 10i64), (1, 100), (2, 1000), (3, 10_000)]
-                .into_iter()
-                .find(|(_, unit)| ms >= 0 && ms <= 999 * unit)
-                .ok_or_else(|| bad("S5TIME holds 0 to 9990 s"))?;
-            let n = (ms / unit) as u32;
-            let digits = u16::from(to_bcd(n / 100)) << 8 | u16::from(to_bcd(n % 100));
-            Scalar::Word(base << 12 | digits)
-        }
-        9 => {
+        sdt::S5TIME => Scalar::Word(
+            s5time_word(int_in(name, value)?).ok_or_else(|| bad("S5TIME holds 0 to 9990 s"))?,
+        ),
+        sdt::DATE => {
             let days = parse_date(text(name, value)?).ok_or_else(|| bad("expected YYYY-MM-DD"))?;
             Scalar::UInt(
                 u16::try_from(days - DATE_EPOCH_1990).map_err(|_| bad("DATE out of range"))?,
             )
         }
-        10 => {
+        sdt::TIME_OF_DAY => {
             let ns = parse_time(text(name, value)?).ok_or_else(|| bad("expected HH:MM:SS.mmm"))?;
             Scalar::UDInt((ns / 1_000_000) as u32)
         }
-        65 => Scalar::ULInt(
+        sdt::LTOD => Scalar::ULInt(
             parse_time(text(name, value)?).ok_or_else(|| bad("expected HH:MM:SS.nnnnnnnnn"))?,
         ),
-        66 => {
+        sdt::LDT => {
             let ns = parse_datetime(text(name, value)?)
                 .ok_or_else(|| bad("expected an ISO 8601 date and time"))?;
             Scalar::Timestamp(u64::try_from(ns).map_err(|_| bad("LDT starts in 1970"))?)
@@ -671,7 +684,7 @@ fn encode_scalar(name: &str, sdt: u8, value: &Value) -> Result<Scalar, TagError>
             return Err(TagError::new(
                 format!(
                     "Writing {} ({name}) is not supported",
-                    softdatatype_name(sdt)
+                    softdatatype_name(code)
                 ),
                 ErrorKind::BadRequest,
             ));
@@ -679,7 +692,7 @@ fn encode_scalar(name: &str, sdt: u8, value: &Value) -> Result<Scalar, TagError>
     })
 }
 
-fn dt_bytes(name: &str, value: &Value) -> Result<Vec<u8>, TagError> {
+pub(crate) fn dt_bytes(name: &str, value: &Value) -> Result<Vec<u8>, TagError> {
     let bad = |why: &str| bad_value(name, value, why);
     let ns = parse_datetime(text(name, value)?)
         .ok_or_else(|| bad("expected an ISO 8601 date and time"))?;
@@ -703,7 +716,7 @@ fn dt_bytes(name: &str, value: &Value) -> Result<Vec<u8>, TagError> {
     ])
 }
 
-fn dtl_bytes(name: &str, value: &Value) -> Result<Vec<u8>, TagError> {
+pub(crate) fn dtl_bytes(name: &str, value: &Value) -> Result<Vec<u8>, TagError> {
     let bad = |why: &str| bad_value(name, value, why);
     let ns = parse_datetime(text(name, value)?)
         .ok_or_else(|| bad("expected an ISO 8601 date and time"))?;
@@ -741,7 +754,7 @@ fn encode_one(
 ) -> Result<WireValue, TagError> {
     let bad = |why: &str| bad_value(name, value, why);
     match leaf.softdatatype {
-        19 | 62 => {
+        sdt::STRING | sdt::WSTRING => {
             let max = usize::from(leaf.layout.string_length.ok_or_else(|| {
                 TagError::new(
                     format!("{name}: maximum string length unknown"),
@@ -749,7 +762,7 @@ fn encode_one(
                 )
             })?);
             let s = text(name, value)?;
-            if leaf.softdatatype == 19 {
+            if leaf.softdatatype == sdt::STRING {
                 let mut bytes = Vec::with_capacity(max + 2);
                 for c in s.chars() {
                     bytes.push(
@@ -777,8 +790,8 @@ fn encode_one(
                 ))
             }
         }
-        14 => Ok(byte_array(dt_bytes(name, value)?)),
-        67 => {
+        sdt::DATE_AND_TIME => Ok(byte_array(dt_bytes(name, value)?)),
+        sdt::DTL => {
             let timestamp = tree
                 .types
                 .get(&DTL_RID)
@@ -796,16 +809,16 @@ fn encode_one(
                 },
             ))))
         }
-        sdt if leaf.layout.is_struct()
+        code if leaf.layout.is_struct()
             || leaf.layout.is_struct_array()
-            || matches!(sdt, 17 | 21 | 31) =>
+            || matches!(code, sdt::STRUCT | sdt::FB_INSTANCE | sdt::IEC_TIMER) =>
         {
             Err(TagError::new(
                 format!("{name} is a structure: write its members"),
                 ErrorKind::BadRequest,
             ))
         }
-        sdt => Ok(WireValue::scalar(encode_scalar(name, sdt, value)?)),
+        code => Ok(WireValue::scalar(encode_scalar(name, code, value)?)),
     }
 }
 
@@ -833,7 +846,12 @@ pub(crate) fn encode(
             ErrorKind::BadRequest,
         ));
     }
-    if leaf.layout.is_struct_array() || matches!(leaf.softdatatype, 14 | 19 | 62 | 67) {
+    if leaf.layout.is_struct_array()
+        || matches!(
+            leaf.softdatatype,
+            sdt::DATE_AND_TIME | sdt::STRING | sdt::WSTRING | sdt::DTL
+        )
+    {
         return Err(TagError::new(
             format!("{name}: write the elements"),
             ErrorKind::BadRequest,

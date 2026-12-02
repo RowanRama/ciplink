@@ -470,8 +470,13 @@ def scenario_error_paths():
             again = plc.read("dint1")
             check(f"{label} backed off kind", again.error_kind, ErrorKind.REFUSED)
             check(f"{label} backed off sends nothing", sim.cmd("requests"), before)
-            time.sleep(2.1)  # _RELOAD_BACKOFF
-            check_result(f"{label} read after the backoff", plc.read("dint1"), 2147483647, "DINT")
+            # poll until the backoff (_RELOAD_BACKOFF, 2 s) ends: a refused read sends nothing
+            deadline = time.monotonic() + 10
+            after = plc.read("dint1")
+            while after.error_kind == ErrorKind.REFUSED and time.monotonic() < deadline:
+                time.sleep(0.05)
+                after = plc.read("dint1")
+            check_result(f"{label} read after the backoff", after, 2147483647, "DINT")
 
             # the tag table changes before every packet: the read and its retry both see an edit
             send = plc._send

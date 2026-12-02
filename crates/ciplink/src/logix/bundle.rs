@@ -1,7 +1,8 @@
 //! The sealed metadata credential bundle (RFC 8439 ChaCha20-Poly1305).
 //!
-//! Port of `ciplink/_logix_bundle_codec.py` and `ciplink/_logix_metadata_bundle.py`. The key is embedded next
-//! to the bundle, so this is obfuscation, not secrecy. Never log what [`open_credentials`] returns.
+//! Port of the reference driver's `_logix_bundle_codec.py` and `_logix_metadata_bundle.py`
+//! (`tools/reference/ciplink_ref`); the Python package loads its bundled credentials from here. The key is
+//! embedded next to the bundle, so this is obfuscation, not secrecy. Never log what [`open_credentials`] returns.
 //!
 //! Bundle layout: `b"LMK1"`, a 12-byte nonce, then the sealed payload (the header is the associated data).
 //! The payload is the certificate length and key length (UINT each), the certificate and the DER key.

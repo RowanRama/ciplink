@@ -5,9 +5,11 @@
 use ciplink::adapter::{Adapter, AdapterConfig, AdapterIdentity, Assembly, ConnectionKind, Event};
 use ciplink::cip::{CipDriver, CipOptions, GenericMessage, RoutePath};
 use ciplink::epath::LogicalValue;
+use ciplink::prelude::*;
 use ciplink::transport::{Connector, TcpTransport, Transport};
 use ciplink_sim::{IoRequest, ScanError, Scanner};
-use std::net::Ipv4Addr;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpStream};
 use std::time::{Duration, Instant};
 
 const RPI: Duration = Duration::from_millis(10);
@@ -272,14 +274,12 @@ fn a_quiet_scanner_times_out_and_the_next_open_recovers() {
         .run));
     let quiet_at = Instant::now();
     quiet.go_quiet();
-    let Some(Event::TimedOut(info)) = next_event(&adapter, Duration::from_secs(2)) else {
+    let Some(Event::TimedOut(info)) = next_event(&adapter, Duration::from_secs(5)) else {
         panic!("no TimedOut event");
     };
+    // the 40 ms connection timeout, not something far longer (loose: shared CI runners)
     let after = quiet_at.elapsed();
-    assert!(
-        after < Duration::from_millis(500),
-        "timed out after {after:?}"
-    );
+    assert!(after < Duration::from_secs(2), "timed out after {after:?}");
     assert_eq!(info.output, Some(150));
     assert!(adapter.connections().is_empty());
     assert!(!adapter.output(150).unwrap().run);
@@ -480,6 +480,86 @@ fn a_second_adapter_on_the_same_port_says_why_it_cannot_start() {
     })
     .unwrap_err();
     assert!(err.to_string().contains("FactoryTalk Linx"), "{err}");
+}
+
+/// Sends RegisterSession and reads its reply: false if the adapter closed the connection.
+fn register(stream: &mut TcpStream) -> bool {
+    let mut frame = vec![0u8; 24];
+    frame[0] = 0x65;
+    frame[2] = 4;
+    frame.extend([1, 0, 0, 0]);
+    let mut reply = [0u8; 28];
+    stream.write_all(&frame).is_ok() && stream.read_exact(&mut reply).is_ok()
+}
+
+/// True once the adapter closes `stream` (an end of stream or a reset), false if it is still open after 5 s.
+fn closed_by_adapter(stream: &mut TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    match stream.read(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+    }
+}
+
+#[test]
+fn tcp_sessions_are_capped_and_idle_ones_closed() {
+    let _one_at_a_time = one_at_a_time();
+    let adapter = Adapter::start(AdapterConfig {
+        assemblies: vec![Assembly::input(100, 4)],
+        bind: Ipv4Addr::LOCALHOST,
+        port: 0,
+        io_port: 0,
+        max_sessions: 1,
+        idle_timeout: Some(Duration::from_millis(300)),
+        ..AdapterConfig::default()
+    })
+    .unwrap();
+    let mut first = TcpStream::connect(adapter.addr()).unwrap();
+    assert!(register(&mut first), "the first is served");
+    let mut second = TcpStream::connect(adapter.addr()).unwrap();
+    assert!(closed_by_adapter(&mut second), "over the cap");
+    assert!(
+        closed_by_adapter(&mut first),
+        "silent past the idle timeout"
+    );
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            let mut again = TcpStream::connect(adapter.addr()).unwrap();
+            register(&mut again)
+        }),
+        "its place is free again"
+    );
+}
+
+#[test]
+fn an_idle_tcp_session_with_a_class_3_connection_stays_open() {
+    let _one_at_a_time = one_at_a_time();
+    let adapter = Adapter::start(AdapterConfig {
+        assemblies: vec![Assembly::input(100, 4)],
+        bind: Ipv4Addr::LOCALHOST,
+        port: 0,
+        io_port: 0,
+        idle_timeout: Some(Duration::from_millis(300)),
+        ..AdapterConfig::default()
+    })
+    .unwrap();
+    let with_class3 = driver(&adapter);
+    assert!(with_class3.lock().forward_open().unwrap());
+    // a session idle since after the Forward Open: once it is closed, the other one has been idle longer
+    let mut plain = TcpStream::connect(adapter.addr()).unwrap();
+    assert!(register(&mut plain));
+    assert!(
+        closed_by_adapter(&mut plain),
+        "silent past the idle timeout"
+    );
+    assert!(with_class3.identity_at("").is_ok(), "still served");
 }
 
 /// Production timing at 2 ms and 20 ms over 3 s each, printed; run on demand on the machine in question with

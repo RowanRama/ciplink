@@ -23,19 +23,28 @@ public enum ConnectionState
 /// <summary>A change of a driver's link, raised by <see cref="Driver.ConnectionChanged"/>.</summary>
 public sealed class ConnectionEventArgs : EventArgs
 {
-    internal ConnectionEventArgs(string @event, string? error, int? attempt, TimeSpan? delay)
+    internal ConnectionEventArgs(string @event, string? error, int? attempt, TimeSpan? delay, string? commKind = null)
     {
         Event = @event;
         Error = error;
         Attempt = attempt;
         Delay = delay;
+        CommKind = commKind;
     }
 
     /// <summary>"connected", "disconnected" or "reconnecting".</summary>
     public string Event { get; }
 
-    /// <summary>For "disconnected": the error that lost the link.</summary>
+    /// <summary>
+    /// For "disconnected": the error that lost the link. For "reconnecting": why the link is still down (the loss for
+    /// attempt 1, the previous attempt's failure after that).
+    /// </summary>
     public string? Error { get; }
+
+    /// <summary>
+    /// The kind of that failure when it is a communication failure (see <see cref="Tag.CommKind"/>), else null.
+    /// </summary>
+    public string? CommKind { get; }
 
     /// <summary>For "reconnecting": the attempt number, from 1.</summary>
     public int? Attempt { get; }
@@ -47,7 +56,7 @@ public sealed class ConnectionEventArgs : EventArgs
     public override string ToString() => Event switch
     {
         "disconnected" => $"disconnected: {Error}",
-        "reconnecting" => $"reconnecting (attempt {Attempt}, after {Delay?.TotalMilliseconds} ms)",
+        "reconnecting" => $"reconnecting (attempt {Attempt}, after {Delay?.TotalMilliseconds} ms): {Error}",
         _ => Event,
     };
 
@@ -59,7 +68,94 @@ public sealed class ConnectionEventArgs : EventArgs
             (string?)node["event"] ?? "",
             (string?)node["error"],
             (int?)node["attempt"],
-            delay is double s ? TimeSpan.FromSeconds(s) : null);
+            delay is double s ? TimeSpan.FromSeconds(s) : null,
+            (string?)node["comm"]);
+    }
+}
+
+/// <summary>
+/// A driver's connection diagnostics (<see cref="Driver.Stats"/>). Frame counters count what went over the wire (the
+/// driver's own Register Session, Forward Open and keep-alive frames included); <see cref="Errors"/> counts requests
+/// that failed as a whole.
+/// </summary>
+public sealed record SessionStats
+{
+    /// <summary>Where the link is now.</summary>
+    public ConnectionState State { get; init; }
+    /// <summary>How long the link has been in <see cref="State"/>.</summary>
+    public TimeSpan StateDuration { get; init; }
+    /// <summary>Request frames sent.</summary>
+    public long Requests { get; init; }
+    /// <summary>Reply frames received.</summary>
+    public long Replies { get; init; }
+    /// <summary>Requests that failed as a whole (an error returned, a failed keep-alive or open); per-tag errors do not count.
+    /// Modbus: a request that failed on the wire comes back as per-tag errors and shows in Timeouts, CrcErrors and
+    /// BadFrames, not here or in LastError.</summary>
+    public long Errors { get; init; }
+    /// <summary>Request frames that got no reply within the socket timeout.</summary>
+    public long Timeouts { get; init; }
+    /// <summary>Requests failed without being sent: queue full, past their deadline, made while reconnecting or closing, or made on the session thread.</summary>
+    public long Rejected { get; init; }
+    /// <summary>Background reconnects that succeeded.</summary>
+    public long Reconnects { get; init; }
+    /// <summary>Why the link was last lost; null if it never was.</summary>
+    public string? LastReconnectCause { get; init; }
+    /// <summary>The last error a request failed with; null if none did.</summary>
+    public string? LastError { get; init; }
+    /// <summary>When <see cref="LastError"/> happened.</summary>
+    public DateTimeOffset? LastErrorTime { get; init; }
+    /// <summary>Round trip of the last request frame (sent to reply received); null before the first reply.</summary>
+    public TimeSpan? RttLast { get; init; }
+    /// <summary>Mean round trip of the request frames.</summary>
+    public TimeSpan? RttAvg { get; init; }
+    /// <summary>Longest round trip of a request frame.</summary>
+    public TimeSpan? RttMax { get; init; }
+    /// <summary>Requests waiting in the queue now (not counting the one in flight).</summary>
+    public long QueueDepth { get; init; }
+    /// <summary>How long the oldest queued request has waited; null with an empty queue.</summary>
+    public TimeSpan? OldestQueued { get; init; }
+    /// <summary>Bytes of the request frames sent (S7comm-plus: the PDUs inside TLS).</summary>
+    public long BytesSent { get; init; }
+    /// <summary>Bytes of the reply frames received.</summary>
+    public long BytesReceived { get; init; }
+    /// <summary>Modbus RTU replies with a bad CRC (0 for other drivers).</summary>
+    public long CrcErrors { get; init; }
+    /// <summary>Modbus replies that were malformed, short, from the wrong unit or not an answer (0 for other drivers).</summary>
+    public long BadFrames { get; init; }
+
+    internal static SessionStats Parse(string json)
+    {
+        JsonNode n = JsonNode.Parse(json)!;
+        static TimeSpan? Seconds(JsonNode? v) => (double?)v is double s ? TimeSpan.FromSeconds(s) : null;
+        double? errorTime = (double?)n["last_error_time"];
+        return new SessionStats
+        {
+            State = (string?)n["state"] switch
+            {
+                "connected" => ConnectionState.Connected,
+                "reconnecting" => ConnectionState.Reconnecting,
+                _ => ConnectionState.Closed,
+            },
+            StateDuration = Seconds(n["state_seconds"]) ?? TimeSpan.Zero,
+            Requests = (long)n["requests"]!,
+            Replies = (long)n["replies"]!,
+            Errors = (long)n["errors"]!,
+            Timeouts = (long)n["timeouts"]!,
+            Rejected = (long)n["rejected"]!,
+            Reconnects = (long)n["reconnects"]!,
+            LastReconnectCause = (string?)n["last_reconnect_cause"],
+            LastError = (string?)n["last_error"],
+            LastErrorTime = errorTime is double t ? DateTimeOffset.FromUnixTimeMilliseconds((long)(t * 1000)) : null,
+            RttLast = Seconds(n["rtt_last"]),
+            RttAvg = Seconds(n["rtt_avg"]),
+            RttMax = Seconds(n["rtt_max"]),
+            QueueDepth = (long)n["queue_depth"]!,
+            OldestQueued = Seconds(n["oldest_queued"]),
+            BytesSent = (long)n["bytes_sent"]!,
+            BytesReceived = (long)n["bytes_received"]!,
+            CrcErrors = (long)n["crc_errors"]!,
+            BadFrames = (long)n["bad_frames"]!,
+        };
     }
 }
 
@@ -240,18 +336,103 @@ public sealed class Subscription : IDisposable, IAsyncEnumerable<IReadOnlyList<T
     }
 }
 
-/// <summary>A read or write queued with the native library: its task, completed from the native callback.</summary>
+/// <summary>One batch of a <see cref="PullSubscription"/>.</summary>
+/// <param name="Tags">The tags that changed since the previous batch, in subscription order (every tag the first time).</param>
+/// <param name="Dropped">
+/// Changes dropped since the previous batch: a tag changed again before its change was taken, so only its latest
+/// result is in <paramref name="Tags"/>.
+/// </param>
+public sealed record SubscriptionBatch(IReadOnlyList<Tag> Tags, long Dropped);
+
+/// <summary>
+/// A subscription without callbacks, from <see cref="Driver.SubscribePull"/>: take its changes with
+/// <see cref="Next"/>. It holds one pending result per tag, the latest, so a slow caller always gets the current state
+/// of every tag and learns from <see cref="SubscriptionBatch.Dropped"/> how many changes it missed. Thread-safe.
+/// </summary>
+public sealed class PullSubscription : IDisposable
+{
+    // the longest single native wait, so a waiting Next sees Dispose soon
+    private const long SliceMs = 250;
+
+    private readonly SubscriptionHandle _handle;
+    private volatile bool _disposed;
+
+    internal PullSubscription(SubscriptionHandle handle, IReadOnlyList<string> tags)
+    {
+        _handle = handle;
+        Tags = tags;
+    }
+
+    /// <summary>The subscribed tags, in order.</summary>
+    public IReadOnlyList<string> Tags { get; }
+
+    /// <summary>
+    /// The next batch of changes, waiting up to <paramref name="timeout"/> for one (<see cref="TimeSpan.Zero"/> does
+    /// not wait, <see cref="Timeout.InfiniteTimeSpan"/> waits until a change, the end or <see cref="Dispose"/>); null if
+    /// nothing changed in time.
+    /// </summary>
+    /// <exception cref="CiplinkException">The subscription has ended: its driver was closed or disposed
+    /// (<see cref="CiplinkStatus.Comm"/>).</exception>
+    /// <exception cref="ObjectDisposedException">The subscription was disposed.</exception>
+    public SubscriptionBatch? Next(TimeSpan timeout)
+    {
+        bool forever = timeout == Timeout.InfiniteTimeSpan;
+        long total = forever ? 0 : (long)Math.Max(0, timeout.TotalMilliseconds);
+        var clock = Stopwatch.StartNew();
+        while (true)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            long left = forever ? SliceMs : Math.Max(0, total - clock.ElapsedMilliseconds);
+            // waits in slices so Dispose ends it; the SafeHandle keeps the native subscription alive during a slice
+            int status = Native.ciplink_subscription_next(_handle, Math.Min(left, SliceMs), out IntPtr json);
+            string? text = Native.TakeString(json);
+            if (status == (int)CiplinkStatus.Timeout)
+            {
+                if (forever || clock.ElapsedMilliseconds < total)
+                {
+                    continue;
+                }
+                return null;
+            }
+            Native.Check(status);
+            JsonNode node = JsonNode.Parse(text!)!;
+            return new SubscriptionBatch(Values.ParseTags(node["results"]!.ToJsonString()), (long)node["dropped"]!);
+        }
+    }
+
+    /// <summary>
+    /// Unsubscribes. Idempotent. A <see cref="Next"/> waiting on another thread throws
+    /// <see cref="ObjectDisposedException"/> within a quarter of a second.
+    /// </summary>
+    public void Dispose()
+    {
+        _disposed = true;
+        _handle.Dispose();
+    }
+}
+
+/// <summary>
+/// A read or write queued with the native library: its task, completed from the native callback, and its native
+/// request handle, which a cancelled token uses to take the request back while it is still queued.
+/// </summary>
 internal sealed class PendingRequest
 {
+    internal delegate int Submit(IntPtr user, out IntPtr request);
+
     private readonly TaskCompletionSource<IReadOnlyList<Tag>> _tcs =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object _lock = new();
     private CancellationTokenRegistration _registration;
+    // the native CiplinkRequest*, until done fires (then freed)
+    private IntPtr _request;
+    private bool _done;
 
     /// <summary>
     /// Queues a request: <paramref name="submit"/> gets the user data for the done callback and returns the native
-    /// status. Any failure to queue is a faulted task, as the thread-pool versions of ReadAsync/WriteAsync gave.
+    /// status and request handle. Any failure to queue is a faulted task, as the thread-pool versions of
+    /// ReadAsync/WriteAsync gave.
     /// </summary>
-    internal static Task<IReadOnlyList<Tag>> Start(Func<IntPtr, int> submit, CancellationToken cancellationToken)
+    internal static Task<IReadOnlyList<Tag>> Start(Submit submit, CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested)
         {
@@ -263,12 +444,12 @@ internal sealed class PendingRequest
         if (cancellationToken.CanBeCanceled)
         {
             pending._registration = cancellationToken.Register(
-                static (state, token) => ((TaskCompletionSource<IReadOnlyList<Tag>>)state!).TrySetCanceled(token),
-                pending._tcs);
+                static (state, token) => ((PendingRequest)state!).Cancel(token), pending);
         }
+        IntPtr request;
         try
         {
-            Native.Check(submit(GCHandle.ToIntPtr(handle)));
+            Native.Check(submit(GCHandle.ToIntPtr(handle), out request));
         }
         catch (Exception e)
         {
@@ -277,7 +458,36 @@ internal sealed class PendingRequest
             pending._registration.Dispose();
             return Task.FromException<IReadOnlyList<Tag>>(e);
         }
+        lock (pending._lock)
+        {
+            if (pending._done)
+            {
+                Native.ciplink_request_free(request);
+            }
+            else
+            {
+                pending._request = request;
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    // cancelled while it was being queued
+                    Native.ciplink_request_cancel(request);
+                }
+            }
+        }
         return pending._tcs.Task;
+    }
+
+    private void Cancel(CancellationToken token)
+    {
+        _tcs.TrySetCanceled(token);
+        lock (_lock)
+        {
+            if (_request != IntPtr.Zero)
+            {
+                // still queued: never sent, and done fires with Cancelled (the task is cancelled already)
+                Native.ciplink_request_cancel(_request);
+            }
+        }
     }
 
     [UnmanagedCallersOnly]
@@ -286,6 +496,12 @@ internal sealed class PendingRequest
         GCHandle handle = GCHandle.FromIntPtr(user);
         var pending = (PendingRequest)handle.Target!;
         handle.Free();
+        lock (pending._lock)
+        {
+            pending._done = true;
+            Native.ciplink_request_free(pending._request);
+            pending._request = IntPtr.Zero;
+        }
         try
         {
             string text = Marshal.PtrToStringUTF8(json) ?? "";

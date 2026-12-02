@@ -6,6 +6,10 @@ the [ciplink](https://crates.io/crates/ciplink) Rust core and speaks the protoco
 [`@ciplink/react`](https://www.npmjs.com/package/@ciplink/react). It replaces the Python ciplink-tagserver and reads
 the same config files.
 
+The same tag values can also be served by an OPC UA server and published to an MQTT broker (Sparkplug B or JSON),
+and `/stats`, `/metrics` (Prometheus) and `/status` show the health of each PLC link and the broker. See
+[the tag server guide](https://rowanrama.github.io/ciplink/server/).
+
 ## Get it
 
 | From | How |
@@ -61,8 +65,17 @@ the protocol and the HTTP endpoints) is the [Tag server page of the ciplink wiki
 - Writes are off unless a token has `write` patterns and the tag's settings make it writable.
 - Every write attempt, allowed or not, goes to the audit log.
 - Momentary buttons are released by the server when the client stops holding them.
-- The server binds to `127.0.0.1` by default. Put it behind a TLS proxy before opening it to a network: tokens
-  travel in clear text over plain `ws://` and `http://`.
+- The server binds to `127.0.0.1` by default. Give it a certificate (`tls_cert` and `tls_key` in `[server]`) or
+  put it behind a TLS proxy before opening it to a network: tokens travel in clear text over plain `ws://` and
+  `http://`.
+- One client cannot take the server over: hello, idle and send timeouts, message size, connection,
+  subscription and queued-write caps.
+
+## Licence
+
+MIT. This crate and the `ciplink-server` executable include [async-opcua](https://github.com/freeopcua/async-opcua)
+(the OPC UA server and client), licensed under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); its
+source is available from that repository and from [crates.io](https://crates.io/crates/async-opcua).
 
 ## Embed it
 

@@ -26,6 +26,8 @@ struct Worker {
 #[derive(Clone, Default)]
 pub(crate) struct Dispatcher {
     worker: Arc<Mutex<Option<Worker>>>,
+    /// The driver's `host:port`, for the thread name and log lines (empty for none).
+    endpoint: Arc<str>,
 }
 
 /// The text of a panic payload.
@@ -40,6 +42,23 @@ pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> String {
 }
 
 impl Dispatcher {
+    /// A dispatcher whose thread is named `ciplink-callbacks <endpoint>`.
+    pub(crate) fn new(endpoint: &str) -> Self {
+        Dispatcher {
+            worker: Arc::default(),
+            endpoint: endpoint.into(),
+        }
+    }
+
+    /// `ciplink-callbacks`, followed by the endpoint if there is one.
+    fn name(&self) -> String {
+        if self.endpoint.is_empty() {
+            "ciplink-callbacks".to_owned()
+        } else {
+            format!("ciplink-callbacks {}", self.endpoint)
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<Worker>> {
         self.worker.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -56,13 +75,14 @@ impl Dispatcher {
             let (sender, receiver) = channel::<Task>();
             // a weak reference keeps the address from being reused by another dispatcher while the thread runs
             let this = Arc::downgrade(&self.worker);
+            let name = self.name();
             let spawned = std::thread::Builder::new()
-                .name("ciplink-callbacks".into())
+                .name(name.clone())
                 .spawn(move || {
                     CURRENT.with(|c| c.set(this.as_ptr().addr()));
                     for task in receiver {
                         if let Err(panic) = catch_unwind(AssertUnwindSafe(task)) {
-                            log::error!("a ciplink callback panicked: {}", panic_message(&*panic));
+                            log::error!("{name}: a callback panicked: {}", panic_message(&*panic));
                         }
                     }
                 });
@@ -70,7 +90,7 @@ impl Dispatcher {
                 Ok(thread) => *worker = Some(Worker { sender, thread }),
                 Err(err) => {
                     // without a thread the task still has to run once: a waiter depends on it
-                    log::error!("Failed to start the callback thread: {err}");
+                    log::error!("Failed to start the callback thread {}: {err}", self.name());
                     drop(worker);
                     task();
                     return;
@@ -122,6 +142,22 @@ mod tests {
             got.iter()
                 .enumerate()
                 .all(|(i, (n, name))| { *n == i && name.as_deref() == Some("ciplink-callbacks") })
+        );
+    }
+
+    #[test]
+    fn the_thread_is_named_after_the_endpoint() {
+        let d = Dispatcher::new("192.0.2.1:44818");
+        let (tx, rx) = channel();
+        d.post(move || {
+            let name = std::thread::current().name().map(str::to_owned);
+            tx.send(name).expect("send");
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("ran")
+                .as_deref(),
+            Some("ciplink-callbacks 192.0.2.1:44818")
         );
     }
 

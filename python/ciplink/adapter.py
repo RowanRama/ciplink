@@ -34,7 +34,9 @@ class Adapter:
     object: ``vendor_id`` (0 is a placeholder; a device shipped with an EDS needs its vendor's own ID),
     ``device_type``, ``product_code``, ``revision`` (major, minor), ``serial`` and ``product_name``.  ``bind`` picks
     the network card (and the one multicast leaves from); ``port`` and ``io_port`` are 0 for a free port in tests.
-    RPIs are in seconds.  The other keywords are those of the Rust ``AdapterConfig``.
+    RPIs are in seconds.  ``max_sessions`` (default 64) caps the TCP sessions served at once, and a TCP session
+    silent for ``idle_timeout`` seconds (default 120, None for never) is closed.  The other keywords are those of
+    the Rust ``AdapterConfig``.
     """
 
     def __init__(

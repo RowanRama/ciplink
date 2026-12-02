@@ -3,8 +3,9 @@
 //! tag table version checks, as the Python `LogixDriver` does them.
 //!
 //! [`LogixDriver`] is the thread-safe handle; `Logix` is its state behind one mutex, the connection included,
-//! so every multi-step operation (an upload, a read with its checks) holds one lock.  The read/write engine
-//! (`logix/rw.rs`) and the descriptions (`logix/descriptions.rs`) add `impl` blocks on `Logix` and
+//! so every multi-step operation (an upload, a read with its checks) holds one lock.  The tag list upload
+//! (`logix/upload.rs`), the AOI probe (`logix/aoi.rs`), the tag cache file (`logix/cache_file.rs`), the read/write
+//! engine (`logix/rw.rs`) and the descriptions (`logix/descriptions.rs`) add `impl` blocks on `Logix` and
 //! [`LogixDriver`] using the `pub(crate)` fields and helpers documented here.
 //!
 //! Parity: the same requests in the same order as the Python driver, with the same sequence counts (a request
@@ -12,7 +13,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,24 +21,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use indexmap::IndexMap;
 
 use crate::cip::{CipConnection, CipOptions, GenericMessage, GenericReply, LinkFlags, TagResult};
-use crate::epath::{DataValue, LogicalType, LogicalValue, Segment, encode_epath, tag_request_path};
+use crate::codes::{class, general_status, service};
+use crate::epath::{LogicalValue, Segment};
 use crate::identity::{ListIdentity, ModuleIdentity};
-use crate::logix::tag_cache::{TagCacheError, TagCacheFile, write_atomic};
+use crate::logix::aoi::AppliedProbes;
 use crate::logix::types::{
-    DataType, MIN_VER_EXTERNAL_ACCESS, MemberInfo, PyObj, ScopeInfo, Symbol, TagDef, TagInfo,
-    TemplateMakeup, TypeRef, create_tag, is_aoi, nested_template_ids, parse_structure_makeup,
-    parse_symbol_list, parse_template, read_reply_size, split_tag_name, tag_info, tag_key,
-    template_read_request, user_symbols,
+    DataType, MemberInfo, ModuleInfo, ProgramInfo, ScopeInfo, Symbol, TagDef, TagInfo,
+    TemplateMakeup, split_tag_name, tag_info, tag_key,
 };
 use crate::packets::{
     self, Reply, ReplyKind, TAG_TABLE_VERSION_REPLY_SIZE, TAG_TABLE_VERSION_REQUEST_SIZE,
     TAG_TABLE_VERSION_SERVICE, TagTableVersion, parse_multi_service_reply, parse_tag_table_version,
 };
 use crate::reader::Reader;
-use crate::session::{
-    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions,
-    SubscribeOptions, Subscription,
-};
+use crate::session::{Protocol, Session, SessionOptions, Traffic};
 use crate::status;
 use crate::transport::{Connector, tcp_connector};
 use crate::types::Elementary;
@@ -58,35 +55,17 @@ pub(crate) const MULTISERVICE_READ_OVERHEAD: usize = 10;
 /// Bytes of a multi-service reply besides its services: sequence, reply header and service count.
 pub(crate) const MULTISERVICE_REPLY_OVERHEAD: usize = 8;
 /// General statuses a controller answers the reads of an AOI's locals with: IOI syntax error, permission denied.
-pub(crate) const AOI_REFUSED: [u8; 2] = [0x04, 0x0F];
-
-const TAG_TABLE_UPLOAD_TRIES: usize = 3;
-const SYMBOL_PAGE_REPLY: usize = 1000; // reply bytes budgeted for a symbol list page, about 20 tags
-const MAKEUP_REPLY: usize = 36; // offset, header, count and 4 attributes
-const MAKEUP_ATTRIBUTES: [u8; 10] = [0x04, 0x00, 0x04, 0x00, 0x05, 0x00, 0x02, 0x00, 0x01, 0x00];
-const GET_ATTRIBUTES_ALL: u8 = 0x01;
-const GET_ATTRIBUTE_LIST: u8 = 0x03;
-const SET_ATTRIBUTE_LIST: u8 = 0x04;
-const GET_INSTANCE_ATTRIBUTE_LIST: u8 = 0x55;
-const READ_TAG: u8 = 0x4C;
-const IDENTITY_CLASS: i64 = 0x01;
-const PROGRAM_NAME_CLASS: i64 = 0x64;
-const SYMBOL_CLASS: i64 = 0x6B;
-const TEMPLATE_CLASS: i64 = 0x6C;
-const WALL_CLOCK_CLASS: i64 = 0x8B;
-/// Nesting of structure templates followed before giving up (Python stops at its recursion limit).
-const MAX_TEMPLATE_DEPTH: usize = 200;
-/// Bytes of a member info at the start of a raw template.
-const TEMPLATE_MEMBER_INFO_LEN: usize = 8;
-const SCOPE_KEYS: [&str; 3] = ["programs", "tasks", "modules"];
-
-/// Symbol lists by scope: the controller (None) or a program.
-type SymbolLists = Vec<(Option<String>, Vec<Symbol>)>;
+pub(crate) const AOI_REFUSED: [u8; 2] = [
+    general_status::PATH_SEGMENT_ERROR,
+    general_status::PRIVILEGE_VIOLATION,
+];
 
 // ------------------------------------------------------------------------------------------------ options
 
-/// Options of a [`LogixDriver`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Options of a [`LogixDriver`]. JSON: an object of these fields with the [`CipOptions`] fields in it (not
+/// under `cip`), missing ones default.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct LogixOptions {
     /// Upload the tag definitions on connect (ignored with `lazy_tags`). Default true.
     pub init_tags: bool,
@@ -101,6 +80,7 @@ pub struct LogixOptions {
     /// read again.
     pub tag_cache_file: Option<PathBuf>,
     /// Connection options.
+    #[serde(flatten)]
     pub cip: CipOptions,
 }
 
@@ -119,8 +99,9 @@ impl Default for LogixOptions {
 
 // ------------------------------------------------------------------------------------------------ public types
 
-/// The result of probing an AOI type: whether a whole instance can be read, and which members can.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The result of probing an AOI type: whether a whole instance can be read, and which members can. JSON:
+/// `{"whole_read", "readable", "refused"}` (the Python driver's `data_type['aoi']`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct AoiProbe {
     /// The read of a whole instance was not refused.
     pub whole_read: bool,
@@ -130,29 +111,89 @@ pub struct AoiProbe {
     pub refused: Vec<String>,
 }
 
-impl AoiProbe {
-    /// The probe as the Python driver's dict (`data_type['aoi']`).
-    pub fn to_py(&self) -> PyObj {
-        let list =
-            |items: &[String]| PyObj::List(items.iter().map(|s| PyObj::Str(s.clone())).collect());
-        PyObj::Dict(vec![
-            (
-                PyObj::Str("whole_read".into()),
-                PyObj::Bool(self.whole_read),
-            ),
-            (PyObj::Str("readable".into()), list(&self.readable)),
-            (PyObj::Str("refused".into()), list(&self.refused)),
-        ])
-    }
-}
-
-/// The identity read by [`LogixDriver::get_plc_info`] and its keyswitch position.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The identity read by [`LogixDriver::get_plc_info`] and its keyswitch position. JSON: the identity's keys
+/// (see [`ModuleIdentity`]) and `keyswitch`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PlcInfo {
     /// The Identity Object attributes.
+    #[serde(flatten)]
     pub identity: ModuleIdentity,
     /// Keyswitch position decoded from the status word, e.g. `"REMOTE RUN"`.
     pub keyswitch: String,
+}
+
+/// What a [`LogixDriver`] knows about its controller (the Python driver's `info` dict): the identity and keyswitch
+/// read on connect (or by [`get_plc_info`](LogixDriver::get_plc_info)), the program name, and the programs, tasks
+/// and I/O modules found by the tag list uploads. A field is None until it is read.
+///
+/// JSON: an object with the identity's keys (`vendor`, `product_type`, `product_code`, `revision`, `status`,
+/// `serial`, `product_name`, see [`ModuleIdentity`]), `keyswitch`, `name`, `programs` (`{name: {"instance_id",
+/// "routines"}}`), `tasks` (`{name: {"instance_id"}}`) and `modules` (`{name: {"slots": {slot: {"types"}}, "types"
+/// or "__UNKNOWN__": [...]}}`), in that order, each only when known.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct ControllerInfo {
+    /// The Identity Object attributes.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<ModuleIdentity>,
+    /// Keyswitch position decoded from the identity's status word, e.g. `"REMOTE RUN"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyswitch: Option<String>,
+    /// The program name (`get_plc_name`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Programs by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub programs: Option<IndexMap<String, ProgramInfo>>,
+    /// Task instance ids by task name.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::logix::types::some_tasks_json"
+    )]
+    pub tasks: Option<IndexMap<String, u32>>,
+    /// I/O modules by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modules: Option<IndexMap<String, ModuleInfo>>,
+}
+
+impl ControllerInfo {
+    /// The serial number, None before `get_plc_info`.
+    pub fn serial(&self) -> Option<&str> {
+        self.identity.as_ref().map(|i| i.serial.as_str())
+    }
+
+    /// The major revision, None before `get_plc_info`.
+    pub fn revision_major(&self) -> Option<u8> {
+        self.identity.as_ref().map(|i| i.revision.major)
+    }
+
+    /// Makes sure `programs`, `tasks` and `modules` exist, emptying them all if `reset`.
+    pub(super) fn ensure_scope(&mut self, reset: bool) {
+        if reset || self.programs.is_none() {
+            self.programs = Some(IndexMap::new());
+        }
+        if reset || self.tasks.is_none() {
+            self.tasks = Some(IndexMap::new());
+        }
+        if reset || self.modules.is_none() {
+            self.modules = Some(IndexMap::new());
+        }
+    }
+
+    /// Takes the programs, tasks and modules out (empty when absent), to be put back with
+    /// [`put_scope`](Self::put_scope).
+    pub(super) fn take_scope(&mut self) -> ScopeInfo {
+        ScopeInfo {
+            programs: self.programs.take().unwrap_or_default(),
+            tasks: self.tasks.take().unwrap_or_default(),
+            modules: self.modules.take().unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn put_scope(&mut self, scope: ScopeInfo) {
+        self.programs = Some(scope.programs);
+        self.tasks = Some(scope.tasks);
+        self.modules = Some(scope.modules);
+    }
 }
 
 /// The tag definitions of a [`LogixDriver`] at one moment (see [`LogixDriver::definitions`]).
@@ -175,7 +216,8 @@ pub struct Definitions {
     pub probes: Vec<(Arc<DataType>, AoiProbe)>,
 }
 
-/// A tag's or a member's definition returned by [`LogixDriver::get_tag_info`].
+/// A tag's or a member's definition returned by [`LogixDriver::get_tag_info`]. JSON: the tag's or the member's
+/// (see [`WithProbes`](crate::logix::types::WithProbes)).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TagDefinition {
     /// A whole tag.
@@ -271,84 +313,12 @@ impl<K> Packet<K> {
 
 // ------------------------------------------------------------------------------------------------ state
 
-/// The controller info (the Python driver's `info` dict): its entries in the order they were set, with the
-/// `programs`, `tasks` and `modules` entries (None placeholders in `items`) kept in `scope`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Info {
-    /// Entries in insertion order; `programs`, `tasks` and `modules` are placeholders rendered from `scope`.
-    pub(crate) items: IndexMap<String, PyObj>,
-    /// The programs, tasks and modules found by the tag list uploads.
-    pub(crate) scope: ScopeInfo,
-}
-
-fn dict_get<'a>(obj: &'a PyObj, key: &str) -> Option<&'a PyObj> {
-    match obj {
-        PyObj::Dict(items) => items.iter().find_map(|(k, v)| match k {
-            PyObj::Str(s) if s == key => Some(v),
-            _ => None,
-        }),
-        _ => None,
-    }
-}
-
-impl Info {
-    fn str(&self, key: &str) -> Option<&str> {
-        match self.items.get(key) {
-            Some(PyObj::Str(s)) => Some(s),
-            _ => None,
-        }
-    }
-
-    fn revision(&self, part: &str) -> Option<i128> {
-        match self.items.get("revision").and_then(|r| dict_get(r, part)) {
-            Some(PyObj::Int(n)) => Some(*n),
-            _ => None,
-        }
-    }
-
-    /// The serial number, None before `get_plc_info`.
-    pub(crate) fn serial(&self) -> Option<&str> {
-        self.str("serial")
-    }
-
-    /// Makes sure `programs`, `tasks` and `modules` exist, emptying them all if `reset`.
-    fn ensure_scope(&mut self, reset: bool) {
-        for key in SCOPE_KEYS {
-            if reset || !self.items.contains_key(key) {
-                self.items.insert(key.to_owned(), PyObj::None);
-                match key {
-                    "programs" => self.scope.programs.clear(),
-                    "tasks" => self.scope.tasks.clear(),
-                    _ => self.scope.modules.clear(),
-                }
-            }
-        }
-    }
-
-    fn to_py(&self) -> PyObj {
-        let scope = self.scope.to_py();
-        PyObj::Dict(
-            self.items
-                .iter()
-                .map(|(k, v)| {
-                    let value = if SCOPE_KEYS.contains(&k.as_str()) {
-                        dict_get(&scope, k).cloned().unwrap_or(PyObj::None)
-                    } else {
-                        v.clone()
-                    };
-                    (PyObj::Str(k.clone()), value)
-                })
-                .collect(),
-        )
-    }
-}
-
 /// A template's raw definition and where it came from (a tag cache file load, or 0 when read).
 #[derive(Clone, Debug)]
 pub(crate) struct CachedTemplate {
-    makeup: TemplateMakeup,
-    data: Arc<Vec<u8>>,
-    origin: u64,
+    pub(super) makeup: TemplateMakeup,
+    pub(super) data: Arc<Vec<u8>>,
+    pub(super) origin: u64,
 }
 
 /// The per-connection template caches of the Python driver's `_cache`.
@@ -367,7 +337,7 @@ pub(crate) struct TemplateCache {
 }
 
 impl TemplateCache {
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.structs.clear();
         self.templates.clear();
         self.udts.clear();
@@ -398,7 +368,7 @@ pub(crate) struct Logix {
     /// Options.
     pub(crate) args: InitArgs,
     /// Controller info.
-    pub(crate) info: Info,
+    pub(crate) info: ControllerInfo,
     /// The target is a Micro800: no multi-service packets, no program name, no instance IDs.
     pub(crate) micro800: bool,
     /// Tags are requested by symbol instance ID (Python's `_cfg["use_instance_ids"]`).
@@ -408,7 +378,7 @@ pub(crate) struct Logix {
     /// The tag table version `tags` was loaded at, None if unknown.
     pub(crate) tag_table_version: Option<TagTableVersion>,
     /// Download and project timestamps of the kept templates.
-    templates_read_at: Option<(i32, i32, i32)>,
+    pub(super) templates_read_at: Option<(i32, i32, i32)>,
     /// Until when reloads are backed off, and the error refused requests get meanwhile.
     reload_backoff: Option<(Instant, String)>,
     /// Tag definitions by name, in upload order.
@@ -429,10 +399,8 @@ pub(crate) struct Logix {
     clock_offset: Duration,
 }
 
-static FILE_ORIGIN: AtomicU64 = AtomicU64::new(1);
-
 /// The result of a reply that may fail: Python's `TagError` from `response.error` of a generic message.
-fn generic_error(reply: &GenericReply) -> String {
+pub(super) fn generic_error(reply: &GenericReply) -> String {
     reply
         .tag
         .error
@@ -441,9 +409,9 @@ fn generic_error(reply: &GenericReply) -> String {
 }
 
 /// Wraps a failure other than a CommError as a ResponseError with `message` (Python's `raise ... from err`).
-fn wrap(err: Error, message: &str) -> Error {
+pub(super) fn wrap(err: Error, message: &str) -> Error {
     match err {
-        Error::Comm(_) => err,
+        Error::Comm { .. } => err,
         _ => Error::response(message),
     }
 }
@@ -461,7 +429,7 @@ impl Logix {
                 lazy_tags: options.lazy_tags,
                 tag_cache_file: options.tag_cache_file,
             },
-            info: Info::default(),
+            info: ControllerInfo::default(),
             micro800: false,
             use_instance_ids: true,
             tag_table_detection: false,
@@ -524,12 +492,13 @@ impl Logix {
             .as_ref()
             .is_some_and(|i| i.identity.product_name.starts_with(MICRO800_PREFIX));
         let serial = self.info.serial().map(str::to_owned);
-        let items = self.plc_info()?.1;
+        let plc = self.plc_info()?;
         let old = std::mem::replace(
             &mut self.info,
-            Info {
-                items,
-                scope: ScopeInfo::default(),
+            ControllerInfo {
+                identity: Some(plc.identity),
+                keyswitch: Some(plc.keyswitch),
+                ..ControllerInfo::default()
             },
         );
         let same_serial = self.info.serial() == serial.as_deref();
@@ -569,12 +538,9 @@ impl Logix {
             reconnect && same_serial && version.is_some() && version == self.tag_table_version;
         if unchanged {
             // the programs, tasks and modules came with the kept tag list (program-scoped tags need them)
-            self.info.scope = old.scope;
-            for key in SCOPE_KEYS {
-                if let Some(value) = old.items.get(key) {
-                    self.info.items.insert(key.to_owned(), value.clone());
-                }
-            }
+            self.info.programs = old.programs;
+            self.info.tasks = old.tasks;
+            self.info.modules = old.modules;
         }
         if reconnect && self.args.lazy_tags && !unchanged {
             self.reset_lazy_tags();
@@ -589,7 +555,7 @@ impl Logix {
         Ok(())
     }
 
-    fn startup_scope(&self) -> Option<String> {
+    pub(super) fn startup_scope(&self) -> Option<String> {
         self.args.init_program_tags.then(|| "*".to_owned())
     }
 
@@ -608,17 +574,14 @@ impl Logix {
 
     /// The major revision of the controller, 0 if unknown.
     pub(crate) fn revision_major(&self) -> u32 {
-        self.info
-            .revision("major")
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0)
+        self.info.revision_major().map_or(0, u32::from)
     }
 
-    /// Reads the identity; returns it and the info entries (identity and keyswitch), merged into `info`.
-    fn plc_info(&mut self) -> Result<(PlcInfo, IndexMap<String, PyObj>)> {
+    /// Reads the identity and keyswitch into `info` and returns them.
+    fn plc_info(&mut self) -> Result<PlcInfo> {
         let msg = GenericMessage {
-            service: GET_ATTRIBUTES_ALL,
-            class_code: LogicalValue::Int(IDENTITY_CLASS),
+            service: service::GET_ATTRIBUTES_ALL,
+            class_code: LogicalValue::Int(class::IDENTITY.into()),
             instance: LogicalValue::Raw(vec![0x01]),
             connected: false,
             unconnected_send: !self.micro800,
@@ -637,25 +600,20 @@ impl Logix {
         };
         let identity = read(&mut self.conn).map_err(|e| wrap(e, "Failed to get PLC info"))?;
         let keyswitch = status::keyswitch(identity.status[0], identity.status[1]).to_owned();
-        let items = identity_items(&identity, &keyswitch);
-        for (k, v) in &items {
-            self.info.items.insert(k.clone(), v.clone());
-        }
-        Ok((
-            PlcInfo {
-                identity,
-                keyswitch,
-            },
-            items,
-        ))
+        self.info.identity = Some(identity.clone());
+        self.info.keyswitch = Some(keyswitch.clone());
+        Ok(PlcInfo {
+            identity,
+            keyswitch,
+        })
     }
 
     /// Reads the program name (KB 23341) into `info["name"]`.
     pub(crate) fn get_plc_name(&mut self) -> Result<String> {
         self.conn.ensure_forward_open("get_plc_name")?;
         let msg = GenericMessage {
-            service: GET_ATTRIBUTES_ALL,
-            class_code: LogicalValue::Int(PROGRAM_NAME_CLASS),
+            service: service::GET_ATTRIBUTES_ALL,
+            class_code: LogicalValue::Int(class::PROGRAM_NAME.into()),
             instance: LogicalValue::Int(1),
             name: "get_plc_name".into(),
             ..GenericMessage::default()
@@ -678,9 +636,7 @@ impl Logix {
             }
         };
         let name = read(&mut self.conn).map_err(|e| wrap(e, "failed to get the plc name"))?;
-        self.info
-            .items
-            .insert("name".into(), PyObj::Str(name.clone()));
+        self.info.name = Some(name.clone());
         Ok(name)
     }
 
@@ -697,7 +653,7 @@ impl Logix {
         let raw = self
             .conn
             .send_connected(request.sequence, &request.message)?;
-        let mut reply = Reply::parse(ReplyKind::SendUnitData, &raw);
+        let mut reply = Reply::parse(ReplyKind::SendUnitData, raw);
         let version = parse_tag_table_version(&mut reply);
         if version.is_none() {
             log::info!(
@@ -709,7 +665,6 @@ impl Logix {
     }
 
     /// True if a version read differs from `loaded_at` or failed (None).
-    #[allow(dead_code)] // for the read/write engine (logix/rw.rs)
     pub(crate) fn tag_table_changed(
         versions: &[Option<TagTableVersion>],
         loaded_at: Option<TagTableVersion>,
@@ -742,7 +697,7 @@ impl Logix {
         };
         match result {
             Ok(()) => Ok(true),
-            Err(err @ Error::Comm(_)) => Err(err),
+            Err(err @ Error::Comm { .. }) => Err(err),
             Err(err) => {
                 self.back_off(&format!("reload failed - {err}"));
                 Ok(false)
@@ -770,7 +725,6 @@ impl Logix {
     }
 
     /// The error refused requests get: the backoff error, kind Refused.
-    #[allow(dead_code)] // for the read/write engine (logix/rw.rs)
     pub(crate) fn refused_error(&self) -> TagError {
         let message = self
             .reload_backoff
@@ -889,9 +843,9 @@ impl Logix {
             .conn
             .send_connected(packet.sequence(), &packet.message()?)?;
         Ok(match packet {
-            Packet::Single(_) => (Reply::parse(ReplyKind::SendUnitData, &raw), Vec::new()),
+            Packet::Single(_) => (Reply::parse(ReplyKind::SendUnitData, raw), Vec::new()),
             Packet::Multi { requests, .. } => {
-                let multi = parse_multi_service_reply(&raw, requests.len());
+                let multi = parse_multi_service_reply(raw, requests.len());
                 (multi.reply, multi.replies)
             }
         })
@@ -924,877 +878,6 @@ impl Logix {
             }
         }
         Ok(answered)
-    }
-
-    // -------------------------------------------------------------------------------------------- tag lists
-
-    /// `get_tag_list`; `version` (with checks) is a tag table version just read, the read before the upload.
-    pub(crate) fn load_tag_list(
-        &mut self,
-        program: Option<&str>,
-        cache: bool,
-        namespace_filter: &str,
-        mut version: Option<TagTableVersion>,
-    ) -> Result<Vec<TagDef>> {
-        let program = program.map(|p| p.strip_prefix("Program:").unwrap_or(p).to_owned());
-        let checks = cache && self.version_checks();
-        let mut tags = Vec::new();
-        let mut settled = false;
-        for attempt in 1..=TAG_TABLE_UPLOAD_TRIES {
-            if !checks {
-                version = None;
-            } else if version.is_none() || attempt > 1 {
-                version = self.read_tag_table_version()?;
-                if version.is_none() {
-                    return Err(Error::response(
-                        "Tag table version not read, the tag list was not uploaded",
-                    ));
-                }
-            }
-            tags = self.upload_tag_list(program.as_deref(), cache, namespace_filter, version)?;
-            if !checks {
-                settled = true;
-                break;
-            }
-            let after = self.read_tag_table_version()?;
-            if after == version {
-                settled = true;
-                break;
-            }
-            if after.is_none() {
-                self.back_off("the tag table version was not read after the upload");
-                version = None; // the first read or write after the backoff loads it again
-                settled = true;
-                break;
-            }
-            log::info!("Tag table changed during upload {attempt} of {TAG_TABLE_UPLOAD_TRIES}");
-        }
-        if !settled {
-            log::warn!("Tag table kept changing during the upload, keeping the last one");
-        }
-        if cache {
-            let mut by_name = IndexMap::with_capacity(tags.len());
-            for tag in &tags {
-                by_name.insert(tag.tag_name.clone(), tag.clone());
-            }
-            self.tags = by_name;
-            self.tags_generation += 1;
-            self.definitions_changed();
-            self.lazy_tag_lists.clear();
-            self.tag_table_version = version;
-        }
-        log::info!(
-            "Completed tag list upload. Uploaded {} tags.",
-            self.tags.len()
-        );
-        Ok(tags)
-    }
-
-    fn upload_tag_list(
-        &mut self,
-        program: Option<&str>,
-        cache: bool,
-        namespace_filter: &str,
-        version: Option<TagTableVersion>,
-    ) -> Result<Vec<TagDef>> {
-        self.cache.structs.clear(); // the raw templates are kept, their makeups are read again
-        // only across online edits: a download can reorder a template's members and keep its makeup
-        let read_at = version.map(|v| (v.2, v.3, v.4));
-        if read_at.is_none() || read_at != self.templates_read_at {
-            self.cache.templates.clear();
-            self.cache.aois.clear();
-        }
-        self.templates_read_at = read_at;
-        self.cache.udts.clear();
-        let all_scopes = program.is_none() || program == Some("*");
-        self.info.ensure_scope(all_scopes);
-
-        log::info!("Starting tag list upload...");
-        let startup_scope = self.startup_scope();
-        if cache
-            && self.args.tag_cache_file.is_some()
-            && !self.args.lazy_tags
-            && program == startup_scope.as_deref()
-        {
-            return self.tag_list_with_cache_file(program, namespace_filter, version);
-        }
-        let symbols = self.get_symbol_lists(program)?;
-        let tags = self.isolate_scopes(&symbols, namespace_filter)?;
-        if !self.args.lazy_tags {
-            self.probe_aois(&tags)?;
-        }
-        Ok(tags)
-    }
-
-    /// Uploads the symbol list of each scope of a `get_tag_list` program as (scope, symbols): the controller
-    /// (None) or a program; for `*` the controller then every program in it, their pages batched.
-    fn get_symbol_lists(&mut self, program: Option<&str>) -> Result<SymbolLists> {
-        let scope = program.filter(|p| *p != "*").map(str::to_owned);
-        let symbols = self.get_symbol_list(scope.as_deref())?;
-        let programs: Vec<String> = if program == Some("*") {
-            symbols
-                .iter()
-                .filter(|s| s.tag_name.starts_with("Program:"))
-                .map(|s| s.tag_name.replace("Program:", ""))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut lists = vec![(scope, symbols)];
-        if program == Some("*") {
-            let mut uploaded = self.get_program_symbol_lists(&programs)?;
-            for p in programs {
-                let list = uploaded.get(&p).cloned().unwrap_or_default();
-                lists.push((Some(p.clone()), list));
-            }
-            uploaded.clear();
-        }
-        Ok(lists)
-    }
-
-    fn get_symbol_list(&mut self, program: Option<&str>) -> Result<Vec<Symbol>> {
-        let name = program.unwrap_or("controller");
-        log::info!("Beginning upload of {name} tags...");
-        let tags = self.get_instance_attribute_list_service(program, 0)?;
-        log::info!("Completed upload of {name} tags");
-        Ok(tags)
-    }
-
-    /// Uploads the symbol lists of these programs: every round asks each unfinished program for its next page,
-    /// several programs per multi-service packet; a program whose page is not answered in a packet (or made no
-    /// progress, or was sent alone) is uploaded from that page on by itself.
-    fn get_program_symbol_lists(
-        &mut self,
-        programs: &[String],
-    ) -> Result<IndexMap<String, Vec<Symbol>>> {
-        log::info!(
-            "Beginning upload of the tags of {} programs...",
-            programs.len()
-        );
-        let revision = self.revision_major();
-        let mut lists: IndexMap<String, Vec<Symbol>> =
-            programs.iter().map(|p| (p.clone(), Vec::new())).collect();
-        let mut starts: IndexMap<String, u64> = programs.iter().map(|p| (p.clone(), 0)).collect();
-        while !starts.is_empty() {
-            let mut requests = Vec::with_capacity(starts.len());
-            for (program, start) in &starts {
-                let request = self.symbol_list_request(Some(program), *start, program.clone())?;
-                requests.push((request, SYMBOL_PAGE_REPLY));
-            }
-            let mut next_starts: IndexMap<String, u64> = IndexMap::new();
-            let mut finished: Vec<String> = Vec::new();
-            for (program, reply) in self.send_batched(requests)? {
-                let mut page = Vec::new();
-                let next = parse_symbol_list(
-                    reply.data.as_deref().unwrap_or_default(),
-                    reply.service_status.unwrap_or_default(),
-                    revision,
-                    &mut page,
-                )?;
-                let start = starts.get(&program).copied().unwrap_or_default();
-                let progressed = match next {
-                    None => true,
-                    Some(n) => !page.is_empty() && n > start,
-                };
-                if progressed {
-                    lists.entry(program.clone()).or_default().extend(page);
-                    match next {
-                        Some(n) => {
-                            next_starts.insert(program, n);
-                        }
-                        None => {
-                            finished.push(program.clone());
-                            next_starts.insert(program, u64::MAX);
-                        }
-                    }
-                }
-            }
-            for (program, start) in &starts {
-                if !next_starts.contains_key(program) {
-                    let rest = self.get_instance_attribute_list_service(Some(program), *start)?;
-                    lists.entry(program.clone()).or_default().extend(rest);
-                }
-            }
-            starts = next_starts
-                .into_iter()
-                .filter(|(p, _)| !finished.contains(p))
-                .collect();
-        }
-        log::info!(
-            "Completed upload of the tags of {} programs",
-            programs.len()
-        );
-        Ok(lists)
-    }
-
-    /// The request for a page of the symbol list of `program` (None for the controller) from `instance`.
-    fn symbol_list_request<K>(
-        &mut self,
-        program: Option<&str>,
-        instance: u64,
-        key: K,
-    ) -> Result<Request<K>> {
-        let mut segments = Vec::with_capacity(3);
-        if let Some(program) = program.filter(|p| !p.is_empty()) {
-            let name = if program.starts_with("Program:") {
-                program.to_owned()
-            } else {
-                format!("Program:{program}")
-            };
-            segments.push(Segment::Data(DataValue::Symbol(name)));
-        }
-        let instance = i64::try_from(instance)
-            .map_err(|_| Error::data(format!("Error packing {instance} as UDINT")))?;
-        segments.push(Segment::logical(
-            LogicalType::ClassId,
-            LogicalValue::Int(SYMBOL_CLASS),
-        ));
-        segments.push(Segment::logical(
-            LogicalType::InstanceId,
-            LogicalValue::Int(instance),
-        ));
-        let path = encode_epath(&segments, true, true, false)?;
-        let mut attributes: Vec<u16> = vec![1, 2, 3, 5, 6, 8];
-        if self.revision_major() >= MIN_VER_EXTERNAL_ACCESS {
-            attributes.push(10);
-        }
-        let mut message = Vec::with_capacity(path.len() + 3 + 2 * attributes.len());
-        message.push(GET_INSTANCE_ATTRIBUTE_LIST);
-        message.extend(path);
-        message.extend((attributes.len() as u16).to_le_bytes());
-        for a in attributes {
-            message.extend(a.to_le_bytes());
-        }
-        Ok(Request::new(&mut self.conn, message, key))
-    }
-
-    /// Uploads the symbol list of `program` (None for the controller) from instance `start` on, one page per
-    /// request. CommErrors pass through, other failures are `ResponseError("failed to get attribute list")`.
-    pub(crate) fn get_instance_attribute_list_service(
-        &mut self,
-        program: Option<&str>,
-        start: u64,
-    ) -> Result<Vec<Symbol>> {
-        let revision = self.revision_major();
-        let mut upload = || -> Result<Vec<Symbol>> {
-            let mut last = Some(start);
-            let mut tags = Vec::new();
-            while let Some(instance) = last {
-                log::debug!("Getting tags starting with instance {instance}");
-                let request = self.symbol_list_request(program, instance, ())?;
-                let raw = self
-                    .conn
-                    .send_connected(request.sequence, &request.message)?;
-                let reply = Reply::parse(ReplyKind::SendUnitData, &raw);
-                if !reply.is_valid() {
-                    return Err(Error::response(format!(
-                        "send_unit_data returned not valid data - {}",
-                        reply.error().unwrap_or_else(|| "None".into())
-                    )));
-                }
-                let before = tags.len();
-                last = parse_symbol_list(
-                    reply.data.as_deref().unwrap_or_default(),
-                    reply.service_status.unwrap_or_default(),
-                    revision,
-                    &mut tags,
-                )?;
-                if last.is_some_and(|next| next <= instance) {
-                    return Err(Error::response(
-                        "Tag list upload did not advance the instance cursor",
-                    ));
-                }
-                log::debug!(
-                    "Uploaded {} tags, last instance: {last:?}",
-                    tags.len() - before
-                );
-            }
-            Ok(tags)
-        };
-        upload().map_err(|e| wrap(e, "failed to get attribute list"))
-    }
-
-    /// The user tags of each (scope, symbol list), in order, with their definitions; the structure makeups of
-    /// their templates are read first, batched.
-    pub(crate) fn isolate_scopes(
-        &mut self,
-        symbol_lists: &[(Option<String>, Vec<Symbol>)],
-        namespace_filter: &str,
-    ) -> Result<Vec<TagDef>> {
-        let mut scope = std::mem::take(&mut self.info.scope);
-        let user: Vec<(String, Symbol)> = symbol_lists
-            .iter()
-            .flat_map(|(program, symbols)| {
-                user_symbols(&mut scope, symbols, program.as_deref(), namespace_filter)
-                    .into_iter()
-                    .map(|(name, symbol)| (name, symbol.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        self.info.scope = scope;
-        let mut run = || -> Result<Vec<TagDef>> {
-            let ids: BTreeSet<u16> = user
-                .iter()
-                .filter(|(_, s)| s.symbol_type & 0x8000 != 0)
-                .map(|(_, s)| s.symbol_type & 0x0FFF)
-                .collect();
-            self.prefetch_templates(ids)?;
-            user.iter()
-                .map(|(name, symbol)| self.create_tag(name, symbol))
-                .collect()
-        };
-        run().map_err(|e| wrap(e, "failed isolating user tags"))
-    }
-
-    /// A tag's definition, reading its data type if it is a structure.
-    pub(crate) fn create_tag(&mut self, name: &str, symbol: &Symbol) -> Result<TagDef> {
-        create_tag(name, symbol, &mut |id, st| self.get_data_type(id, st))
-    }
-
-    // -------------------------------------------------------------------------------------------- templates
-
-    /// Reads the structure makeups of these templates, then of the templates nested in them, level by level in
-    /// multi-service packets, and the templates not read yet or whose makeup changed.
-    fn prefetch_templates(&mut self, ids: BTreeSet<u16>) -> Result<()> {
-        let mut pending = ids;
-        while !pending.is_empty() {
-            let unread: Vec<u16> = pending
-                .iter()
-                .copied()
-                .filter(|id| !self.cache.structs.contains_key(id))
-                .collect();
-            self.read_structure_makeups(&unread)?;
-            let mut nested = BTreeSet::new();
-            for &id in &pending {
-                let makeup = self.get_structure_makeup(id)?; // read alone if not answered in a batch
-                let data = self.template_data(id, makeup)?;
-                nested.extend(nested_template_ids(&data, &makeup)?);
-            }
-            pending = nested
-                .into_iter()
-                .filter(|id| !self.cache.structs.contains_key(id))
-                .collect();
-        }
-        Ok(())
-    }
-
-    /// Reads the structure makeups of these templates into the cache in multi-service packets; those not
-    /// answered there are left to `get_structure_makeup`.
-    fn read_structure_makeups(&mut self, ids: &[u16]) -> Result<()> {
-        let mut requests = Vec::with_capacity(ids.len());
-        for &id in ids {
-            let message = packets::generic_message(
-                GET_ATTRIBUTE_LIST,
-                LogicalValue::Int(TEMPLATE_CLASS),
-                LogicalValue::Int(id.into()),
-                None,
-                &MAKEUP_ATTRIBUTES,
-            )?;
-            requests.push((Request::new(&mut self.conn, message, id), MAKEUP_REPLY));
-        }
-        for (id, reply) in self.send_batched(requests)? {
-            let data = reply.data.unwrap_or_default();
-            if data.is_empty() {
-                // Python keeps the empty reply as the value and fails parsing it
-                return Err(Error::response("failed to parse structure attributes"));
-            }
-            // a reply Python fails to decode is not answered, it is read alone
-            if let Ok(makeup) = parse_structure_makeup(&data) {
-                self.cache.structs.insert(id, makeup);
-            }
-        }
-        Ok(())
-    }
-
-    /// The structure makeup of a template, read alone if not cached.
-    pub(crate) fn get_structure_makeup(&mut self, id: u16) -> Result<TemplateMakeup> {
-        if let Some(makeup) = self.cache.structs.get(&id) {
-            return Ok(*makeup);
-        }
-        let reply = self.conn.generic_message(&GenericMessage {
-            service: GET_ATTRIBUTE_LIST,
-            class_code: LogicalValue::Int(TEMPLATE_CLASS),
-            instance: LogicalValue::Int(id.into()),
-            request_data: MAKEUP_ATTRIBUTES.to_vec(),
-            name: format!("_get_structure_makeup(instance_id={id})"),
-            ..GenericMessage::default()
-        })?;
-        let not_valid = |error: String| {
-            Error::response(format!(
-                "('send_unit_data returned not valid data', {})",
-                py_str_repr(&error)
-            ))
-        };
-        if !reply.is_ok() {
-            return Err(not_valid(generic_error(&reply)));
-        }
-        let data = reply.data().unwrap_or_default();
-        if data.is_empty() {
-            return Err(Error::response("failed to parse structure attributes"));
-        }
-        let makeup = parse_structure_makeup(data)
-            .map_err(|e| not_valid(format!("Failed to parse reply - {e}")))?;
-        self.cache.structs.insert(id, makeup);
-        Ok(makeup)
-    }
-
-    /// The raw template, read again only if its makeup changed since it was read or loaded from the file.
-    fn template_data(&mut self, id: u16, makeup: TemplateMakeup) -> Result<Arc<Vec<u8>>> {
-        if let Some(cached) = self.cache.templates.get(&id) {
-            if cached.makeup == makeup {
-                return Ok(Arc::clone(&cached.data));
-            }
-        }
-        let data = Arc::new(self.read_template(id, makeup.object_definition_size)?);
-        self.cache.templates.insert(
-            id,
-            CachedTemplate {
-                makeup,
-                data: Arc::clone(&data),
-                origin: 0,
-            },
-        );
-        Ok(data)
-    }
-
-    /// Reads a template in pieces until the controller says it is complete.
-    fn read_template(&mut self, id: u16, object_definition_size: u32) -> Result<Vec<u8>> {
-        let mut read = || -> Result<Vec<u8>> {
-            let mut offset: u32 = 0;
-            let mut raw = Vec::new();
-            loop {
-                let request_data = template_read_request(object_definition_size, offset)?;
-                let reply = self.conn.generic_message(&GenericMessage {
-                    service: READ_TAG,
-                    class_code: LogicalValue::Int(TEMPLATE_CLASS),
-                    instance: LogicalValue::Int(id.into()),
-                    request_data,
-                    name: format!(
-                        "_read_template(instance_id={id}, object_definition_size={object_definition_size}, \
-                         offset={offset})"
-                    ),
-                    ..GenericMessage::default()
-                })?;
-                let status = reply.reply.service_status;
-                if !matches!(
-                    status,
-                    Some(packets::SUCCESS | packets::INSUFFICIENT_PACKETS)
-                ) {
-                    return Err(Error::response("Error reading template"));
-                }
-                let data = reply.reply.data.unwrap_or_default();
-                raw.extend_from_slice(&data);
-                if status == Some(packets::SUCCESS) {
-                    return Ok(raw);
-                }
-                if data.is_empty() {
-                    return Err(Error::response("Template read made no progress"));
-                }
-                offset = u32::try_from(data.len())
-                    .ok()
-                    .and_then(|n| offset.checked_add(n))
-                    .ok_or_else(|| Error::data("template offset out of range"))?;
-            }
-        };
-        read().map_err(|e| wrap(e, "Failed to read template"))
-    }
-
-    /// The data type of template `id`, read and parsed once per upload.
-    pub(crate) fn get_data_type(&mut self, id: u16, symbol_type: u16) -> Result<Arc<DataType>> {
-        if let Some(dt) = self.cache.udts.get(&id) {
-            return Ok(Arc::clone(dt));
-        }
-        self.load_data_type(id, symbol_type).map_err(|err| {
-            wrap(
-                err,
-                &format!("Failed to get data type information for {id}"),
-            )
-        })
-    }
-
-    /// Python's recursive `_get_data_type`, walked with an explicit stack so that nesting from the controller
-    /// cannot overflow the caller's stack: a template's struct members not loaded yet are loaded first, in
-    /// member order (the requests Python's recursion makes, in its order), then the template is parsed with
-    /// them all cached. A truncated member info stops the walk where Python's parse fails.
-    fn load_data_type(&mut self, id: u16, symbol_type: u16) -> Result<Arc<DataType>> {
-        struct Pending {
-            id: u16,
-            symbol_type: u16,
-            makeup: TemplateMakeup,
-            data: Arc<Vec<u8>>,
-            next_member: usize,
-        }
-        let read = |this: &mut Self, id: u16, symbol_type: u16| -> Result<Pending> {
-            log::debug!("Getting data type for id {id}");
-            let makeup = this.get_structure_makeup(id)?;
-            let data = this.template_data(id, makeup)?;
-            Ok(Pending {
-                id,
-                symbol_type,
-                makeup,
-                data,
-                next_member: 0,
-            })
-        };
-        let mut stack = vec![read(self, id, symbol_type)?];
-        while let Some(top) = stack.last_mut() {
-            let mut child = None;
-            while child.is_none() && top.next_member < usize::from(top.makeup.member_count) {
-                let start = top.next_member * TEMPLATE_MEMBER_INFO_LEN;
-                top.next_member += 1;
-                let Some(info) = top.data.get(start..start + TEMPLATE_MEMBER_INFO_LEN) else {
-                    top.next_member = usize::MAX; // the parse fails at this member
-                    break;
-                };
-                let one = TemplateMakeup {
-                    member_count: 1,
-                    ..top.makeup
-                };
-                let typ = u16::from_le_bytes([info[2], info[3]]);
-                child = nested_template_ids(info, &one)?
-                    .into_iter()
-                    .next()
-                    .filter(|i| !self.cache.udts.contains_key(i))
-                    .map(|i| (i, typ));
-            }
-            if let Some((child_id, child_type)) = child {
-                if stack.len() >= MAX_TEMPLATE_DEPTH {
-                    return Err(Error::response(format!(
-                        "Failed to get data type information for {child_id}"
-                    )));
-                }
-                let pending = read(self, child_id, child_type)?;
-                stack.push(pending);
-                continue;
-            }
-            let Some(done) = stack.pop() else { break };
-            let udts = &self.cache.udts;
-            let dt = parse_template(&done.data, &done.makeup, done.symbol_type, &mut |i, _| {
-                // loaded by the walk above, or a template holding itself (cut off by the depth cap)
-                udts.get(&i).cloned().ok_or_else(|| {
-                    Error::response(format!("Failed to get data type information for {i}"))
-                })
-            })?;
-            let dt = Arc::new(dt);
-            self.cache.udts.insert(done.id, Arc::clone(&dt));
-            self.data_types.insert(dt.name.clone(), Arc::clone(&dt));
-            self.definitions_changed();
-            log::debug!("Got data type {:?} for id {}", dt.name, done.id);
-            if stack.is_empty() {
-                return Ok(dt);
-            }
-        }
-        // the loop returns when it pops the last template
-        Err(Error::response(format!(
-            "Failed to get data type information for {id}"
-        )))
-    }
-
-    // -------------------------------------------------------------------------------------------- AOI probe
-
-    /// True if the AOI template was probed at its current structure makeup.
-    fn aoi_probed(&self, id: u16) -> bool {
-        match (self.cache.aois.get(&id), self.cache.structs.get(&id)) {
-            (Some((makeup, _)), Some(current)) => makeup == current,
-            _ => false,
-        }
-    }
-
-    /// The probe of an AOI data type, None if not an AOI or not probed.
-    #[allow(dead_code)] // for the read/write engine (logix/rw.rs)
-    pub(crate) fn aoi_probe(&self, data_type: &DataType) -> Option<&AoiProbe> {
-        self.aoi_applied.get(data_type)
-    }
-
-    /// The probe of a tag's or member's data type (Python's `_aoi_probe`).
-    #[allow(dead_code)] // for the read/write engine (logix/rw.rs)
-    pub(crate) fn aoi_probe_of(&self, info: TagInfo<'_>) -> Option<&AoiProbe> {
-        match info.data_type() {
-            TypeRef::Struct(dt) => self.aoi_probe(dt),
-            TypeRef::Atomic(_) => None,
-        }
-    }
-
-    /// Finds which members of each AOI data type are readable: for each AOI type not probed at its current
-    /// makeup, one instance reachable from `tags` is read whole and member by member (Read Tag only, in
-    /// multi-service packets). 0x04 and 0x0F refuse a read, any other reply (or none) leaves it readable.
-    pub(crate) fn probe_aois(&mut self, tags: &[TagDef]) -> Result<()> {
-        let mut wanted: IndexMap<Option<String>, u16> = IndexMap::new();
-        for (&id, dt) in &self.cache.udts {
-            if is_aoi(dt) && !self.aoi_probed(id) {
-                wanted.insert(dt.name.clone(), id);
-            }
-        }
-        let instances = if wanted.is_empty() {
-            IndexMap::new()
-        } else {
-            aoi_instances(tags, &wanted)
-        };
-        let use_ids = self.use_instance_ids;
-        let mut names: Vec<(Option<String>, Option<String>)> = Vec::new(); // (AOI, member or None)
-        let mut sized = Vec::new();
-        for (name, (path, base_id)) in &instances {
-            let Some(dt) = wanted
-                .get(name)
-                .and_then(|id| self.cache.udts.get(id))
-                .cloned()
-            else {
-                continue;
-            };
-            let whole = dt.template.structure_size as usize + 10;
-            let mut reads: Vec<(Option<String>, String, usize)> = vec![(None, path.clone(), whole)];
-            for member in &dt.attributes {
-                let Some(info) = dt.internal_tags.get(member) else {
-                    continue;
-                };
-                let size = read_reply_size(TagInfo::Member(info), 1)?;
-                reads.push((Some(member.clone()), format!("{path}.{member}"), size));
-            }
-            for (member, tag, size) in reads {
-                let request_path = tag_request_path(&tag, Some(*base_id), use_ids)?;
-                let message = packets::read_tag_message(&request_path, 1);
-                let request = Request::new(&mut self.conn, message, names.len());
-                names.push((name.clone(), member));
-                sized.push((request, size));
-            }
-        }
-        // smallest replies first so they share packets, a whole AOI too big for one is sent alone
-        sized.sort_by_key(|(_, size)| *size);
-        let packets = self.pack_multi_requests(sized, false);
-        let mut refused = vec![false; names.len()];
-        for packet in &packets {
-            let (reply, replies) = self.send_packet(packet)?;
-            let pairs: Vec<(&Request<usize>, &Reply)> = match packet {
-                Packet::Single(r) => vec![(r, &reply)],
-                Packet::Multi { requests, .. } => requests.iter().zip(&replies).collect(),
-            };
-            for (request, reply) in pairs {
-                let is_refused = reply
-                    .service_status
-                    .is_some_and(|s| AOI_REFUSED.contains(&s));
-                if let (Some(index), true) = (request.key, is_refused) {
-                    if let Some(flag) = refused.get_mut(index) {
-                        *flag = true;
-                    }
-                }
-            }
-        }
-        let mut probes: IndexMap<Option<String>, AoiProbe> = instances
-            .keys()
-            .map(|name| {
-                (
-                    name.clone(),
-                    AoiProbe {
-                        whole_read: true,
-                        ..AoiProbe::default()
-                    },
-                )
-            })
-            .collect();
-        for ((name, member), refused) in names.iter().zip(refused) {
-            let Some(probe) = probes.get_mut(name) else {
-                continue;
-            };
-            match member {
-                None => probe.whole_read = !refused,
-                Some(m) if refused => probe.refused.push(m.clone()),
-                Some(m) => probe.readable.push(m.clone()),
-            }
-        }
-        for (name, probe) in &probes {
-            let Some(&id) = wanted.get(name) else {
-                continue;
-            };
-            if let Some(makeup) = self.cache.structs.get(&id) {
-                self.cache.aois.insert(id, (*makeup, probe.clone()));
-            }
-        }
-        if !probes.is_empty() {
-            log::info!(
-                "Probed the member access of {} AOI types in {} packets",
-                probes.len(),
-                packets.len()
-            );
-        }
-        // on the data type objects of this upload: tags kept from an earlier one keep theirs
-        let applied: Vec<(Arc<DataType>, AoiProbe)> = self
-            .cache
-            .udts
-            .iter()
-            .filter(|(id, _)| self.aoi_probed(**id))
-            .filter_map(|(id, dt)| {
-                self.cache
-                    .aois
-                    .get(id)
-                    .map(|(_, probe)| (Arc::clone(dt), probe.clone()))
-            })
-            .collect();
-        for (dt, probe) in applied {
-            self.aoi_applied.set(&dt, probe);
-        }
-        self.aoi_applied.prune();
-        self.definitions_changed();
-        Ok(())
-    }
-
-    // -------------------------------------------------------------------------------------------- tag cache file
-
-    /// The tag list upload through the tag cache file (Python's `_get_tag_list_with_cache_file`).
-    fn tag_list_with_cache_file(
-        &mut self,
-        program: Option<&str>,
-        namespace_filter: &str,
-        version: Option<TagTableVersion>,
-    ) -> Result<Vec<TagDef>> {
-        let path = self.args.tag_cache_file.clone().unwrap_or_default();
-        let cached = load_tag_cache_file(&path);
-        let mut current = match (&cached, version) {
-            (Some((c, _)), Some(v)) => {
-                c.scope.as_deref() == program
-                    && c.serial.as_deref() == self.info.serial()
-                    && c.table_version == Some(v)
-            }
-            _ => false,
-        };
-
-        let mut symbols = match (&cached, current) {
-            (Some((c, _)), true) => c.symbols.clone(),
-            _ => self.get_symbol_lists(program)?,
-        };
-        let mut templates: HashMap<u16, (TemplateMakeup, Arc<Vec<u8>>)> = HashMap::new();
-        let origin = FILE_ORIGIN.fetch_add(1, Ordering::Relaxed);
-        if let Some((c, _)) = &cached {
-            if c.symbols == symbols {
-                templates = c
-                    .templates
-                    .iter()
-                    .map(|(id, makeup, data)| (*id, (*makeup, Arc::new(data.clone()))))
-                    .collect();
-                self.cache.aois.extend(
-                    c.probes
-                        .iter()
-                        .map(|(id, makeup, probe)| (*id, (*makeup, probe.clone()))),
-                );
-            } else {
-                log::info!(
-                    "Tag cache file {} not used, it is out of date",
-                    path.display()
-                );
-            }
-        }
-        if current {
-            // the tag table is unchanged, so are the makeups
-            self.cache
-                .structs
-                .extend(templates.iter().map(|(id, (makeup, _))| (*id, *makeup)));
-        }
-        // the makeups decide which ones are used (template_data)
-        self.cache
-            .templates
-            .extend(templates.iter().map(|(id, (makeup, data))| {
-                (
-                    *id,
-                    CachedTemplate {
-                        makeup: *makeup,
-                        data: Arc::clone(data),
-                        origin,
-                    },
-                )
-            }));
-
-        let tags = match self.isolate_scopes(&symbols, namespace_filter) {
-            Ok(tags) => tags,
-            Err(err @ Error::Comm(_)) => return Err(err),
-            Err(err) => {
-                // e.g. a damaged template in the file, upload everything instead
-                if templates.is_empty() && !current {
-                    return Err(err);
-                }
-                log::warn!(
-                    "Ignoring tag cache file {}, its contents failed: {err:?}",
-                    path.display()
-                );
-                self.cache.clear();
-                self.info.ensure_scope(true); // only the startup scope ('*' or None) gets here
-                templates.clear();
-                if current {
-                    // the symbol lists came from the file too
-                    symbols = self.get_symbol_lists(program)?;
-                    current = false;
-                }
-                self.isolate_scopes(&symbols, namespace_filter)?
-            }
-        };
-
-        if current {
-            log::info!(
-                "Tag table unchanged since tag cache file {} was written, loaded the tag list from it",
-                path.display()
-            );
-        } else if !templates.is_empty() {
-            let saved = self
-                .cache
-                .udts
-                .keys()
-                .filter(|id| {
-                    self.cache
-                        .templates
-                        .get(id)
-                        .is_some_and(|t| t.origin == origin)
-                })
-                .count();
-            log::info!(
-                "Used tag cache file {}, saved the reads of {saved} templates",
-                path.display()
-            );
-        }
-        self.probe_aois(&tags)?;
-        let contents = self.tag_cache_contents(program, symbols, version);
-        let previous = cached.as_ref().map(|(_, bytes)| bytes.as_slice());
-        save_tag_cache_file(&path, &contents, previous);
-        Ok(tags)
-    }
-
-    /// The contents of the tag cache file for these symbol lists: every template used by them with the probes
-    /// of its AOIs, and the controller serial and tag table version they were uploaded at (read before the
-    /// upload, so a version still current means nothing changed).
-    fn tag_cache_contents(
-        &self,
-        program: Option<&str>,
-        symbols: SymbolLists,
-        version: Option<TagTableVersion>,
-    ) -> TagCacheFile {
-        let templates = self
-            .cache
-            .udts
-            .keys()
-            .filter_map(|id| {
-                self.cache
-                    .templates
-                    .get(id)
-                    .map(|t| (*id, t.makeup, t.data.to_vec()))
-            })
-            .collect();
-        let probes = self
-            .cache
-            .udts
-            .keys()
-            .filter(|id| self.aoi_probed(**id))
-            .filter_map(|id| {
-                self.cache
-                    .aois
-                    .get(id)
-                    .map(|(makeup, probe)| (*id, *makeup, probe.clone()))
-            })
-            .collect();
-        TagCacheFile {
-            scope: program.map(str::to_owned),
-            serial: self.info.serial().map(str::to_owned),
-            table_version: version,
-            symbols,
-            templates,
-            probes,
-        }
     }
 
     // -------------------------------------------------------------------------------------------- tag info
@@ -1857,313 +940,27 @@ impl Logix {
     /// controller first. Errors are RequestErrors (NotFound for a missing name) or CommErrors.
     pub(crate) fn resolve_tag_info(&mut self, base: &str, attrs: &[String]) -> Result<TagInfo<'_>> {
         let name = tag_key(&self.tags, base);
-        if !self.tags.contains_key(&name) && self.args.lazy_tags {
-            if let Err(err) = self.load_tag_definition(&name) {
-                return Err(match err {
-                    Error::Request { .. } | Error::Comm(_) => err,
-                    other => {
-                        let attrs: Vec<String> = attrs.iter().map(|a| py_str_repr(a)).collect();
-                        let kind = match other {
-                            Error::Response { .. } => ErrorKind::Comm,
-                            _ => ErrorKind::BadRequest,
-                        };
-                        log::error!("failed to get tag data for: {base}: {other}");
-                        Error::request_kind(
-                            format!("failed to get tag data for: {base}, [{}]", attrs.join(", ")),
-                            kind,
-                        )
-                    }
-                });
-            }
+        if !self.tags.contains_key(&name)
+            && self.args.lazy_tags
+            && let Err(err) = self.load_tag_definition(&name)
+        {
+            return Err(match err {
+                Error::Request { .. } | Error::Comm { .. } => err,
+                other => {
+                    let attrs: Vec<String> = attrs.iter().map(|a| py_str_repr(a)).collect();
+                    let kind = match other {
+                        Error::Response { .. } => ErrorKind::Comm,
+                        _ => ErrorKind::BadRequest,
+                    };
+                    log::error!("failed to get tag data for: {base}: {other}");
+                    Error::request_kind(
+                        format!("failed to get tag data for: {base}, [{}]", attrs.join(", ")),
+                        kind,
+                    )
+                }
+            });
         }
         tag_info(&self.tags, base, attrs)
-    }
-
-    // -------------------------------------------------------------------------------------------- renderings
-
-    /// A tag's dict, its data types with their AOI probes.
-    pub(crate) fn tag_py(&self, tag: &TagDef) -> PyObj {
-        let mut obj = tag.to_py();
-        add_aoi_under(&mut obj, &tag.data_type, &self.aoi_applied);
-        obj
-    }
-
-    /// A member's dict, its data types with their AOI probes.
-    pub(crate) fn member_py(&self, member: &MemberInfo) -> PyObj {
-        let mut obj = member.to_py();
-        add_aoi_under(&mut obj, &member.data_type, &self.aoi_applied);
-        obj
-    }
-
-    fn tags_py(&self) -> PyObj {
-        PyObj::Dict(
-            self.tags
-                .iter()
-                .map(|(name, tag)| (PyObj::Str(name.clone()), self.tag_py(tag)))
-                .collect(),
-        )
-    }
-
-    fn data_types_py(&self) -> PyObj {
-        PyObj::Dict(
-            self.data_types
-                .iter()
-                .map(|(name, dt)| {
-                    let mut obj = dt.to_py();
-                    add_aoi(&mut obj, dt, &self.aoi_applied);
-                    (name.clone().map_or(PyObj::None, PyObj::Str), obj)
-                })
-                .collect(),
-        )
-    }
-}
-
-/// The identity entries of `info`, as Python's `ModuleIdentityObject` dict plus the keyswitch.
-fn identity_items(identity: &ModuleIdentity, keyswitch: &str) -> IndexMap<String, PyObj> {
-    let s = |text: &str| PyObj::Str(text.to_owned());
-    let mut items = IndexMap::new();
-    items.insert("vendor".into(), s(&identity.vendor));
-    items.insert("product_type".into(), s(&identity.product_type));
-    items.insert(
-        "product_code".into(),
-        PyObj::Int(identity.product_code.into()),
-    );
-    items.insert(
-        "revision".into(),
-        PyObj::Dict(vec![
-            (s("major"), PyObj::Int(identity.revision.major.into())),
-            (s("minor"), PyObj::Int(identity.revision.minor.into())),
-        ]),
-    );
-    // PyObj has no bytes: the status word is rendered as a list of its two byte values
-    items.insert(
-        "status".into(),
-        PyObj::List(
-            identity
-                .status
-                .iter()
-                .map(|b| PyObj::Int((*b).into()))
-                .collect(),
-        ),
-    );
-    items.insert("serial".into(), s(&identity.serial));
-    items.insert("product_name".into(), s(&identity.product_name));
-    items.insert("keyswitch".into(), s(keyswitch));
-    items
-}
-
-/// {AOI name: (tag path, base tag instance id)} of an instance of each wanted AOI type in `tags`: a tag of that
-/// type, else element 0 of an array tag of it, else a member of a struct tag (not through an AOI: its struct
-/// members are locals); the first one found in `tags` order.
-fn aoi_instances(
-    tags: &[TagDef],
-    wanted: &IndexMap<Option<String>, u16>,
-) -> IndexMap<Option<String>, (String, u32)> {
-    type Found = IndexMap<Option<String>, String>;
-    fn members(dt: &DataType, memo: &mut HashMap<Option<String>, Found>) -> Found {
-        if let Some(found) = memo.get(&dt.name) {
-            return found.clone();
-        }
-        memo.insert(dt.name.clone(), Found::new()); // a template nesting itself finds nothing more
-        let mut found = Found::new();
-        for attr in &dt.attributes {
-            let Some(info) = dt.internal_tags.get(attr) else {
-                continue;
-            };
-            let TypeRef::Struct(member_type) = &info.data_type else {
-                continue;
-            };
-            let path = if info.array.is_some_and(|n| n > 0) {
-                format!(".{attr}[0]")
-            } else {
-                format!(".{attr}")
-            };
-            if is_aoi(member_type) {
-                found.entry(member_type.name.clone()).or_insert(path);
-            } else {
-                for (name, sub_path) in members(member_type, memo) {
-                    found
-                        .entry(name)
-                        .or_insert_with(|| format!("{path}{sub_path}"));
-                }
-            }
-        }
-        memo.insert(dt.name.clone(), found.clone());
-        found
-    }
-
-    let mut memo = HashMap::new();
-    let mut best: IndexMap<Option<String>, (u8, String, u32)> = IndexMap::new();
-    for tag in tags {
-        let TypeRef::Struct(dt) = &tag.data_type else {
-            continue;
-        };
-        if tag.external_access == "None" {
-            continue;
-        }
-        let mut path = tag.tag_name.clone();
-        if tag.dim > 0 {
-            path.push('[');
-            path.push_str(&vec!["0"; usize::from(tag.dim)].join(","));
-            path.push(']');
-        }
-        let found: Vec<(Option<String>, u8, String)> = if is_aoi(dt) {
-            vec![(dt.name.clone(), u8::from(tag.dim > 0), path)]
-        } else {
-            members(dt, &mut memo)
-                .into_iter()
-                .map(|(name, sub)| (name, 2, format!("{path}{sub}")))
-                .collect()
-        };
-        for (name, rank, tag_path) in found {
-            let better = best.get(&name).is_none_or(|(r, _, _)| rank < *r);
-            if wanted.contains_key(&name) && better {
-                best.insert(name, (rank, tag_path, tag.instance_id));
-            }
-        }
-    }
-    best.into_iter()
-        .map(|(name, (_, path, id))| (name, (path, id)))
-        .collect()
-}
-
-/// AOI probes applied to data type objects, as Python sets `data_type['aoi']` on one dict: a data type parsed
-/// again (a new object) has none until probed, tags kept from an earlier upload keep their types' probes, and
-/// tags shared with another connection bring theirs. Keyed by the data type's address; each entry holds its
-/// `Arc`, so the address is not reused while the entry exists.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct AppliedProbes(HashMap<usize, (Arc<DataType>, AoiProbe)>);
-
-impl AppliedProbes {
-    fn key(data_type: &DataType) -> usize {
-        std::ptr::from_ref(data_type) as usize
-    }
-
-    /// The probe applied to this data type object.
-    pub(crate) fn get(&self, data_type: &DataType) -> Option<&AoiProbe> {
-        self.0.get(&Self::key(data_type)).map(|(_, probe)| probe)
-    }
-
-    fn set(&mut self, data_type: &Arc<DataType>, probe: AoiProbe) {
-        self.0
-            .insert(Self::key(data_type), (Arc::clone(data_type), probe));
-    }
-
-    fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    /// Forgets the probes of data types nothing else refers to any more.
-    fn prune(&mut self) {
-        self.0.retain(|_, (dt, _)| Arc::strong_count(dt) > 1);
-    }
-
-    /// The probes of `data_type` and of the structures nested in it, from `self` into `out`.
-    fn copy_reachable(
-        &self,
-        data_type: &TypeRef,
-        out: &mut AppliedProbes,
-        seen: &mut BTreeSet<usize>,
-    ) {
-        let TypeRef::Struct(dt) = data_type else {
-            return;
-        };
-        if !seen.insert(Self::key(dt)) {
-            return;
-        }
-        if let Some(probe) = self.get(dt) {
-            out.set(dt, probe.clone());
-        }
-        for member in dt.internal_tags.values() {
-            self.copy_reachable(&member.data_type, out, seen);
-        }
-    }
-}
-
-/// Adds the probes to the data type dict `obj` of `data_type` and to those of its struct members.
-fn add_aoi(obj: &mut PyObj, data_type: &DataType, applied: &AppliedProbes) {
-    let PyObj::Dict(items) = obj else {
-        return;
-    };
-    for (key, value) in items.iter_mut() {
-        let (PyObj::Str(key), PyObj::Dict(members)) = (key, value) else {
-            continue;
-        };
-        if key != "internal_tags" {
-            continue;
-        }
-        for (name, member) in members.iter_mut() {
-            let PyObj::Str(name) = name else { continue };
-            if let Some(info) = data_type.internal_tags.get(name) {
-                add_aoi_under(member, &info.data_type, applied);
-            }
-        }
-    }
-    if let Some(probe) = applied.get(data_type) {
-        items.push((PyObj::Str("aoi".into()), probe.to_py()));
-    }
-}
-
-/// Adds the probes under the `data_type` entry of a tag or member dict `obj`.
-fn add_aoi_under(obj: &mut PyObj, data_type: &TypeRef, applied: &AppliedProbes) {
-    let (TypeRef::Struct(dt), PyObj::Dict(items)) = (data_type, obj) else {
-        return;
-    };
-    for (key, value) in items.iter_mut() {
-        if matches!(key, PyObj::Str(k) if k == "data_type") {
-            add_aoi(value, dt, applied);
-        }
-    }
-}
-
-// ------------------------------------------------------------------------------------------------ cache file
-
-/// The tag cache file's contents and bytes, None if it is missing, unreadable or of another format (logged).
-fn load_tag_cache_file(path: &Path) -> Option<(TagCacheFile, Vec<u8>)> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            log::info!(
-                "Tag cache file {} not found, it will be created",
-                path.display()
-            );
-            return None;
-        }
-        Err(err) => {
-            log::warn!(
-                "Ignoring unreadable tag cache file {}: {err}",
-                path.display()
-            );
-            return None;
-        }
-    };
-    match TagCacheFile::decode(&bytes) {
-        Ok(file) => Some((file, bytes)),
-        Err(TagCacheError::OtherVersion(_)) => {
-            log::info!(
-                "Tag cache file {} not used, it is out of date",
-                path.display()
-            );
-            None
-        }
-        Err(err) => {
-            log::warn!(
-                "Ignoring unreadable tag cache file {}: {err}",
-                path.display()
-            );
-            None
-        }
-    }
-}
-
-/// Atomically writes the tag cache file, unless it holds these contents already. A failure is logged.
-fn save_tag_cache_file(path: &Path, contents: &TagCacheFile, previous: Option<&[u8]>) {
-    let bytes = contents.encode();
-    if previous == Some(bytes.as_slice()) {
-        return;
-    }
-    if let Err(err) = write_atomic(path, &bytes) {
-        log::warn!("Could not write tag cache file {}: {err}", path.display());
     }
 }
 
@@ -2228,21 +1025,96 @@ pub fn format_plc_time_utc(microseconds: u64) -> String {
 /// controller's tag table version.
 ///
 /// Thread-safe, on a [session](crate::session): one session thread does every request, in queue order.
-/// Reads queued together from several threads (or with [`read_async`](Self::read_async) and subscriptions)
+/// Reads queued together from several threads (or with [`read_async`](crate::Driver::read_async) and subscriptions)
 /// go out as one read; a caller alone sends exactly what it sent before sessions. A driver from
 /// [`new`](Self::new) reconnects in the background after a lost link and sends a keep-alive when idle (see
 /// [`SessionOptions`]); one from [`with_connector`](Self::with_connector) does neither.
 ///
-/// [`connected`](Self::connected) and [`connection_state`](Self::connection_state) never wait. The accessors of
-/// the driver's state ([`tags`](Self::tags), [`info_py`](Self::info_py), [`connection_size`](Self::connection_size),
-/// ...) wait for the request in flight, a background reconnect included.
+/// [`connected`](crate::Driver::connected), [`connection_state`](crate::Driver::connection_state) and the
+/// accessors of the driver's state ([`tags`](Self::tags), [`info`](Self::info),
+/// [`connection_size`](crate::Cip::connection_size), ...) never wait for I/O. Open, read, write, subscribe and
+/// the connection state are the [`Driver`](crate::Driver) trait's, the CIP connection's settings, generic
+/// messages and browsing the [`Cip`](crate::Cip) trait's (`use ciplink::prelude::*;`).
+///
+/// **Open** connects and initializes the driver (identity, program name, tag table version, tag list).
+///
+/// **Reads** take tags such as `["Tag", "Array{10}", "Udt.Member", "Dint.3", "BoolArray[40]",
+/// "Program:Main.Tag"]`. Reads are packed in multi-service packets, a reply too big for the connection is read
+/// fragmented, more than 65535 elements are read in chunks; a structure's value has its members, an AOI whose
+/// whole read is refused the members readable. With instance IDs, every packet starts with a tag table version
+/// check: if the table changed, the tag definitions are loaded again and the tags read once more; a second
+/// change gives every result an error. If the version is not read, or the reload fails, every result is refused
+/// for the next 2 seconds. Err only for a connection failure (CommError) or a CIP connection that could not be
+/// opened.
+///
+/// **Writes** of bits of integers and BOOL array elements use Read-Modify-Write masks, in the caller's order
+/// with the other writes; values that do not fit the tag's type are refused before anything is sent. With
+/// instance IDs, the tag table version is checked right before the writes (a change loads the tag definitions
+/// again first) and right after them (a change gives every result an error).
 pub struct LogixDriver {
     pub(crate) session: Session<Logix>,
     definitions: Arc<AtomicU64>,
     link: Arc<LinkFlags>,
 }
 
+/// What [`LogixDriver`]'s accessors read without waiting for the request in flight: published by the session
+/// after every request (and by the setters), so they never wait for I/O such as a reconnect or an upload.
+pub(crate) struct LogixFacts {
+    connection_size: u16,
+    socket_timeout: Option<Duration>,
+    info: ControllerInfo,
+    micro800: bool,
+    use_instance_ids: bool,
+    tag_table_version: Option<TagTableVersion>,
+    /// `definitions` at the time `tags`, `data_types` and `probes` were taken.
+    definitions: u64,
+    tags_generation: u64,
+    tags: Arc<IndexMap<String, TagDef>>,
+    data_types: Arc<IndexMap<Option<String>, Arc<DataType>>>,
+    probes: Arc<AppliedProbes>,
+}
+
 impl Protocol for Logix {
+    type Facts = LogixFacts;
+
+    /// The tag definitions are copied only when they changed since `previous`.
+    fn facts(&self, previous: Option<&LogixFacts>) -> LogixFacts {
+        let definitions = self.definitions.load(Ordering::Acquire);
+        let (tags, data_types, probes) = match previous {
+            Some(p)
+                if p.definitions == definitions && p.tags_generation == self.tags_generation =>
+            {
+                (
+                    Arc::clone(&p.tags),
+                    Arc::clone(&p.data_types),
+                    Arc::clone(&p.probes),
+                )
+            }
+            _ => (
+                Arc::new(self.tags.clone()),
+                Arc::new(self.data_types.clone()),
+                Arc::new(self.aoi_applied.clone()),
+            ),
+        };
+        LogixFacts {
+            connection_size: self.conn.connection_size(),
+            socket_timeout: self.conn.socket_timeout(),
+            info: self.info.clone(),
+            micro800: self.micro800,
+            use_instance_ids: self.use_instance_ids,
+            tag_table_version: self.tag_table_version,
+            definitions,
+            tags_generation: self.tags_generation,
+            tags,
+            data_types,
+            probes,
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("{}:{}", self.conn.host(), self.conn.port())
+    }
+
     fn open(&mut self) -> Result<bool> {
         Logix::open(self)
     }
@@ -2252,7 +1124,7 @@ impl Protocol for Logix {
         if self.conn.connected() {
             return Ok(true);
         }
-        if !self.conn.open()? {
+        if !self.conn.open_with_cause()? {
             return Ok(false);
         }
         if let Err(err) = self.initialize_driver(true) {
@@ -2287,10 +1159,50 @@ impl Protocol for Logix {
     fn keep_alive(&mut self) -> Result<()> {
         self.conn.keep_alive()
     }
+
+    fn attach_traffic(&mut self, traffic: Arc<Traffic>) {
+        self.conn.set_traffic(traffic);
+    }
+}
+
+impl crate::Driver for LogixDriver {
+    fn session(&self) -> &dyn crate::driver::SessionCore {
+        &self.session
+    }
+
+    fn connected(&self) -> bool {
+        if self.session.poisoned() {
+            return self.lock().conn.connected(); // drops the link a panic may have left half-read
+        }
+        self.link.opened()
+    }
+}
+
+impl crate::driver::CipHooks for LogixDriver {
+    fn with_connection<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut CipConnection) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        self.run(move |state| f(&mut state.conn))
+    }
+
+    fn update_connection<R>(&self, f: impl FnOnce(&mut CipConnection) -> R) -> R {
+        self.session.update(|state| f(&mut state.conn))
+    }
+}
+
+impl crate::Cip for LogixDriver {
+    fn connection_size(&self) -> u16 {
+        self.session.facts().connection_size
+    }
+
+    fn socket_timeout(&self) -> Option<Duration> {
+        self.session.facts().socket_timeout
+    }
 }
 
 impl LogixDriver {
-    /// A driver for `path` (`ip`, `ip/slot` or a CIP route) over TCP; not connected until [`open`](Self::open).
+    /// A driver for `path` (`ip`, `ip/slot` or a CIP route) over TCP; not connected until [`open`](crate::Driver::open).
     /// It reconnects and keeps the link alive ([`SessionOptions::default`]).
     pub fn new(path: &str, options: LogixOptions) -> Result<Self> {
         Self::with_session(path, options, SessionOptions::default(), tcp_connector())
@@ -2331,167 +1243,6 @@ impl LogixDriver {
         self.session.call(f).wait()
     }
 
-    /// Opens the connection and initializes the driver (identity, program name, tag table version, tag list).
-    /// Ok(false) if the session was refused; a failed initialization closes the connection and is returned.
-    /// During a reconnect it tries at once; success ends the outage.
-    pub fn open(&self) -> Result<bool> {
-        self.session.open().wait()
-    }
-
-    /// Closes the CIP connection and the session. Requests still queued fail with `CommError("driver
-    /// closed")`, subscriptions end and reconnecting stops; the request in flight finishes first. The driver
-    /// can be opened again. Do not call it while holding a lock one of this driver's callbacks waits for.
-    pub fn close(&self) -> Result<()> {
-        self.session.close()
-    }
-
-    /// Stops the session and callback threads and fails pending requests without closing the connection (what
-    /// drop does); reconnecting stops and subscriptions end. Every callback already queued runs before it
-    /// returns (unless called from a callback). The next request starts the session thread again.
-    pub fn stop(&self) {
-        self.session.stop();
-    }
-
-    /// True while a session is registered. Never waits for a request or a reconnect.
-    pub fn connected(&self) -> bool {
-        if self.session.poisoned() {
-            return self.lock().conn.connected(); // drops the link a panic may have left half-read
-        }
-        self.link.opened()
-    }
-
-    /// Where the link is: closed, connected, or reconnecting in the background. Never blocks on I/O.
-    pub fn connection_state(&self) -> ConnectionState {
-        self.session.state()
-    }
-
-    /// Sets (or with None removes) the callback told of connection changes (connected, disconnected,
-    /// reconnecting), on the driver's callback thread. Once this returns, the old callback is not running
-    /// and will not be called again, unless this is called from the callback thread.
-    pub fn set_connection_callback(&self, callback: Option<ConnectionCallback>) {
-        self.session.set_connection_callback(callback);
-    }
-
-    /// [`read`](Self::read) without waiting: the handle completes on the session thread. Reads queued
-    /// together, from any thread, are sent as one read.
-    pub fn read_async(&self, tags: &[&str]) -> Handle<Vec<TagResult>> {
-        self.session.read(tags)
-    }
-
-    /// [`write`](Self::write) without waiting. Writes run in queue order and are never merged or sent again.
-    pub fn write_async(&self, items: &[(&str, Value)]) -> Handle<Vec<TagResult>> {
-        self.session.write(items)
-    }
-
-    /// Reads `tags` every `options.interval` (packed with the other reads) and delivers those that changed
-    /// (see [`Subscription`]). Errors for no tags or a zero interval; no I/O here.
-    pub fn subscribe(&self, tags: &[&str], options: SubscribeOptions) -> Result<Subscription> {
-        self.session.subscribe(tags, options)
-    }
-
-    /// Maximum connected message size.
-    pub fn connection_size(&self) -> u16 {
-        self.lock().conn.connection_size()
-    }
-
-    /// Sets the connection size used by the next Forward Open.
-    pub fn set_connection_size(&self, size: u16) -> Result<()> {
-        self.lock().conn.set_connection_size(size)
-    }
-
-    /// The socket timeout.
-    pub fn socket_timeout(&self) -> Option<Duration> {
-        self.lock().conn.socket_timeout()
-    }
-
-    /// Sets the socket timeout.
-    pub fn set_socket_timeout(&self, timeout: Option<Duration>) -> Result<()> {
-        self.lock().conn.set_socket_timeout(timeout)
-    }
-
-    /// Sends a generic CIP message.
-    pub fn generic_message(&self, msg: &GenericMessage) -> Result<GenericReply> {
-        let msg = msg.clone();
-        self.run(move |state| state.conn.generic_message(&msg))
-    }
-
-    /// Sends a connected CIP message (without sequence count) with the next sequence count and returns the
-    /// raw reply frame. Does not open the CIP connection.
-    pub fn send_connected_raw(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let message = message.to_vec();
-        self.run(move |state| {
-            let sequence = state.conn.next_sequence();
-            state.conn.send_connected(sequence, &message)
-        })
-    }
-
-    /// Sends an unconnected CIP message and returns the raw reply frame.
-    pub fn send_unconnected_raw(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let message = message.to_vec();
-        self.run(move |state| state.conn.send_unconnected(&message))
-    }
-
-    /// The identity of the module in `slot` of the rack at the end of the connection path.
-    pub fn get_module_info(&self, slot: i64) -> Result<ModuleIdentity> {
-        self.run(move |state| state.conn.get_module_info(slot))
-    }
-
-    /// The identity of the device at `route` (see [`crate::browse`]).
-    pub fn identity_at(&self, route: &str) -> Result<ModuleIdentity> {
-        let route = route.to_owned();
-        self.run(move |state| state.conn.identity_at(&route))
-    }
-
-    /// What the ciplink device at `route` runs, None for any other device (see [`crate::browse::AppInfo`]).
-    pub fn app_at(&self, route: &str) -> Result<Option<crate::browse::AppInfo>> {
-        let route = route.to_owned();
-        self.run(move |state| state.conn.app_at(&route))
-    }
-
-    /// The ports of the device at `route` (see [`crate::browse`]).
-    pub fn ports_at(&self, route: &str) -> Result<Vec<crate::browse::PortInfo>> {
-        let route = route.to_owned();
-        self.run(move |state| state.conn.ports_at(&route))
-    }
-
-    /// The probes of `port`, built on the session thread; they run on connections of their own.
-    fn scan(
-        &self,
-        route: &str,
-        port: u16,
-        nodes: Option<&[String]>,
-    ) -> Result<crate::browse::Scan> {
-        let route = route.to_owned();
-        let nodes = nodes.map(<[String]>::to_vec);
-        self.run(move |state| state.conn.scan(&route, port, nodes.as_deref()))
-    }
-
-    /// Probes the slots, nodes or IP addresses on `port` of the device at `route` (`nodes`, by default the
-    /// port's own) from `workers` connections at once; the nodes in address order (see [`crate::browse`]).
-    pub fn browse_port(
-        &self,
-        route: &str,
-        port: u16,
-        nodes: Option<&[String]>,
-        workers: usize,
-    ) -> Result<Vec<crate::browse::Node>> {
-        Ok(self.scan(route, port, nodes)?.collect(workers))
-    }
-
-    /// [`browse_port`](Self::browse_port), calling `found` with each node as it answers (in any order) until it
-    /// returns false.
-    pub fn scan_port(
-        &self,
-        route: &str,
-        port: u16,
-        nodes: Option<&[String]>,
-        workers: usize,
-        found: &mut dyn FnMut(crate::browse::Node) -> bool,
-    ) -> Result<()> {
-        self.scan(route, port, nodes)?.run(workers, found);
-        Ok(())
-    }
-
     /// Identifies the target at `path` (Logix path parsing) with ListIdentity over a session of its own.
     pub fn list_identity(path: &str) -> Result<Option<ListIdentity>> {
         crate::cip::CipDriver::list_identity_with(
@@ -2507,9 +1258,9 @@ impl LogixDriver {
         crate::cip::CipDriver::discover(broadcast)
     }
 
-    /// Reads the controller's identity and keyswitch position and stores them in [`info`](Self::info_py).
+    /// Reads the controller's identity and keyswitch position and stores them in [`info`](Self::info).
     pub fn get_plc_info(&self) -> Result<PlcInfo> {
-        self.run(|state| Ok(state.plc_info()?.0))
+        self.run(Logix::plc_info)
     }
 
     /// Reads the name of the program running in the controller and stores it in the info.
@@ -2517,35 +1268,39 @@ impl LogixDriver {
         self.run(Logix::get_plc_name)
     }
 
-    /// The program name read on connect, None before.
+    /// The program name read on connect, None before. Never waits for I/O.
     pub fn name(&self) -> Option<String> {
-        self.lock().info.str("name").map(str::to_owned)
+        self.session.facts().info.name.clone()
     }
 
-    /// The controller's major revision, 0 if not known.
+    /// The controller's major revision, 0 if not known. Never waits for I/O.
     pub fn revision_major(&self) -> u32 {
-        self.lock().revision_major()
+        self.session
+            .facts()
+            .info
+            .revision_major()
+            .map_or(0, u32::from)
     }
 
-    /// True if the target is a Micro800.
+    /// True if the target is a Micro800. Never waits for I/O.
     pub fn micro800(&self) -> bool {
-        self.lock().micro800
+        self.session.facts().micro800
     }
 
-    /// True if tags are requested by symbol instance ID.
+    /// True if tags are requested by symbol instance ID. Never waits for I/O.
     pub fn use_instance_ids(&self) -> bool {
-        self.lock().use_instance_ids
+        self.session.facts().use_instance_ids
     }
 
     /// Turns requests by instance ID on or off (Python's `_cfg["use_instance_ids"]`, for tests and tools).
     #[doc(hidden)]
     pub fn set_use_instance_ids(&self, on: bool) {
-        self.lock().use_instance_ids = on;
+        self.session.update(|state| state.use_instance_ids = on);
     }
 
-    /// The tag table version the tag definitions were loaded at, None if unknown.
+    /// The tag table version the tag definitions were loaded at, None if unknown. Never waits for I/O.
     pub fn tag_table_version(&self) -> Option<TagTableVersion> {
-        self.lock().tag_table_version
+        self.session.facts().tag_table_version
     }
 
     /// Reads the PLC clock: the value is `{"microseconds": us since 1970 UTC}` (see
@@ -2553,8 +1308,8 @@ impl LogixDriver {
     pub fn get_plc_time(&self) -> Result<TagResult> {
         let reply = self.run(|state| {
             state.conn.generic_message(&GenericMessage {
-                service: GET_ATTRIBUTE_LIST,
-                class_code: LogicalValue::Int(WALL_CLOCK_CLASS),
+                service: service::GET_ATTRIBUTE_LIST,
+                class_code: LogicalValue::Int(class::WALL_CLOCK.into()),
                 instance: LogicalValue::Raw(vec![0x01]),
                 request_data: vec![0x01, 0x00, 0x06, 0x00],
                 ..GenericMessage::default()
@@ -2610,8 +1365,8 @@ impl LogixDriver {
         data.extend(us.to_le_bytes());
         let reply = self.run(move |state| {
             state.conn.generic_message(&GenericMessage {
-                service: SET_ATTRIBUTE_LIST,
-                class_code: LogicalValue::Int(WALL_CLOCK_CLASS),
+                service: service::SET_ATTRIBUTE_LIST,
+                class_code: LogicalValue::Int(class::WALL_CLOCK.into()),
                 instance: LogicalValue::Raw(vec![0x01]),
                 request_data: data,
                 name: "set_plc_time".into(),
@@ -2656,33 +1411,19 @@ impl LogixDriver {
         })
     }
 
-    /// [`get_tag_info`](Self::get_tag_info) as the Python driver's dict.
-    pub fn get_tag_info_py(&self, tag_name: &str) -> Result<PyObj> {
-        let (_, base, attrs) = split_tag_name(tag_name)?;
-        self.run(move |state| {
-            let info = match state.resolve_tag_info(&base, &attrs)? {
-                TagInfo::Tag(t) => TagDefinition::Tag(t.clone()),
-                TagInfo::Member(m) => TagDefinition::Member(m.clone()),
-            };
-            Ok(match &info {
-                TagDefinition::Tag(t) => state.tag_py(t),
-                TagDefinition::Member(m) => state.member_py(m),
-            })
-        })
-    }
-
-    /// The tag definitions by name.
+    /// The tag definitions by name, as of the latest request. Never waits for I/O.
     pub fn tags(&self) -> IndexMap<String, TagDef> {
-        self.lock().tags.clone()
+        IndexMap::clone(&self.session.facts().tags)
     }
 
     /// Replaces the tag definitions, e.g. with another connection's to the same controller (their version is
     /// unknown, so the next checked read or write loads them again).
     pub fn set_tags(&self, tags: IndexMap<String, TagDef>) {
-        let mut state = self.lock();
-        state.tags = tags;
-        state.tags_generation += 1;
-        state.definitions_changed();
+        self.session.update(|state| {
+            state.tags = tags;
+            state.tags_generation += 1;
+            state.definitions_changed();
+        });
     }
 
     /// Shares the tag definitions of another connection to the same controller (Python's
@@ -2694,21 +1435,23 @@ impl LogixDriver {
             return;
         }
         let (tags, probes) = {
-            let from = other.lock();
+            // as of the other's latest request, without waiting for its request in flight
+            let from = other.session.facts();
             let mut probes = AppliedProbes::default();
             let mut seen = BTreeSet::new();
             for tag in from.tags.values() {
-                from.aoi_applied
+                from.probes
                     .copy_reachable(&tag.data_type, &mut probes, &mut seen);
             }
-            (from.tags.clone(), probes)
+            (IndexMap::clone(&from.tags), probes)
         };
-        let mut state = self.lock();
-        state.tags = tags;
-        state.tags_generation += 1;
-        state.aoi_applied.0.extend(probes.0);
-        state.aoi_applied.prune();
-        state.definitions_changed();
+        self.session.update(|state| {
+            state.tags = tags;
+            state.tags_generation += 1;
+            state.aoi_applied.0.extend(probes.0);
+            state.prune_probes();
+            state.definitions_changed();
+        });
     }
 
     /// A number that changes whenever the tag definitions, the data types or their AOI probes change (an
@@ -2725,66 +1468,54 @@ impl LogixDriver {
     }
 
     /// [`definitions`](Self::definitions) with only the tags after the first `count`, when the tag definitions
-    /// are still those of `tags_generation` (lazy loads only add tags at the end); else all of them.
+    /// are still those of `tags_generation` (lazy loads only add tags at the end); else all of them. As of the
+    /// latest request: never waits for I/O.
     pub fn definitions_since(&self, tags_generation: u64, count: usize) -> Definitions {
-        let state = self.lock();
-        let from = if state.tags_generation == tags_generation && count <= state.tags.len() {
+        let facts = self.session.facts();
+        let from = if facts.tags_generation == tags_generation && count <= facts.tags.len() {
             count
         } else {
             0
         };
-        let tags = state
+        let tags = facts
             .tags
             .get_range(from..)
             .map_or_else(IndexMap::new, |new| {
                 new.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
             });
         Definitions {
-            version: state.definitions.load(Ordering::Acquire),
-            tags_generation: state.tags_generation,
+            version: facts.definitions,
+            tags_generation: facts.tags_generation,
             tags_from: from,
             tags,
-            data_types: state.data_types.clone(),
-            probes: state
-                .aoi_applied
-                .0
-                .values()
-                .map(|(dt, probe)| (Arc::clone(dt), probe.clone()))
-                .collect(),
+            data_types: IndexMap::clone(&facts.data_types),
+            probes: facts.probes.entries(),
         }
     }
 
-    /// The structure data types by name.
+    /// The structure data types by name, as of the latest request. Never waits for I/O.
     pub fn data_types(&self) -> IndexMap<Option<String>, Arc<DataType>> {
-        self.lock().data_types.clone()
+        IndexMap::clone(&self.session.facts().data_types)
     }
 
-    /// The AOI probe of a data type, None if it is not an AOI or was not probed.
+    /// The AOI probes applied to the data types, each with its data type object (see
+    /// [`Definitions::probes`]), for serializing tags with them ([`WithProbes`](crate::logix::types::WithProbes)).
+    /// As of the latest request: never waits for I/O.
+    pub fn aoi_probes(&self) -> Vec<(Arc<DataType>, AoiProbe)> {
+        self.session.facts().probes.entries()
+    }
+
+    /// The AOI probe of a data type, None if it is not an AOI or was not probed. As of the latest request:
+    /// never waits for I/O.
     pub fn aoi_probe(&self, data_type_name: &str) -> Option<AoiProbe> {
-        let state = self.lock();
-        let data_type = state.data_types.get(&Some(data_type_name.to_owned()))?;
-        state.aoi_applied.get(data_type).cloned()
+        let facts = self.session.facts();
+        let data_type = facts.data_types.get(&Some(data_type_name.to_owned()))?;
+        facts.probes.get(data_type).cloned()
     }
 
-    /// `tags` (and `tags_json`) as the Python driver's dict, without type classes, AOI probes included.
-    pub fn tags_py(&self) -> PyObj {
-        self.lock().tags_py()
-    }
-
-    /// `data_types` as the Python driver's dict, without type classes, AOI probes included.
-    pub fn data_types_py(&self) -> PyObj {
-        self.lock().data_types_py()
-    }
-
-    /// A tag list (from [`get_tag_list`](Self::get_tag_list)) as the Python driver's list of dicts.
-    pub fn tag_list_py(&self, tags: &[TagDef]) -> PyObj {
-        let state = self.lock();
-        PyObj::List(tags.iter().map(|tag| state.tag_py(tag)).collect())
-    }
-
-    /// `info` as the Python driver's dict (`status` as a list of its two bytes).
-    pub fn info_py(&self) -> PyObj {
-        self.lock().info.to_py()
+    /// What the driver knows about the controller (the Python driver's `info`). Never waits for I/O.
+    pub fn info(&self) -> ControllerInfo {
+        self.session.facts().info.clone()
     }
 
     /// Moves the driver's clock (the reload backoff) forward, for tests.
@@ -2796,17 +1527,19 @@ impl LogixDriver {
 }
 
 impl fmt::Display for LogixDriver {
+    /// Never waits for I/O.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = self.lock();
-        let info = &state.info;
-        let revision = |part| info.revision(part).unwrap_or(-1);
+        let facts = self.session.facts();
+        let info = &facts.info;
+        let id = info.identity.as_ref();
+        let revision = |part: fn(&ModuleIdentity) -> u8| id.map_or(-1, |i| i32::from(part(i)));
         write!(
             f,
             "Program Name: {}, Device: {}, Revision: {}.{}",
-            info.str("name").unwrap_or("None"),
-            info.str("product_name").unwrap_or("None"),
-            revision("major"),
-            revision("minor")
+            info.name.as_deref().unwrap_or("None"),
+            id.map_or("None", |i| i.product_name.as_str()),
+            revision(|i| i.revision.major),
+            revision(|i| i.revision.minor)
         )
     }
 }
@@ -2814,14 +1547,17 @@ impl fmt::Display for LogixDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CommKind;
 
     fn conn() -> CipConnection {
-        let connector: Connector = Box::new(|_, _, _| Err(Error::comm("no network in unit tests")));
+        let connector: Connector =
+            Box::new(|_, _, _| Err(Error::comm(CommKind::Connect, "no network in unit tests")));
         CipConnection::new("127.0.0.1", CipOptions::default(), connector, true).expect("path")
     }
 
     fn logix(size: u16) -> Logix {
-        let connector: Connector = Box::new(|_, _, _| Err(Error::comm("no network in unit tests")));
+        let connector: Connector =
+            Box::new(|_, _, _| Err(Error::comm(CommKind::Connect, "no network in unit tests")));
         let options = LogixOptions {
             cip: CipOptions {
                 connection_size: size,
@@ -2853,6 +1589,46 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    fn data_type(name: &str) -> Arc<DataType> {
+        Arc::new(DataType {
+            name: Some(name.to_owned()),
+            internal_tags: IndexMap::new(),
+            attributes: Vec::new(),
+            template: TemplateMakeup {
+                object_definition_size: 0,
+                structure_size: 0,
+                member_count: 0,
+                structure_handle: 0,
+            },
+            string: None,
+            members: Vec::new(),
+            bit_members: IndexMap::new(),
+            private_members: indexmap::IndexSet::new(),
+        })
+    }
+
+    #[test]
+    fn probes_of_data_types_parsed_again_are_pruned_though_a_snapshot_holds_them() {
+        let mut l = logix(500);
+        let old = data_type("Valve");
+        l.data_types.insert(Some("Valve".into()), Arc::clone(&old));
+        l.aoi_applied.set(&old, AoiProbe::default());
+        let snapshot = l.facts(None);
+        // the next upload parses the type again: a new object, and only the snapshot keeps the old one
+        let new = data_type("Valve");
+        l.data_types.insert(Some("Valve".into()), Arc::clone(&new));
+        l.aoi_applied.set(&new, AoiProbe::default());
+        drop(old);
+        l.prune_probes();
+        assert_eq!(l.aoi_applied.0.len(), 1);
+        assert!(l.aoi_applied.get(&new).is_some());
+        assert_eq!(
+            snapshot.probes.0.len(),
+            1,
+            "the snapshot keeps its own copy"
+        );
     }
 
     #[test]

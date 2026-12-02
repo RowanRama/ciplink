@@ -1,5 +1,5 @@
 site_name: ciplink
-site_description: Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C# and Rust.
+site_description: Read and write PLC tags (Allen-Bradley over EtherNet/IP, Siemens S7, Modbus and OPC UA) from Python, C, C++, C#, Go, Java, Node.js and Rust.
 site_url: https://rowanrama.github.io/ciplink/
 repo_url: https://github.com/RowanRama/ciplink
 repo_name: RowanRama/ciplink
@@ -39,11 +39,14 @@ nav:
   - Guides:
       - Reading and writing tags: reading-writing.md
       - Async, subscriptions and reconnect: sessions.md
+      - Connection diagnostics: diagnostics.md
       - Tag list and controller info: tag-list.md
       - Tag descriptions: descriptions.md
       - SLC 500 and MicroLogix: slc.md
       - Modbus TCP and RTU: modbus.md
       - Siemens S7-1500 and S7-1200: s7plus.md
+      - Siemens S7 (classic S7comm): s7.md
+      - OPC UA client: opcua-client.md
       - Generic CIP messages: generic-messaging.md
       - Discovering and browsing devices: browsing.md
       - Trends: trends.md
@@ -56,7 +59,12 @@ nav:
       - Errors: errors.md
       - Python API: api-python.md
       - Other languages: api.md
+      - Go: go.md
+      - Java: java.md
+      - Node.js: node.md
+      - Node-RED: node-red.md
       - CIP reference: cip-reference.md
+      - Hardware compatibility: hardware.md
   - Releases: releases.md
   - Contributing: contributing.md
 

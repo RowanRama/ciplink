@@ -8,13 +8,16 @@ use std::time::{Duration, Instant};
 
 use ciplink::Value;
 use ciplink::cip::TagResult;
+use ciplink::session::SessionStats;
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json, json};
 
 use crate::config::PlcConfig;
+use crate::kinds::{PlcState, Quality, WriteErrorKind};
 use crate::planner::{self, Read};
 use crate::plc::{Catalog, Factory, Plc};
-use crate::rules::{Group, Rules, split_bit, truthy};
+use crate::rules::{Group, Rules, truthy};
+use crate::tagpath::split_bit;
 use crate::values::{Entry, merge, now_ms, to_value};
 
 /// Seconds between reconnect attempts, the last one repeats.
@@ -24,6 +27,12 @@ const BACKOFF: [f64; 4] = [1.0, 2.0, 5.0, 10.0];
 const MISSING_RETRY: f64 = 10.0;
 /// Seconds before a struct whose whole read failed is read whole again, unless it reloads.
 const GROUP_RETRY: f64 = 60.0;
+/// Most queued writes run between two packets of a cycle, so a flood of writes never stops the polling.
+const WRITE_BATCH: usize = 4;
+/// Most tags whose read errors are counted one by one; errors of tags past it count in the total only.
+pub const MAX_TAG_ERRORS: usize = 50;
+/// Most missing tags listed by name.
+pub const MAX_MISSING_LISTED: usize = 100;
 
 /// Test hooks: what the Python tests monkeypatch on `PlcWorker` (`backoff`, `missing_retry`, `group_retry`) and the
 /// clock and wait they swap for fake ones.
@@ -54,13 +63,13 @@ trait FakeTime: Send + Sync {
     fn wait(&self, shared: &Shared, seconds: f64) -> bool;
 }
 
-/// What a worker tells the hub, from its thread.
+/// What a worker tells the tag service, from its thread.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Changed cache entries of the PLC's tags.
     Values(String, Vec<(String, Entry)>),
     /// The PLC's connection state changed.
-    Status(String, &'static str),
+    Status(String, PlcState),
     /// The PLC's tag table was reloaded (online edit, download).
     Meta(String),
     /// Controller descriptions of these tags were read.
@@ -74,19 +83,19 @@ pub struct WriteResult {
     pub ok: bool,
     /// Why it failed.
     pub error: Option<String>,
-    /// The error kind (`refused`, `comm`, ciplink's kinds, or the hub's checks).
-    pub kind: Option<String>,
+    /// The error kind (`refused`, `comm`, ciplink's kinds, or the service's checks).
+    pub kind: Option<WriteErrorKind>,
     /// The value read back after the write, null if it could not be read.
     pub value: Json,
 }
 
 impl WriteResult {
     /// A failed write.
-    pub fn failed(error: impl Into<String>, kind: &str) -> Self {
+    pub fn failed(error: impl Into<String>, kind: impl Into<WriteErrorKind>) -> Self {
         WriteResult {
             ok: false,
             error: Some(error.into()),
-            kind: Some(kind.to_owned()),
+            kind: Some(kind.into()),
             value: Json::Null,
         }
     }
@@ -121,11 +130,43 @@ pub struct Structure {
     pub types: Map<String, Json>,
 }
 
-/// Counters for `/health` and `/stats`.
+/// The read errors of one tag.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TagErrors {
+    /// Reads of the tag that failed (missing tags not counted).
+    pub count: u64,
+    /// The last error's message.
+    pub error: String,
+}
+
+/// Counters for `/health`, `/stats`, `/metrics` and `/status`.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     /// Duration of the last tick.
     pub last_cycle_ms: Option<f64>,
+    /// Mean duration of the ticks.
+    pub avg_cycle_ms: Option<f64>,
+    /// Longest tick.
+    pub max_cycle_ms: Option<f64>,
+    /// Poll ticks run.
+    pub cycles: u64,
+    /// Tags read by the ticks, in total.
+    pub tags_polled: u64,
+    /// Tag reads that failed (quality `bad`), in total.
+    pub read_errors: u64,
+    /// The read errors of the first [`MAX_TAG_ERRORS`] tags that had one.
+    pub tag_errors: IndexMap<String, TagErrors>,
+    /// Writes that went through.
+    pub writes_ok: u64,
+    /// Writes that failed: refused, rejected by the PLC or lost with the connection.
+    pub writes_failed: u64,
+    /// The last connection error: an open that failed, or the error that lost the link.
+    pub last_error: Option<String>,
+    /// Its time, ms since the epoch.
+    pub last_error_ts: Option<i64>,
+    /// The driver's connection diagnostics, as of the end of the last tick (or the failed open); None for the mock.
+    /// The driver is made again for each connection, so its counters start over at each reconnect.
+    pub session: Option<SessionStats>,
     /// Time of the last good tick, ms since the epoch.
     pub last_ok_ts: Option<i64>,
     /// Read services sent in the last tick, after planning.
@@ -169,7 +210,7 @@ struct Inner {
     new_tier2: HashSet<String>,
     /// tag -> the latest entry
     cache: HashMap<String, Entry>,
-    /// tag -> the entry last given to the hub (deadband reference)
+    /// tag -> the entry last given to the tag service (deadband reference)
     published: HashMap<String, Entry>,
     /// tag -> clock time to ask for it again; skipped until then
     missing: HashMap<String, f64>,
@@ -200,7 +241,9 @@ struct Shared {
     rules: Arc<Rules>,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     epoch: Instant,
-    state: Mutex<&'static str>,
+    state: Mutex<PlcState>,
+    /// When the PLC last connected or lost its connection (retries between `connecting` and `disconnected` keep it).
+    since: Mutex<Instant>,
     inner: Mutex<Inner>,
     writes: Mutex<VecDeque<WriteRequest>>,
     wake: Condvar,
@@ -213,7 +256,7 @@ struct Shared {
     hooks: Mutex<Hooks>,
 }
 
-/// The poller of one PLC; methods are called from the hub, the thread does the I/O.
+/// The poller of one PLC; methods are called from the tag service, the thread does the I/O.
 pub struct PlcWorker {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -224,7 +267,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Python's `round(x, 1)` for display.
-fn round1(x: f64) -> f64 {
+pub(crate) fn round1(x: f64) -> f64 {
     (x * 10.0).round_ties_even() / 10.0
 }
 
@@ -246,7 +289,8 @@ impl PlcWorker {
                 rules,
                 on_event,
                 epoch: Instant::now(),
-                state: Mutex::new("connecting"),
+                state: Mutex::new(PlcState::Connecting),
+                since: Mutex::new(Instant::now()),
                 inner: Mutex::new(Inner::default()),
                 writes: Mutex::new(VecDeque::new()),
                 wake: Condvar::new(),
@@ -285,9 +329,29 @@ impl PlcWorker {
         self.shared.fail_writes("server stopping"); // any queued after the thread ended
     }
 
-    /// `connecting`, `connected`, `disconnected` or `stopped`.
-    pub fn state(&self) -> &'static str {
+    /// The connection state.
+    pub fn state(&self) -> PlcState {
         *lock(&self.shared.state)
+    }
+
+    /// Seconds since the PLC last connected or lost its connection: how long it has been up, or down.
+    pub fn state_seconds(&self) -> f64 {
+        lock(&self.shared.since).elapsed().as_secs_f64()
+    }
+
+    /// (tags the PLC does not have or will not let be read, sorted, at most [`MAX_MISSING_LISTED`]; their number).
+    pub fn missing(&self) -> (Vec<String>, usize) {
+        let inner = lock(&self.shared.inner);
+        let mut names: Vec<String> = inner.missing.keys().cloned().collect();
+        let count = names.len();
+        names.sort();
+        names.truncate(MAX_MISSING_LISTED);
+        (names, count)
+    }
+
+    /// How many tags the PLC does not have or will not let be read.
+    pub fn missing_count(&self) -> usize {
+        lock(&self.shared.inner).missing.len()
     }
 
     /// The tag table version, null when unknown.
@@ -402,8 +466,11 @@ impl PlcWorker {
 
     /// Queues a write, run between the packets of the current tick; `done` gets the result. Never retried.
     pub fn write(&self, tag: &str, value: Value, done: WriteDone) {
-        if self.state() != "connected" {
-            done(WriteResult::failed("PLC not connected", "refused"));
+        if self.state() != PlcState::Connected {
+            self.shared.finish(
+                done,
+                WriteResult::failed("PLC not connected", ciplink::ErrorKind::Refused),
+            );
             return;
         }
         let mut writes = lock(&self.shared.writes);
@@ -423,7 +490,7 @@ impl PlcWorker {
                 dims: None,
             };
         }
-        if self.state() != "connected" {
+        if self.state() != PlcState::Connected {
             return TypeInfo::default();
         }
         let structure = self.structure();
@@ -441,7 +508,7 @@ impl PlcWorker {
     }
 }
 
-/// Test hooks for the hub's tests, which drive a worker without its thread (as the Python tests' fake worker).
+/// Test hooks for the tag service's tests, which drive a worker without its thread (as the Python tests' fake worker).
 #[cfg(test)]
 impl PlcWorker {
     /// Tag -> tier.
@@ -452,11 +519,11 @@ impl PlcWorker {
     /// Loads the controller structure from `plc` and marks the worker connected.
     pub(crate) fn load(&self, plc: &mut dyn Plc) {
         self.shared.check_version(plc, true);
-        *lock(&self.shared.state) = "connected";
+        *lock(&self.shared.state) = PlcState::Connected;
     }
 
     /// Sets the connection state, without an event.
-    pub(crate) fn set_state(&self, state: &'static str) {
+    pub(crate) fn set_state(&self, state: PlcState) {
         *lock(&self.shared.state) = state;
     }
 
@@ -473,6 +540,11 @@ impl PlcWorker {
     /// Runs the queued writes on `plc`, as the thread does between packets.
     pub(crate) fn run_writes(&self, plc: &mut dyn Plc) -> Result<(), String> {
         self.shared.run_writes(plc)
+    }
+
+    /// Holds the worker's lock until dropped: the service stalls at its next subscription.
+    pub(crate) fn hold_lock(&self) -> impl Sized + '_ {
+        lock(&self.shared.inner)
     }
 }
 
@@ -518,13 +590,17 @@ impl Shared {
         (self.on_event)(event);
     }
 
-    fn set_state(&self, state: &'static str) {
-        let changed = {
+    fn set_state(&self, state: PlcState) {
+        let (changed, up_or_down) = {
             let mut current = lock(&self.state);
             let changed = *current != state;
+            let up_or_down = (*current == PlcState::Connected) != (state == PlcState::Connected);
             *current = state;
-            changed
+            (changed, up_or_down)
         };
+        if up_or_down {
+            *lock(&self.since) = Instant::now();
+        }
         if changed {
             log::info!("{}: {state}", self.name);
             self.emit(Event::Status(self.name.clone(), state));
@@ -691,7 +767,10 @@ impl Shared {
         if writes.is_empty() && !self.stop.load(Ordering::SeqCst) {
             let _ = self
                 .wake
-                .wait_timeout(writes, Duration::from_secs_f64(seconds.max(0.0)))
+                .wait_timeout(
+                    writes,
+                    Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or(Duration::MAX),
+                )
                 .unwrap_or_else(PoisonError::into_inner);
         }
         self.stop.load(Ordering::SeqCst)
@@ -716,29 +795,52 @@ impl Shared {
         while !self.stop.load(Ordering::SeqCst) {
             match (self.factory)(&self.cfg) {
                 Ok(mut plc) => {
-                    if let Err(err) = self.connected(plc.as_mut(), &mut attempt) {
-                        log::warn!("{}: {err}", self.name);
+                    let result = self.connected(plc.as_mut(), &mut attempt);
+                    lock(&self.stats).session = plc.session_stats();
+                    if let Err(err) = result {
+                        self.failed(err);
                     }
                     plc.close();
                 }
-                Err(err) => log::warn!("{}: {err}", self.name),
+                Err(err) => self.failed(err),
             }
             if self.stop.load(Ordering::SeqCst) {
                 break;
             }
             self.fail_writes("PLC disconnected");
             self.mark_stale();
-            self.set_state("disconnected");
+            self.set_state(PlcState::Disconnected);
             let delay = self.backoff(attempt);
             attempt += 1;
             if self.wait(delay) {
                 break;
             }
             lock(&self.stats).reconnects += 1;
-            self.set_state("connecting");
+            self.set_state(PlcState::Connecting);
         }
-        *lock(&self.state) = "stopped"; // later writes are refused
+        *lock(&self.state) = PlcState::Stopped; // later writes are refused
         self.fail_writes("server stopping");
+    }
+
+    /// Logs and records a connection error.
+    fn failed(&self, err: String) {
+        log::warn!("{}: {err}", self.name);
+        let mut stats = lock(&self.stats);
+        stats.last_error = Some(err);
+        stats.last_error_ts = Some(now_ms());
+    }
+
+    /// Counts a write's outcome and hands it to its caller.
+    fn finish(&self, done: WriteDone, result: WriteResult) {
+        {
+            let mut stats = lock(&self.stats);
+            if result.ok {
+                stats.writes_ok += 1;
+            } else {
+                stats.writes_failed += 1;
+            }
+        }
+        done(result);
     }
 
     fn connected(&self, plc: &mut dyn Plc, attempt: &mut usize) -> Result<(), String> {
@@ -746,7 +848,7 @@ impl Shared {
         self.fail_writes("PLC disconnected"); // any left over from before the connect
         self.check_version(plc, true);
         *attempt = 0;
-        self.set_state("connected");
+        self.set_state(PlcState::Connected);
         self.poll(plc)
     }
 
@@ -764,6 +866,7 @@ impl Shared {
                 let mut stats = lock(&self.stats);
                 stats.reads_per_cycle = services;
                 stats.tags_per_cycle = tags.len();
+                stats.tags_polled += tags.len() as u64;
             }
             self.describe(plc);
             if boundary {
@@ -771,10 +874,17 @@ impl Shared {
             }
             self.run_writes(plc)?;
             let elapsed = self.clock() - start;
+            let session = plc.session_stats();
             {
                 let mut stats = lock(&self.stats);
+                let ms = elapsed * 1000.0;
+                stats.cycles += 1;
+                let avg = stats.avg_cycle_ms.unwrap_or(0.0);
+                stats.avg_cycle_ms = Some(avg + (ms - avg) / stats.cycles as f64);
+                stats.max_cycle_ms = Some(stats.max_cycle_ms.unwrap_or(0.0).max(ms));
                 stats.last_ok_ts = Some(now_ms());
-                stats.last_cycle_ms = Some(round1(elapsed * 1000.0));
+                stats.last_cycle_ms = Some(round1(ms));
+                stats.session = session;
                 if elapsed > tick {
                     stats.overruns += 1;
                 }
@@ -783,7 +893,7 @@ impl Shared {
                 break;
             }
         }
-        self.run_writes(plc) // stopping: the last queued writes (a momentary release) still go out
+        self.run_writes_upto(plc, usize::MAX) // stopping: the last queued writes (a momentary release) still go out
     }
 
     /// Caches read results and publishes the changes: quality or error changed, or the value moved past the
@@ -791,6 +901,7 @@ impl Shared {
     fn apply(&self, results: HashMap<String, TagResult>, start: f64, deadband: bool) {
         let t = now_ms();
         let mut changes = Vec::new();
+        let mut errors = Vec::new();
         {
             let mut inner = lock(&self.inner);
             let mut ordered: Vec<(String, TagResult)> = results.into_iter().collect();
@@ -799,16 +910,20 @@ impl Shared {
                 if !inner.tiers.contains_key(&tag) {
                     continue; // unsubscribed during the read
                 }
-                let old = inner.cache.get(&tag).cloned();
-                let entry = merge(old.as_ref(), &result, t);
-                if entry.quality == "missing" {
+                let entry = merge(inner.cache.get(&tag), &result, t);
+                if entry.quality == Quality::Bad
+                    && let Some(error) = &result.error
+                {
+                    errors.push((tag.clone(), error.message.clone()));
+                }
+                if entry.quality == Quality::Missing {
                     inner
                         .missing
                         .insert(tag.clone(), start + self.missing_retry()); // don't ask every tick
                 } else {
                     inner.missing.remove(&tag);
                 }
-                if old.as_ref().is_none_or(|o| !o.same(&entry)) {
+                if inner.cache.get(&tag).is_none_or(|o| !o.same(&entry)) {
                     inner.cache.insert(tag.clone(), entry.clone());
                 } else if deadband {
                     continue;
@@ -827,13 +942,26 @@ impl Shared {
                 changes.push((tag, entry));
             }
         }
+        if !errors.is_empty() {
+            let mut stats = lock(&self.stats);
+            stats.read_errors += errors.len() as u64;
+            for (tag, error) in errors {
+                if stats.tag_errors.len() < MAX_TAG_ERRORS || stats.tag_errors.contains_key(&tag) {
+                    let counts = stats.tag_errors.entry(tag).or_default();
+                    counts.count += 1;
+                    counts.error = error;
+                }
+            }
+        }
         if !changes.is_empty() {
             self.emit(Event::Values(self.name.clone(), changes));
         }
     }
 
     fn within_deadband(&self, tag: &str, published: &Entry, entry: &Entry) -> bool {
-        if published.quality != "good" || entry.quality != "good" || published.error != entry.error
+        if published.quality != Quality::Good
+            || entry.quality != Quality::Good
+            || published.error != entry.error
         {
             return false;
         }
@@ -856,8 +984,9 @@ impl Shared {
         tags: &[String],
         start: f64,
     ) -> Result<(HashMap<String, TagResult>, usize), String> {
-        // S7comm-plus: the core batches by item count, the planner's byte budget is CIP's
-        let planner = self.options.planner && self.cfg.protocol != "s7plus";
+        // S7comm-plus and classic S7: the core batches by its own limits, the planner's byte budget is CIP's
+        let planner =
+            self.options.planner && !matches!(self.cfg.protocol.as_str(), "s7plus" | "s7");
         let parts: Arc<Vec<Vec<Read>>> = if planner {
             let structure = Arc::clone(
                 &self
@@ -938,8 +1067,13 @@ impl Shared {
         Ok((results, services))
     }
 
+    /// Runs the first [`WRITE_BATCH`] queued writes; the rest wait for the next packet (or the idle time).
     fn run_writes(&self, plc: &mut dyn Plc) -> Result<(), String> {
-        loop {
+        self.run_writes_upto(plc, WRITE_BATCH)
+    }
+
+    fn run_writes_upto(&self, plc: &mut dyn Plc, most: usize) -> Result<(), String> {
+        for _ in 0..most {
             let Some(request) = lock(&self.writes).pop_front() else {
                 return Ok(());
             };
@@ -947,12 +1081,15 @@ impl Shared {
             let result = match plc.write(&tag, &value) {
                 Ok(result) => result,
                 Err(err) => {
-                    done(WriteResult::failed(err.clone(), "comm"));
+                    self.finish(
+                        done,
+                        WriteResult::failed(err.clone(), ciplink::ErrorKind::Comm),
+                    );
                     return Err(err);
                 }
             };
             if let Some(error) = result.error {
-                done(WriteResult::failed(error.message, error.kind.as_str()));
+                self.finish(done, WriteResult::failed(error.message, error.kind));
                 continue;
             }
             let mut names = vec![tag.clone()];
@@ -963,31 +1100,42 @@ impl Shared {
             let results = match plc.read(&refs) {
                 Ok(results) => results,
                 Err(err) => {
-                    done(WriteResult {
-                        ok: true,
-                        error: None,
-                        kind: None,
-                        value: Json::Null,
-                    });
+                    self.finish(
+                        done,
+                        WriteResult {
+                            ok: true,
+                            error: None,
+                            kind: None,
+                            value: Json::Null,
+                        },
+                    );
                     return Err(err);
                 }
             };
             let results: HashMap<String, TagResult> = names.into_iter().zip(results).collect();
             let value = results.get(&tag).map_or(Json::Null, |r| {
                 let (value, quality, _) = to_value(r);
-                if quality == "good" { value } else { Json::Null }
+                if quality == Quality::Good {
+                    value
+                } else {
+                    Json::Null
+                }
             });
-            done(WriteResult {
-                ok: true,
-                error: None,
-                kind: None,
-                value,
-            });
+            self.finish(
+                done,
+                WriteResult {
+                    ok: true,
+                    error: None,
+                    kind: None,
+                    value,
+                },
+            );
             self.apply(results, self.clock(), false);
         }
+        Ok(())
     }
 
-    /// Reads the controller descriptions of tags that entered tiers, in one call, and tells the hub.
+    /// Reads the controller descriptions of tags that entered tiers, in one call, and tells the tag service.
     fn describe(&self, plc: &mut dyn Plc) {
         let mut tags: Vec<String> = {
             let mut inner = lock(&self.inner);
@@ -1074,7 +1222,10 @@ impl Shared {
             let Some(request) = lock(&self.writes).pop_front() else {
                 return;
             };
-            (request.done)(WriteResult::failed(error, "comm"));
+            self.finish(
+                request.done,
+                WriteResult::failed(error, ciplink::ErrorKind::Comm),
+            );
         }
     }
 
@@ -1086,9 +1237,9 @@ impl Shared {
                 cache, published, ..
             } = &mut *inner;
             for (tag, entry) in cache.iter_mut() {
-                if entry.quality != "stale" {
-                    entry.quality = "stale";
-                    entry.error = Json::Null;
+                if entry.quality != Quality::Stale {
+                    entry.quality = Quality::Stale;
+                    entry.error = None;
                     published.insert(tag.clone(), entry.clone());
                     changes.push((tag.clone(), entry.clone()));
                 }

@@ -10,6 +10,7 @@ use serde_json::json;
 
 use super::*;
 use crate::config::parse_config;
+use crate::kinds::PlcState;
 use crate::testing::{Fake, atomic, other, plant, strct, udt, wait_for};
 
 type Step = Box<dyn FnMut(&Shared) + Send>;
@@ -177,7 +178,7 @@ impl W {
         }
         let mut plc = self.fake.plc();
         self.shared().check_version(&mut plc, true);
-        *lock(&self.shared().state) = "connected";
+        *lock(&self.shared().state) = PlcState::Connected;
         self.shared().poll(&mut plc).unwrap();
         self.clock.waits()
     }
@@ -246,7 +247,7 @@ fn ok(value: Json) -> WriteResult {
     }
 }
 
-fn failed(error: &str, kind: &str) -> WriteResult {
+fn failed(error: &str, kind: ErrorKind) -> WriteResult {
     WriteResult::failed(error, kind)
 }
 
@@ -293,7 +294,7 @@ fn reconnect_backoff_schedule() {
         false
     });
     w.worker.start();
-    wait_for(|| w.worker.state() == "connected");
+    wait_for(|| w.worker.state() == PlcState::Connected);
     w.worker.stop();
     assert_eq!(lock(&delays)[..6], [1.0, 2.0, 5.0, 10.0, 10.0, 10.0]);
     assert_eq!(fake.lock().opens, 7);
@@ -301,7 +302,7 @@ fn reconnect_backoff_schedule() {
     let states: Vec<&str> = lock(&w.out)
         .iter()
         .filter_map(|e| match e {
-            Event::Status(_, s) => Some(*s),
+            Event::Status(_, s) => Some(s.as_str()),
             _ => None,
         })
         .collect();
@@ -354,6 +355,61 @@ fn cycle_stats_and_overruns() {
     assert!(stats.last_cycle_ms.is_some());
     assert!(w.snap("U").is_some());
     assert_eq!(w.vq("T"), json!([1, "good"]));
+}
+
+#[test]
+fn time_in_state_runs_from_the_last_connect_or_loss() {
+    let w = make_worker(&Fake::default(), json!([]));
+    let earlier = Instant::now()
+        .checked_sub(Duration::from_millis(50))
+        .unwrap();
+    *lock(&w.shared().since) = earlier;
+    // down: retries between connecting and disconnected keep the time
+    for state in [
+        PlcState::Disconnected,
+        PlcState::Connecting,
+        PlcState::Disconnected,
+    ] {
+        w.shared().set_state(state);
+    }
+    assert_eq!(*lock(&w.shared().since), earlier);
+    assert!(w.worker.state_seconds() >= 0.05);
+    w.shared().set_state(PlcState::Connected); // up: from now
+    assert!(*lock(&w.shared().since) > earlier);
+}
+
+#[test]
+fn meter_counts_cycles_tags_errors_and_writes() {
+    let fake = Fake::default();
+    {
+        let mut f = fake.lock();
+        f.set("T", Value::DInt(1));
+        f.errors.insert("Bad".into(), other("boom"));
+    }
+    let w = worker_with(&fake, json!([]), json!([]), options(10));
+    w.add_tags(&["T", "Bad", "Gone"], 1);
+    w.worker.start();
+    wait_for(|| w.stats().cycles >= 3);
+    let (tx, rx) = mpsc::channel();
+    w.worker
+        .write("T", Value::DInt(2), Box::new(move |r| tx.send(r).unwrap()));
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().ok);
+    fake.lock().write_error = Some(other("Privilege violation"));
+    let (tx, rx) = mpsc::channel();
+    w.worker
+        .write("T", Value::DInt(3), Box::new(move |r| tx.send(r).unwrap()));
+    assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap().ok);
+    w.worker.stop();
+    let stats = w.stats();
+    assert!(stats.tags_polled >= 3 * 2); // Gone is read once, then skipped as missing
+    assert!(stats.read_errors >= 3);
+    assert_eq!(stats.tag_errors["Bad"].error, "boom");
+    assert_eq!(stats.tag_errors.len(), 1);
+    assert_eq!((stats.writes_ok, stats.writes_failed), (1, 1));
+    let (avg, max) = (stats.avg_cycle_ms.unwrap(), stats.max_cycle_ms.unwrap());
+    assert!(avg <= max);
+    assert_eq!(w.worker.missing(), (vec!["Gone".to_owned()], 1));
+    assert!(stats.session.is_none()); // the fake has no session
 }
 
 #[test]
@@ -565,13 +621,16 @@ fn write_results() {
     let w = make_worker(&fake, json!([]));
     assert_eq!(
         result(&w.write("T", json!(1))),
-        failed("PLC not connected", "refused")
+        failed("PLC not connected", ErrorKind::Refused)
     );
-    *lock(&w.shared().state) = "connected";
+    *lock(&w.shared().state) = PlcState::Connected;
     fake.lock().write_error = Some(TagError::new("value does not fit", ErrorKind::BadValue));
     let future = w.write("T", json!(1));
     w.run_writes().unwrap();
-    assert_eq!(result(&future), failed("value does not fit", "bad_value"));
+    assert_eq!(
+        result(&future),
+        failed("value does not fit", ErrorKind::BadValue)
+    );
     {
         let mut f = fake.lock();
         f.write_error = None;
@@ -581,10 +640,10 @@ fn write_results() {
     assert!(w.run_writes().is_err()); // the connection is gone: the worker reconnects
     let r = result(&future);
     assert!(!r.ok);
-    assert_eq!(r.kind.as_deref(), Some("comm"));
+    assert_eq!(r.kind, Some(ErrorKind::Comm.into()));
     let future = w.write("T", json!(1));
     w.shared().fail_writes("PLC disconnected");
-    assert_eq!(result(&future), failed("PLC disconnected", "comm"));
+    assert_eq!(result(&future), failed("PLC disconnected", ErrorKind::Comm));
 }
 
 #[test]
@@ -723,7 +782,7 @@ fn stop_runs_the_queued_writes_and_refuses_later_ones() {
     let fake = Fake::default();
     let w = worker_with(&fake, json!([]), json!([]), options(60_000)); // sits in its cycle wait
     w.worker.start();
-    wait_for(|| w.worker.state() == "connected" && w.stats().last_ok_ts.is_some());
+    wait_for(|| w.worker.state() == PlcState::Connected && w.stats().last_ok_ts.is_some());
     let future = w.write("StartPB", json!(false));
     w.worker.stop();
     assert_eq!(result(&future), ok(json!(false)));
@@ -733,7 +792,7 @@ fn stop_runs_the_queued_writes_and_refuses_later_ones() {
     );
     assert_eq!(
         result(&w.write("StartPB", json!(true))),
-        failed("PLC not connected", "refused")
+        failed("PLC not connected", ErrorKind::Refused)
     );
 }
 
@@ -774,6 +833,32 @@ fn bool_arrays_are_bool_with_dims_in_bools() {
 }
 
 #[test]
+fn a_flood_of_writes_never_holds_back_the_next_tick() {
+    let fake = Fake::default();
+    fake.lock().set("T", Value::DInt(1));
+    let w = make_worker(&fake, json!([]));
+    w.add_tags(&["T"], 1);
+    *lock(&w.shared().state) = PlcState::Connected; // writes are queued, not refused
+    let results: Vec<_> = (0..40).map(|i| w.write("SP", json!(i))).collect();
+    w.poll(3, vec![]);
+    let events = fake.lock().events.clone();
+    let ticks: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.0 == "read" && e.1.contains(&"T".to_owned()))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(ticks.len() >= 2, "{events:?}");
+    let between = events[ticks[0]..ticks[1]]
+        .iter()
+        .filter(|e| e.0 == "write")
+        .count();
+    assert!(between > 0 && between <= 2 * WRITE_BATCH, "{between}");
+    // stopping runs the rest
+    assert!(results.iter().all(|r| result(r).ok));
+}
+
+#[test]
 fn a_write_queued_while_the_worker_sleeps_runs_at_once() {
     let fake = Fake::default();
     {
@@ -784,7 +869,7 @@ fn a_write_queued_while_the_worker_sleeps_runs_at_once() {
     let w = worker_with(&fake, json!([]), json!([]), options(500));
     w.add_tags(&["T"], 1);
     w.worker.start();
-    wait_for(|| w.worker.state() == "connected" && !fake.lock().reads.is_empty());
+    wait_for(|| w.worker.state() == PlcState::Connected && !fake.lock().reads.is_empty());
     std::thread::sleep(Duration::from_millis(20)); // the tick ran: the worker sleeps the rest of its 500 ms
     let start = Instant::now();
     assert!(result(&w.write("SP", json!(5))).ok);

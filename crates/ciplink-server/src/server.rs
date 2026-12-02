@@ -1,37 +1,47 @@
-//! The HTTP side (WebSocket `/ws`, `GET /health`, `/stats`, `/tags`) and the server that ties the hub and the PLC
-//! workers together.
+//! The HTTP side (`GET /health`, `/stats`, `/metrics`, `/status`, `/tags`, and the WebSocket `/ws` of `crate::ws`)
+//! and the server that ties the tag service and the PLC workers together.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::time::Duration;
 
 use axum::Router;
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use futures_util::{SinkExt, StreamExt};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json, json};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio_rustls::TlsAcceptor;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::config::{Config, py_repr};
-use crate::hub::{FEATURES, Hub, Msg, Outbox, PROTOCOL, Shared};
+use crate::diag;
 use crate::plc::Factory;
 use crate::rules::Rules;
+use crate::tagservice::{Msg, Shared, TagService, constant_time_eq};
 use crate::worker::{PlcWorker, WorkerOptions};
+pub use crate::ws::{MAX_INFLIGHT, MAX_INFLIGHT_BYTES, MAX_MESSAGE_BYTES};
 
+/// What the HTTP handlers share.
 #[derive(Clone)]
-struct AppState {
-    shared: Arc<Shared>,
-    tx: mpsc::UnboundedSender<Msg>,
-    next_id: Arc<AtomicU64>,
-    closing: watch::Receiver<bool>,
+pub(crate) struct AppState {
+    pub(crate) shared: Arc<Shared>,
+    /// to the tag service's task
+    pub(crate) tx: mpsc::UnboundedSender<Msg>,
+    /// the next client id
+    pub(crate) next_id: Arc<AtomicU64>,
+    /// true once the server is stopping
+    pub(crate) closing: watch::Receiver<bool>,
+    /// open WebSockets, hello or not
+    pub(crate) open: Arc<AtomicUsize>,
 }
 
 /// The shared state of a server on this config: its rules and a (not yet started) worker per PLC, whose events go
@@ -76,6 +86,9 @@ pub(crate) fn build(
         writes: AtomicU64::new(0),
         write_rejects: AtomicU64::new(0),
         momentary_timeouts: AtomicU64::new(0),
+        audit_errors: Arc::new(AtomicU64::new(0)),
+        started: std::time::Instant::now(),
+        mqtt: crate::mqtt::MqttStats::default(),
     }))
 }
 
@@ -87,28 +100,178 @@ pub async fn serve(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
+    let tls = tls_acceptor(&config)?;
+    let opcua = crate::opcua::bind(&config).await?;
+    let mqtt = mqtt_options(&config)?;
     let (tx, rx) = mpsc::unbounded_channel();
     let shared = build(config, factory, &tx)?;
-    serve_built(shared, tx, rx, listener, shutdown).await
+    serve_built(shared, tx, rx, listener, opcua, tls, mqtt, shutdown).await
 }
 
+/// The MQTT client options of the config's `[mqtt]` table, None without one.
+fn mqtt_options(config: &Config) -> Result<Option<rumqttc::MqttOptions>, String> {
+    config.mqtt.as_ref().map(crate::mqtt::options).transpose()
+}
+
+/// The TLS acceptor of the config's `tls_cert` and `tls_key`, None without them.
+fn tls_acceptor(config: &Config) -> Result<Option<TlsAcceptor>, String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) else {
+        return Ok(None);
+    };
+    let certs = CertificateDer::pem_file_iter(cert)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|e| format!("{}: {e}", cert.display()))?;
+    if certs.is_empty() {
+        return Err(format!("{}: no certificate in it", cert.display()));
+    }
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{}: {e}", key.display()))?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .and_then(|b| b.with_no_client_auth().with_single_cert(certs, key))
+        .map_err(|e| format!("server.tls_cert: {e}"))?;
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Some(TlsAcceptor::from(Arc::new(tls))))
+}
+
+/// A connection's stream, plain or TLS.
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Io for T {}
+
+/// An accepted connection and its place in the connection limit.
+type Connection = (Box<dyn Io>, OwnedSemaphorePermit);
+
+/// HTTP connections open at once beyond `max_sessions` (a WebSocket stops counting once upgraded).
+const HTTP_HEADROOM: usize = 64;
+/// How long the open HTTP requests get to finish once the server stops.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// Accepts connections while fewer than `limit` are open, each handed out with the permit it holds while open. A
+/// TLS one is handed out once its handshake is done (within `handshake`), on a task of its own so a slow client holds
+/// up no one.
+fn accept(
+    listener: TcpListener,
+    tls: Option<TlsAcceptor>,
+    handshake: Duration,
+    limit: usize,
+) -> (mpsc::Receiver<Connection>, tokio::task::JoinHandle<()>) {
+    let limit = Arc::new(Semaphore::new(limit));
+    let (tx, incoming) = mpsc::channel::<Connection>(16);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok(permit) = Arc::clone(&limit).acquire_owned().await else {
+                return;
+            };
+            let (tcp, peer) = match listener.accept().await {
+                Ok(connection) => connection,
+                Err(err) => {
+                    log::debug!("accept: {err}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let Some(acceptor) = tls.clone() else {
+                if tx.send((Box::new(tcp), permit)).await.is_err() {
+                    return;
+                }
+                continue;
+            };
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                match tokio::time::timeout(handshake, acceptor.accept(tcp)).await {
+                    Ok(Ok(tls)) => {
+                        let _ = tx.send((Box::new(tls), permit)).await;
+                    }
+                    Ok(Err(err)) => log::debug!("TLS handshake with {peer}: {err}"),
+                    Err(_) => log::debug!("TLS handshake with {peer} timed out"),
+                }
+            });
+        }
+    });
+    (incoming, task)
+}
+
+/// Serves `app` on the `incoming` connections until `shutdown`, closing one that takes longer than `header_timeout`
+/// to send a request's headers (idle keep-alive included). Then gives the requests in progress `STOP_GRACE` to
+/// finish and drops the rest.
+async fn serve_http(
+    mut incoming: mpsc::Receiver<Connection>,
+    app: Router,
+    header_timeout: Duration,
+    shutdown: impl Future<Output = ()>,
+) {
+    let (stop_tx, stop) = watch::channel(false);
+    let mut connections = tokio::task::JoinSet::new();
+    let mut shutdown = std::pin::pin!(shutdown);
+    loop {
+        let (io, permit) = tokio::select! {
+            () = &mut shutdown => break,
+            Some(connection) = incoming.recv() => connection,
+        };
+        while connections.try_join_next().is_some() {}
+        let service = TowerToHyperService::new(app.clone());
+        let mut stop = stop.clone();
+        let mut http = hyper::server::conn::http1::Builder::new();
+        http.timer(TokioTimer::new())
+            .header_read_timeout(header_timeout);
+        connections.spawn(async move {
+            let _permit = permit;
+            let connection = http
+                .serve_connection(TokioIo::new(io), service)
+                .with_upgrades();
+            let mut connection = std::pin::pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => return,
+                _ = stop.wait_for(|stop| *stop) => connection.as_mut().graceful_shutdown(),
+            }
+            let _ = connection.await;
+        });
+    }
+    drop(incoming);
+    let _ = stop_tx.send(true);
+    let finished = async { while connections.join_next().await.is_some() {} };
+    if tokio::time::timeout(STOP_GRACE, finished).await.is_err() {
+        log::info!("dropping {} HTTP connections still open", connections.len());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_built(
     shared: Arc<Shared>,
     tx: mpsc::UnboundedSender<Msg>,
     rx: mpsc::UnboundedReceiver<Msg>,
     listener: TcpListener,
+    opcua: Option<TcpListener>,
+    tls: Option<TlsAcceptor>,
+    mqtt: Option<rumqttc::MqttOptions>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
-    let hub = Hub::new(Arc::clone(&shared), tx.clone());
-    let hub_task = tokio::spawn(hub.run(rx));
+    let handshake = ms(shared.config.hello_timeout_ms);
+    let service = TagService::new(Arc::clone(&shared), tx.clone());
+    let service_task = tokio::spawn(service.run(rx));
+    let next_id = Arc::new(AtomicU64::new(1));
+    let opcua = match opcua {
+        Some(listener) => Some(crate::opcua::start(
+            Arc::clone(&shared),
+            tx.clone(),
+            Arc::clone(&next_id),
+            listener,
+        )?),
+        None => None,
+    };
 
     let (closing_tx, closing) = watch::channel(false);
     let state = AppState {
         shared,
         tx: tx.clone(),
-        next_id: Arc::new(AtomicU64::new(1)),
+        next_id,
         closing,
+        open: Arc::new(AtomicUsize::new(0)),
     };
+    let limit = state.shared.config.max_sessions + HTTP_HEADROOM;
+    let mqtt = mqtt.map(|options| tokio::spawn(crate::mqtt::run(state.clone(), options)));
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET])
@@ -116,23 +279,32 @@ async fn serve_built(
     let app = Router::new()
         .route("/health", get(health))
         .route("/stats", get(stats))
+        .route("/metrics", get(metrics))
+        .route("/status", get(status))
         .route("/tags", get(tags))
-        .route("/ws", get(ws))
+        .route("/ws", get(crate::ws::upgrade))
         .layer(cors)
         .with_state(state);
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            let _ = closing_tx.send(true); // the WebSockets close, so the graceful shutdown can finish
-        })
-        .await
-        .map_err(|e| e.to_string());
+    let signal = async move {
+        shutdown.await;
+        let _ = closing_tx.send(true); // the WebSockets close, so the graceful shutdown can finish
+    };
+    let (incoming, accepting) = accept(listener, tls, handshake, limit);
+    serve_http(incoming, app, handshake, signal).await;
+    accepting.abort();
+    if let Some(opcua) = opcua {
+        opcua.stop().await;
+    }
+    if let Some(mqtt) = mqtt {
+        // its goodbye (NDEATH) goes out while the PLCs are still served
+        let _ = tokio::time::timeout(2 * crate::mqtt::STOP_TIMEOUT, mqtt).await;
+    }
     let (done_tx, done_rx) = oneshot::channel();
     if tx.send(Msg::Stop(done_tx)).is_ok() {
         let _ = done_rx.await;
     }
-    let _ = hub_task.await;
-    result
+    let _ = service_task.await;
+    Ok(())
 }
 
 /// Binds the config's host and port and serves until Ctrl+C.
@@ -141,7 +313,12 @@ pub async fn run(config: Config, factory: Factory) -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot listen on {}:{}: {e}", config.host, config.port))?;
     log::info!(
-        "serving on http://{}",
+        "serving on {}://{}",
+        if config.tls_cert.is_some() {
+            "https"
+        } else {
+            "http"
+        },
         listener
             .local_addr()
             .map_or_else(|_| "?".into(), |a| a.to_string())
@@ -156,6 +333,7 @@ pub async fn run(config: Config, factory: Factory) -> Result<(), String> {
 /// A server running on its own threads, for embedding (bindings, tests).
 pub struct ServerHandle {
     addr: SocketAddr,
+    opcua_addr: Option<SocketAddr>,
     shared: Arc<Shared>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<Result<(), String>>>,
@@ -166,6 +344,8 @@ impl ServerHandle {
     pub fn start(config: Config, factory: Factory) -> Result<Self, String> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let tls = tls_acceptor(&config)?;
+        let mqtt = mqtt_options(&config)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = build(config, factory, &tx)?;
         let server = Arc::clone(&shared);
@@ -178,27 +358,41 @@ impl ServerHandle {
                     .map_err(|e| e.to_string())?;
                 runtime.block_on(async move {
                     let (host, port) = (server.config.host.clone(), server.config.port);
-                    let listener = match TcpListener::bind((host.as_str(), port)).await {
-                        Ok(l) => l,
-                        Err(e) => {
-                            let error = format!("cannot listen on {host}:{port}: {e}");
+                    let listeners = async {
+                        let listener = TcpListener::bind((host.as_str(), port))
+                            .await
+                            .map_err(|e| format!("cannot listen on {host}:{port}: {e}"))?;
+                        let opcua = crate::opcua::bind(&server.config).await?;
+                        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+                        let opcua_addr = match &opcua {
+                            Some(l) => Some(l.local_addr().map_err(|e| e.to_string())?),
+                            None => None,
+                        };
+                        Ok::<_, String>((listener, opcua, addr, opcua_addr))
+                    };
+                    let (listener, opcua) = match listeners.await {
+                        Ok((listener, opcua, addr, opcua_addr)) => {
+                            let _ = ready_tx.send(Ok((addr, opcua_addr)));
+                            (listener, opcua)
+                        }
+                        Err(error) => {
                             let _ = ready_tx.send(Err(error.clone()));
                             return Err(error);
                         }
                     };
-                    let _ = ready_tx.send(listener.local_addr().map_err(|e| e.to_string()));
-                    serve_built(server, tx, rx, listener, async {
+                    serve_built(server, tx, rx, listener, opcua, tls, mqtt, async {
                         let _ = stop_rx.await;
                     })
                     .await
                 })
             })
             .map_err(|e| e.to_string())?;
-        let addr = ready_rx
+        let (addr, opcua_addr) = ready_rx
             .recv()
             .map_err(|_| "the server thread ended".to_owned())??;
         Ok(ServerHandle {
             addr,
+            opcua_addr,
             shared,
             stop: Some(stop_tx),
             thread: Some(thread),
@@ -214,6 +408,11 @@ impl ServerHandle {
     /// The address the server listens on.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The address the OPC UA server listens on, None without an `[opcua]` table.
+    pub fn opcua_addr(&self) -> Option<SocketAddr> {
+        self.opcua_addr
     }
 
     /// Stops the server (releasing pressed buttons, flushing the audit log) and waits for it.
@@ -242,11 +441,12 @@ impl Drop for ServerHandle {
 
 // ------------------------------------------------------------------------------------------------ HTTP
 
-fn detail(status: StatusCode, message: &str) -> Response {
+pub(crate) fn detail(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(json!({"detail": message}))).into_response()
 }
 
-async fn health(State(state): State<AppState>) -> axum::Json<Json> {
+/// 200 while every PLC is connected, else 503 (for load balancers); the body is the same either way.
+async fn health(State(state): State<AppState>) -> Response {
     let plcs: Map<String, Json> = state
         .shared
         .workers
@@ -265,36 +465,88 @@ async fn health(State(state): State<AppState>) -> axum::Json<Json> {
             )
         })
         .collect();
-    axum::Json(json!({"plcs": plcs}))
+    let up = state
+        .shared
+        .workers
+        .values()
+        .all(|w| w.state() == crate::kinds::PlcState::Connected);
+    let status = if up {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, axum::Json(json!({"plcs": plcs}))).into_response()
 }
 
-async fn stats(State(state): State<AppState>) -> axum::Json<Json> {
-    let shared = &state.shared;
-    let plcs: Map<String, Json> = shared
-        .workers
-        .iter()
-        .map(|(name, w)| {
-            let stats = w.stats();
-            let mut entry = Map::new();
-            entry.insert("reads_per_cycle".into(), json!(stats.reads_per_cycle));
-            entry.insert("tags_per_cycle".into(), json!(stats.tags_per_cycle));
-            entry.insert("last_cycle_ms".into(), json!(stats.last_cycle_ms));
-            entry.insert("cycle_ms".into(), json!(shared.config.cycle_ms));
-            entry.insert("overruns".into(), json!(stats.overruns));
-            entry.insert("subscriptions".into(), json!(w.subscriptions()));
-            entry.extend(w.tier_counts());
-            entry.insert("group_fallbacks".into(), json!(stats.group_fallbacks));
-            entry.insert("groups".into(), Json::Object(w.group_stats()));
-            (name.clone(), Json::Object(entry))
-        })
-        .collect();
-    axum::Json(json!({
-        "sessions": shared.sessions.load(Ordering::Relaxed),
-        "writes": shared.writes.load(Ordering::Relaxed),
-        "write_rejects": shared.write_rejects.load(Ordering::Relaxed),
-        "momentary_timeouts": shared.momentary_timeouts.load(Ordering::Relaxed),
-        "plcs": plcs,
-    }))
+/// The Bearer secret of a request, if any.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+}
+
+/// With `stats_token` set, whether the request carries it, as a Bearer token or as `?token=` (for a browser).
+fn stats_allowed(state: &AppState, headers: &HeaderMap, query: &HashMap<String, String>) -> bool {
+    let Some(token) = &state.shared.config.stats_token else {
+        return true;
+    };
+    let given = bearer(headers)
+        .or(query.get("token").map(String::as_str))
+        .unwrap_or_default();
+    constant_time_eq(token.as_bytes(), given.as_bytes())
+}
+
+/// The counters of the server and of each PLC; behind `stats_token` when it is set.
+async fn stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !stats_allowed(&state, &headers, &query) {
+        return detail(StatusCode::UNAUTHORIZED, "invalid token");
+    }
+    axum::Json(diag::stats(&state.shared)).into_response()
+}
+
+/// The counters in the Prometheus text format; behind `stats_token` like `/stats`.
+async fn metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !stats_allowed(&state, &headers, &query) {
+        return detail(StatusCode::UNAUTHORIZED, "invalid token");
+    }
+    (
+        [(header::CONTENT_TYPE, diag::METRICS_CONTENT_TYPE)],
+        diag::metrics(&state.shared),
+    )
+        .into_response()
+}
+
+/// The status page for technicians (it polls `/stats`); behind `stats_token` like `/stats`, given as `?token=`.
+async fn status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !stats_allowed(&state, &headers, &query) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "This server needs its stats token: open /status?token=<stats_token>\n",
+        )
+            .into_response();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        diag::status_page(&state.shared),
+    )
+        .into_response()
 }
 
 async fn tags(
@@ -303,14 +555,8 @@ async fn tags(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let shared = &state.shared;
-    let secret = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    if shared
-        .authenticate(secret.map(|s| Json::String(s.to_owned())).as_ref())
-        .is_none()
-    {
+    let secret = bearer(&headers);
+    if shared.authenticate(secret).is_none() {
         return detail(StatusCode::UNAUTHORIZED, "invalid token");
     }
     let plc = match query.get("plc") {
@@ -345,96 +591,6 @@ async fn tags(
     .into_response()
 }
 
-// ------------------------------------------------------------------------------------------------ WebSocket
-
-/// Completes once the server is closing.
-async fn closed(mut closing: watch::Receiver<bool>) {
-    while !*closing.borrow_and_update() {
-        if closing.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
-async fn ws(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
-    upgrade.on_upgrade(move |socket| session(socket, state))
-}
-
-/// One client: `hello` first (else closed with 4401), then messages to the hub and the outbox to the client.
-async fn session(socket: WebSocket, state: AppState) {
-    let (mut sink, mut stream) = socket.split();
-    let hello = loop {
-        match stream.next().await {
-            Some(Ok(Message::Text(text))) => break serde_json::from_str::<Json>(&text).ok(),
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-            Some(Ok(Message::Binary(_))) => break None,
-            _ => return,
-        }
-    };
-    let token = hello
-        .filter(|h| h.get("op").and_then(Json::as_str) == Some("hello"))
-        .filter(|h| h.get("v").and_then(Json::as_u64) == Some(PROTOCOL))
-        .and_then(|h| state.shared.authenticate(h.get("token")));
-    let Some(token) = token else {
-        let frame = CloseFrame {
-            code: 4401,
-            reason: "".into(),
-        };
-        let _ = sink.send(Message::Close(Some(frame))).await;
-        return;
-    };
-    let id = state.next_id.fetch_add(1, Ordering::Relaxed);
-    let outbox = Arc::new(Outbox::default());
-    outbox.send(json!({
-        "op": "welcome",
-        "v": PROTOCOL,
-        "plcs": state.shared.states(),
-        "write": !token.write.is_empty(),
-        "features": FEATURES,
-    }));
-    if state
-        .tx
-        .send(Msg::Open(id, token, Arc::clone(&outbox)))
-        .is_err()
-    {
-        return;
-    }
-    let mut closing = Box::pin(closed(state.closing.clone()));
-    let sender = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                messages = outbox.next() => {
-                    for message in messages {
-                        if sink.send(Message::Text(message.to_string().into())).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                () = &mut closing => {
-                    let frame = CloseFrame { code: 1001, reason: "server stopping".into() };
-                    let _ = sink.send(Message::Close(Some(frame))).await;
-                    return;
-                }
-            }
-        }
-    });
-    let mut closing = Box::pin(closed(state.closing.clone()));
-    loop {
-        tokio::select! {
-            message = stream.next() => match message {
-                Some(Ok(Message::Text(text))) => {
-                    let _ = state.tx.send(Msg::Text(id, text.to_string()));
-                }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                Some(Ok(_)) => {}
-            },
-            () = &mut closing => break,
-        }
-    }
-    let _ = state.tx.send(Msg::Close(id));
-    if *state.closing.borrow() {
-        let _ = sender.await; // it sends the close frame
-    } else {
-        sender.abort();
-    }
+pub(crate) fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
 }

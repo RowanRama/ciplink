@@ -1,8 +1,9 @@
 name: release
 
 # Push a tag like v0.3.0 to build, test and publish ciplink: wheels and an sdist to PyPI, the ciplink crate to
-# crates.io, the C# binding to NuGet, and a GitHub release with the C header, prebuilt C libraries and the
-# ciplink-server executables.
+# crates.io, the C# binding to NuGet, the Go module tag bindings/go/vX.Y.Z (only when the GO_TAG_TOKEN secret is
+# set), the Java binding to Maven Central (once its secrets are set), the Node.js binding and the Node-RED nodes to
+# npm, and a GitHub release with the C header, prebuilt C libraries and the ciplink-server executables.
 # See "Releasing" in CONTRIBUTING.md.
 on:
   push:
@@ -25,12 +26,15 @@ jobs:
       - name: Check the tag matches every package version
         shell: python
         run: |
-          import os, re, tomllib
+          import json, os, re, tomllib
           tag = os.environ["GITHUB_REF_NAME"]
           versions = {
               "python/ciplink/_version.py": re.search(r'__version__ = "(.+)"', open("python/ciplink/_version.py").read())[1],
               "Cargo.toml": tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"],
               "Ciplink.csproj": re.search(r"<Version>(.+)</Version>", open("bindings/dotnet/Ciplink/Ciplink.csproj").read())[1],
+              "bindings/java/pom.xml": re.search(r"<artifactId>ciplink</artifactId>\s*<version>(.+?)</version>", open("bindings/java/pom.xml").read())[1],
+              "bindings/node/package.json": json.load(open("bindings/node/package.json"))["version"],
+              "bindings/node-red/package.json": json.load(open("bindings/node-red/package.json"))["version"],
               "crates/ciplink-server/Cargo.toml (ciplink)": tomllib.load(open("crates/ciplink-server/Cargo.toml", "rb"))["dependencies"]["ciplink"]["version"],
           }
           bad = {f: v for f, v in versions.items() if f"v{v}" != tag}
@@ -46,8 +50,8 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, target: x86_64, manylinux: auto, test: true }
-          # ring's aarch64 assembly needs a newer gcc than the manylinux2014 cross image has
-          - { os: ubuntu-latest, target: aarch64, manylinux: "2_28" }
+          # ring's aarch64 assembly needs a newer gcc than manylinux2014 has; built and tested on an arm runner
+          - { os: ubuntu-24.04-arm, target: aarch64, manylinux: "2_28", test: true }
           - { os: ubuntu-latest, target: x86_64, manylinux: musllinux_1_2 }
           - { os: ubuntu-latest, target: aarch64, manylinux: musllinux_1_2 }
           - { os: macos-latest, target: universal2-apple-darwin, test: true }
@@ -128,7 +132,8 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
 
-  # crates/ciplink-ffi per platform: an archive for the GitHub release, and the shared library for the NuGet package;
+  # crates/ciplink-ffi per platform: an archive for the GitHub release, and the shared library for the NuGet package
+  # and the Maven jar;
   # and the ciplink-server executable, in an archive of its own
   ffi:
     needs: version
@@ -138,6 +143,7 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, rid: linux-x64, shared: libciplink.so, static: libciplink.a }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, rid: linux-arm64, shared: libciplink.so, static: libciplink.a }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, rid: win-x64, shared: ciplink.dll, static: ciplink.lib, import: ciplink.dll.lib }
           - { os: macos-latest, target: aarch64-apple-darwin, rid: osx-arm64, shared: libciplink.dylib, static: libciplink.a }
           - { os: macos-latest, target: x86_64-apple-darwin, rid: osx-x64, shared: libciplink.dylib, static: libciplink.a }
@@ -159,7 +165,8 @@ jobs:
           mkdir -p "out/$name/include" "out/$name/lib" "out/runtimes/${{ matrix.rid }}/native"
           cp crates/ciplink-ffi/include/ciplink.h "out/$name/include/"
           cp LICENSE "out/$name/"
-          echo "ciplink $GITHUB_REF_NAME C library. Documentation: https://rowanrama.github.io/ciplink/" > "out/$name/README.txt"
+          printf '%s\n' "ciplink $GITHUB_REF_NAME C library. Documentation: https://rowanrama.github.io/ciplink/" \
+            "It includes async-opcua (MPL-2.0); its source is at https://github.com/freeopcua/async-opcua and https://crates.io/crates/async-opcua." > "out/$name/README.txt"
           for f in ${{ matrix.shared }} ${{ matrix.static }} ${{ matrix.import }}; do cp "$built/$f" "out/$name/lib/"; done
           cp "$built/${{ matrix.shared }}" "out/runtimes/${{ matrix.rid }}/native/"
           server="ciplink-server-${GITHUB_REF_NAME}-${{ matrix.rid }}"
@@ -202,8 +209,8 @@ jobs:
       - name: Check the package holds every runtime
         run: |
           unzip -l nupkg/*.nupkg | tee contents.txt
-          for lib in win-x64/native/ciplink.dll linux-x64/native/libciplink.so osx-arm64/native/libciplink.dylib \
-                     osx-x64/native/libciplink.dylib; do
+          for lib in win-x64/native/ciplink.dll linux-x64/native/libciplink.so linux-arm64/native/libciplink.so \
+                     osx-arm64/native/libciplink.dylib osx-x64/native/libciplink.dylib; do
             grep -q " runtimes/$lib$" contents.txt || { echo "missing runtimes/$lib"; exit 1; }
           done
       - uses: NuGet/login@v1
@@ -214,6 +221,250 @@ jobs:
         run: dotnet nuget push nupkg/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
         env:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+
+  # The Go module is the source in bindings/go, published by a tag bindings/go/vX.Y.Z (Go's rule for a module in a
+  # subdirectory of a repository); it links the C library of the ffi archives. This job builds and vets it against
+  # the released Linux library and keeps its source as an artifact; it pushes the module tag only when the
+  # GO_TAG_TOKEN secret is set (a token that may push tags to this repository), so it is inert until then.
+  go:
+    needs: [ffi, wheels, sdist]
+    runs-on: ubuntu-latest
+    environment: go
+    permissions:
+      contents: read
+    env:
+      GO_TAG_TOKEN: ${{ secrets.GO_TAG_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # else its read-only token is sent with the tag push
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: bindings/go/go.mod
+          cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ffi-linux-x64
+          path: ffi/
+      - name: Build against the released library
+        run: |
+          cmp crates/ciplink-ffi/include/ciplink.h bindings/go/include/ciplink.h
+          tar -xzf "ffi/ciplink-ffi-${GITHUB_REF_NAME}-linux-x64.tar.gz" -C ffi
+          lib="$PWD/ffi/ciplink-ffi-${GITHUB_REF_NAME}-linux-x64/lib"
+          cd bindings/go
+          export CGO_LDFLAGS="-L$lib -Wl,-rpath,$lib"
+          go vet ./...
+          go test -c -o /dev/null .
+      - name: Pack the module source
+        run: |
+          mkdir -p out
+          (cd bindings && zip -qr "../out/ciplink-go-${GITHUB_REF_NAME}.zip" go)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: go-module
+          path: out/
+          if-no-files-found: error
+      - name: Tag the Go module
+        if: env.GO_TAG_TOKEN != ''
+        run: |
+          tag="bindings/go/${GITHUB_REF_NAME}"
+          git tag "$tag" "$GITHUB_SHA"
+          git push "https://x-access-token:${GO_TAG_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$tag"
+          # ask the module proxy for it, so pkg.go.dev lists the version
+          GOPROXY=https://proxy.golang.org go list -m "github.com/RowanRama/ciplink/bindings/go@${GITHUB_REF_NAME}"
+
+  # The Java binding: one jar with every platform's native library under JNA's resource prefixes, built and checked on
+  # every tag and kept as an artifact. Publishing to Maven Central is inert until the maintainer adds the secrets of the
+  # "maven-central" environment: MAVEN_CENTRAL_USERNAME and MAVEN_CENTRAL_PASSWORD (a Central Portal user token for the
+  # io.github.rowanrama namespace), MAVEN_GPG_PRIVATE_KEY (an armored private key whose public key is on a key server)
+  # and MAVEN_GPG_PASSPHRASE. See "Releasing" in CONTRIBUTING.md.
+  maven:
+    needs: [ffi, wheels, sdist]
+    runs-on: ubuntu-latest
+    environment: maven-central
+    env:
+      MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+    defaults:
+      run:
+        working-directory: bindings/java
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          server-id: central
+          server-username: MAVEN_CENTRAL_USERNAME
+          server-password: MAVEN_CENTRAL_PASSWORD
+          gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ffi-*
+          merge-multiple: true
+          path: ffi/
+      - name: Lay out the native libraries as JNA resource prefixes
+        run: |
+          for pair in win-x64:win32-x86-64 linux-x64:linux-x86-64 linux-arm64:linux-aarch64 osx-arm64:darwin-aarch64 osx-x64:darwin-x86-64; do
+            mkdir -p "natives/${pair#*:}"
+            cp "$GITHUB_WORKSPACE/ffi/runtimes/${pair%%:*}/native/"* "natives/${pair#*:}/"
+          done
+      - name: mvn package
+        run: mvn -B package -DskipTests -Dciplink.natives="$PWD/natives"
+      - name: Check the jar holds every native library
+        run: |
+          unzip -l target/ciplink-*[0-9].jar | tee contents.txt
+          for lib in win32-x86-64/ciplink.dll linux-x86-64/libciplink.so linux-aarch64/libciplink.so darwin-aarch64/libciplink.dylib darwin-x86-64/libciplink.dylib; do
+            grep -q " $lib$" contents.txt || { echo "missing $lib"; exit 1; }
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: maven-jar
+          path: bindings/java/target/ciplink-*.jar
+          if-no-files-found: error
+      - name: mvn deploy to Maven Central
+        if: env.MAVEN_CENTRAL_USERNAME != ''
+        run: mvn -B deploy -P release -DskipTests -Dciplink.natives="$PWD/natives"
+        env:
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+
+  # the Node.js addon per platform (napi-rs), each loaded and smoke-tested on its own runner. Linux builds on 22.04
+  # so the addon needs only glibc 2.35. The linux-x64 job also keeps the JavaScript, the types and the loader.
+  node:
+    needs: version
+    name: node ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, platform: win32-x64-msvc }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, platform: linux-x64-gnu, js: true }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, platform: linux-arm64-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin, platform: darwin-arm64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: bindings/node
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Build the addon
+        run: npm run build -- --target ${{ matrix.target }}
+      - name: Load it and check its ABI
+        run: node -e "console.log(require('.').version())"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: node-${{ matrix.platform }}
+          path: bindings/node/native/ciplink.${{ matrix.platform }}.node
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: matrix.js
+        with:
+          name: node-js
+          path: |
+            bindings/node/dist/
+            bindings/node/native/index.js
+            bindings/node/native/index.d.ts
+          if-no-files-found: error
+
+  # npm: one optional package per platform (ciplink-win32-x64-msvc, ...) and ciplink itself, which depends on them.
+  # Inert until the maintainer adds the NPM_TOKEN secret (an npm automation token) to the `npm` environment: without
+  # it the packages are still assembled and checked, and nothing is published.
+  npm:
+    needs: [node, wheels, sdist]
+    runs-on: ubuntu-latest
+    environment: npm
+    defaults:
+      run:
+        working-directory: bindings/node
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: node-*-*
+          merge-multiple: true
+          path: bindings/node/artifacts/
+      - uses: actions/download-artifact@v8
+        with:
+          name: node-js
+          path: bindings/node/
+      - name: Put each addon in its platform package
+        run: |
+          npx napi create-npm-dirs
+          npx napi artifacts --output-dir artifacts
+          cp ../../LICENSE .
+          for p in win32-x64-msvc linux-x64-gnu linux-arm64-gnu darwin-arm64; do
+            test -f "npm/$p/ciplink.$p.node" || { echo "missing npm/$p/ciplink.$p.node"; exit 1; }
+            cp ../../LICENSE "npm/$p/"
+          done
+          npm pack --dry-run
+      - name: No NPM_TOKEN secret, nothing published
+        if: env.NODE_AUTH_TOKEN == ''
+        run: echo "::notice::NPM_TOKEN is not set in the npm environment; the npm packages were built but not published"
+      - name: npm publish
+        if: env.NODE_AUTH_TOKEN != ''
+        run: |
+          for p in win32-x64-msvc linux-x64-gnu linux-arm64-gnu darwin-arm64; do
+            (cd "npm/$p" && npm publish --access public)
+          done
+          # ciplink depends on every platform package, optionally: npm installs the one for its platform
+          node -e "
+            const fs = require('fs'), pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+            pkg.optionalDependencies = Object.fromEntries(fs.readdirSync('npm').map((p) => ['ciplink-' + p, pkg.version]))
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n')"
+          npm publish --access public
+
+  # node-red-contrib-ciplink: the tarball, its `ciplink` dependency (file:../node while developing) set to this
+  # version, kept as an artifact. Published after ciplink itself, only when NPM_TOKEN is set, like the npm job.
+  node-red:
+    needs: npm
+    runs-on: ubuntu-latest
+    environment: npm
+    defaults:
+      run:
+        working-directory: bindings/node-red
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Depend on the published ciplink and pack
+        run: |
+          node -e "
+            const fs = require('fs'), pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+            pkg.dependencies.ciplink = pkg.version
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n')"
+          cp ../../LICENSE .
+          npm pack
+      - uses: actions/upload-artifact@v7
+        with:
+          name: node-red-contrib-ciplink
+          path: bindings/node-red/node-red-contrib-ciplink-*.tgz
+          if-no-files-found: error
+      - name: No NPM_TOKEN secret, nothing published
+        if: env.NODE_AUTH_TOKEN == ''
+        run: echo "::notice::NPM_TOKEN is not set in the npm environment; node-red-contrib-ciplink was packed but not published"
+      - name: npm publish
+        if: env.NODE_AUTH_TOKEN != ''
+        run: npm publish node-red-contrib-ciplink-*.tgz --access public
 
   github-release:
     needs: [ffi, pypi]

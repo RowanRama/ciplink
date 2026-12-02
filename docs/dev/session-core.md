@@ -15,7 +15,7 @@ work.
 | Topic | Decision |
 |---|---|
 | Threads per driver | One **session thread** (the tickler) that does all I/O, started lazily on the first request, and one **callback thread** that runs every user callback, started lazily on the first callback. |
-| Protocol state | Stays in a `Mutex<P>` inside the session. Only the session thread does I/O with it. Other threads lock it for accessors that do no I/O (`tags()`, `connection_size()`, ...); these wait for the request in flight, a background reconnect included. `connected()` and `target_connected()` read the connection's atomic flags instead and never wait. |
+| Protocol state | Stays in a `Mutex<P>` inside the session. Only the session thread does I/O with it. Accessors that do no I/O (`tags()`, `connection_size()`, `name()`, ...) read `Protocol::Facts`, a snapshot the session publishes (under the state lock) after every unit of work and after `Session::update`, so they never wait for the request in flight, a background reconnect included. Setters lock the state (they wait for the request in flight) and publish at once. `connected()` and `target_connected()` read the connection's atomic flags and never wait. |
 | Packing across callers | When the session thread takes work, it takes **every read at the head of the queue up to the first non-read** and issues them as one `read` of the merged tag list. The first caller's list goes in unchanged, so a caller alone sends exactly today's bytes. A tag asked for by two callers is read once. |
 | Writes | Never merged and never reordered. A write, a closure or an open is a barrier: reads queued behind it wait for it. |
 | Everything else | Runs as a closure `FnOnce(&mut P) -> Result<R>` on the session thread, so today's code is unchanged. |
@@ -151,8 +151,9 @@ pub enum ConnectionEvent {
     Connected,
     /// An open link was lost; `error` is what failed (the request's CommError, or the keep-alive's).
     Disconnected { error: Error },
-    /// Reconnect attempt `attempt` (1, 2, ...) is due after `delay`.
-    Reconnecting { attempt: u32, delay: Duration },
+    /// Reconnect attempt `attempt` (1, 2, ...) is due after `delay`; `cause` is the loss (attempt 1) or the previous
+    /// attempt's failure (`CommError("reconnect refused by the target")` for Ok(false)).
+    Reconnecting { attempt: u32, delay: Duration, cause: Error },
 }
 
 /// The connection-state callback.
@@ -198,36 +199,24 @@ the waker and calls `notify_all`. It then unlocks and calls `waker.wake()`. **Wa
 thread**: the `Waker` contract requires `wake` to be cheap and non-blocking. If a `Completer` is dropped without
 completing (a bug or a panic), its `Drop` completes it with `CommError("request dropped")`, so no waiter can hang.
 
-### Driver methods (Logix; SLC has the same new methods)
+### Driver methods (Logix and SLC)
+
+The constructors stay inherent:
 
 ```rust
 impl LogixDriver {
     pub fn new(path: &str, options: LogixOptions) -> Result<Self>;                         // TCP, SessionOptions::default()
     pub fn with_connector(path: &str, options: LogixOptions, connector: Connector) -> Result<Self>; // SessionOptions::off()
     pub fn with_session(path: &str, options: LogixOptions, session: SessionOptions, connector: Connector) -> Result<Self>;
-
-    // unchanged signatures, now enqueue-and-wait
-    pub fn read(&self, tags: &[&str]) -> Result<Vec<TagResult>>;            // = self.read_async(tags).wait()
-    pub fn write(&self, items: &[(&str, Value)]) -> Result<Vec<TagResult>>; // = self.write_async(items).wait()
-
-    // new
-    pub fn read_async(&self, tags: &[&str]) -> Handle<Vec<TagResult>>;
-    pub fn write_async(&self, items: &[(&str, Value)]) -> Handle<Vec<TagResult>>;
-    pub fn subscribe(&self, tags: &[&str], options: SubscribeOptions) -> Result<Subscription>;
-    pub fn set_connection_callback(&self, callback: Option<ConnectionCallback>);
-    pub fn connection_state(&self) -> ConnectionState;   // never blocks on I/O
-    /// Stops the session and callback threads and fails pending requests without closing the connection
-    /// (what drop does). The next request starts the session thread again.
-    pub fn stop(&self);
 }
-
-impl SlcDriver {
-    pub fn new(path: &str, options: CipOptions) -> Result<Self>;                            // SessionOptions::default()
-    pub fn with_connector(path: &str, options: CipOptions, connector: Connector) -> Result<Self>; // SessionOptions::off()
-    pub fn with_session(path: &str, options: CipOptions, session: SessionOptions, connector: Connector) -> Result<Self>;
-    // read_async, write_async, subscribe, set_connection_callback, connection_state, stop: as Logix
-}
+// SlcDriver: the same three, with CipOptions
 ```
+
+`read` and `write` keep their signatures, now enqueue-and-wait (`= read_async(tags).wait()`), and `read_async`,
+`write_async`, `subscribe`, `set_connection_callback`, `connection_state` (never blocks on I/O) and `stop` (stops
+the session and callback threads and fails pending requests without closing the connection, what drop does; the
+next request starts the session thread again) are new. They were first written as inherent methods of each driver
+and are now default methods of the `Driver` trait: see [The driver traits](#the-driver-traits-added-later).
 
 `LogixOptions` gets no new field: the tests build it with exhaustive struct literals. `set_connection_callback`
 replaces the callback. Once it returns, the old callback is not running and will not be called again, unless the
@@ -237,9 +226,9 @@ Errors and messages, all existing variants:
 
 | Case | Error |
 |---|---|
-| Request queued when `close()`, `stop()` or drop ran | `Error::Comm("driver closed")` |
-| Read, write or poll while reconnecting | `Error::Comm(format!("not connected, reconnecting: {cause}"))`, `cause` being the Disconnected error. No attempt count, so the text stays the same during an outage and a subscription reports it once. |
-| A panic inside a job | `Error::Comm(format!("internal error: {panic message}"))`; the link is dropped (`drop_link`), the session keeps running. A blocking `wait` (every sync method) resumes the panic on the caller's thread instead, as a call panicked before sessions; `try_take`, `wait_timeout`, `.await` and `on_complete` get the CommError |
+| Request queued when `close()`, `stop()` or drop ran | `Error::comm(CommKind::Closed, "driver closed")` |
+| Read, write or poll while reconnecting | `Error::comm(CommKind::Reconnecting, format!("not connected, reconnecting: {cause}"))`, `cause` being the Disconnected error. No attempt count, so the text stays the same during an outage and a subscription reports it once. |
+| A panic inside a job | `Error::comm(CommKind::Internal, format!("internal error: {panic message}"))`; the link is dropped (`drop_link`), the session keeps running. A blocking `wait` (every sync method) resumes the panic on the caller's thread instead, as a call panicked before sessions; `try_take`, `wait_timeout`, `.await` and `on_complete` get the CommError |
 | A blocking wait on the session thread (a Python log handler or send hook calling back into the driver) | `Error::request("cannot wait for the driver on its own session thread")`, returned at once instead of deadlocking |
 
 ## The session thread
@@ -329,7 +318,7 @@ loop {
 **Lost link.** After any Batch or KeepAlive, while `state` is still locked, the session thread reads
 `p.connected()`. If the queue's state was `Connected` and `connected()` is now false, the link is lost:
 
-1. `cause` = the job's error if it was an `Error::Comm`, else `Error::comm("connection lost")`.
+1. `cause` = the job's error if it was an `Error::Comm`, else `Error::comm(CommKind::Lost, "connection lost")`.
 2. Fail every queued Read, Write and Poll with the reconnecting error (or with `cause` itself when reconnect is
    off). Queued Open and Call jobs stay and run.
 3. Give every subscription a `Changes` with each tag failed (`TagError` kind `Comm`, message `cause`).
@@ -418,9 +407,9 @@ into a `String` first (`GenericMessage` is `Clone`).
 | `session.open()` then `wait` | `open` |
 | `session.close()` | `close` |
 | `session.read` / `write` then `wait` | `read`, `write` |
-| `session.call(...)` then `wait` | `generic_message`, `send_connected_raw`, `send_unconnected_raw`, `get_module_info`, `identity_at`, `app_at`, `ports_at`, `get_plc_info`, `get_plc_name`, `get_plc_time`, `set_plc_time`, `get_tag_list`, `check_tag_table`, `get_tag_info`, `get_tag_info_py` (a lazy tag may need I/O), `get_tag_description`, `get_tag_descriptions`, `authenticate_metadata` |
+| `session.call(...)` then `wait` | `generic_message`, `send_connected_raw`, `send_unconnected_raw`, `get_module_info`, `identity_at`, `app_at`, `ports_at`, `get_plc_info`, `get_plc_name`, `get_plc_time`, `set_plc_time`, `get_tag_list`, `check_tag_table`, `get_tag_info` (a lazy tag may need I/O), `get_tag_description`, `get_tag_descriptions`, `authenticate_metadata` |
 | `call` to build, then run on the caller | `browse_port`, `scan_port` (`conn.scan(...)` in the closure returns a `Scan`, which is `Send`; `Scan::run` and the user's `found` stay on the caller), `trend` (pen targets and the trend's `CipConnection` in the closure; the trend's own connection and worker as today) |
-| `session.lock()` (no I/O) | `connected`, `connection_size`, `set_connection_size`, `socket_timeout`, `set_socket_timeout`, `name`, `revision_major`, `micro800`, `use_instance_ids`, `set_use_instance_ids`, `tag_table_version`, `tags`, `set_tags`, `share_tags_from`, `definitions`, `definitions_since`, `data_types`, `aoi_probe`, `tags_py`, `data_types_py`, `tag_list_py`, `info_py`, `advance_clock`, `Display` |
+| `session.lock()` (no I/O) | `connected`, `connection_size`, `set_connection_size`, `socket_timeout`, `set_socket_timeout`, `name`, `revision_major`, `micro800`, `use_instance_ids`, `set_use_instance_ids`, `tag_table_version`, `tags`, `set_tags`, `share_tags_from`, `definitions`, `definitions_since`, `data_types`, `aoi_probe`, `aoi_probes`, `info`, `advance_clock`, `Display` |
 | unchanged (no driver state) | `list_identity`, `discover`, `definitions_version` |
 
 `pub(crate) fn lock(&self)` on `LogixDriver` becomes `self.session.lock()`. Its callers in `rw.rs`,
@@ -430,7 +419,7 @@ in the closure; the result shaping stays as it is. `authenticate_metadata` wraps
 
 ## Where callbacks run, and why nothing deadlocks
 
-The **callback thread** (`Dispatcher`, thread name `ciplink-callbacks`) is a `std::sync::mpsc` channel of
+The **callback thread** (`Dispatcher`, thread name `ciplink-callbacks <host:port>`) is a `std::sync::mpsc` channel of
 `Box<dyn FnOnce() + Send>` tasks. Its sender sits in `Mutex<Option<Sender>>`, and the thread starts on the first
 post. It runs `on_complete` callbacks, subscription deliveries and connection events, in the order they were
 posted, each inside `catch_unwind` (a panic is logged at error level and the thread carries on).
@@ -1069,6 +1058,102 @@ What the code does differently from the first draft of this page, and why:
   thread running closes on the caller's thread.
 - Python's `Drop` releasing the GIL (rule 6) is already in, because sessions put the send hook and log records on
   the session thread that drop joins.
+
+## Diagnostics (added later)
+
+`session/stats.rs`. `Session::stats()` builds a `SessionStats` from two places, so no lock is added on the request
+path:
+
+- **Call counters** (`errors`, `rejected`, `reconnects`, the last error and reconnect cause, the state and when it
+  began) live in `Queue` and change under the queue lock the session thread already takes in `submit`,
+  `next_work` (deadline failures), `after_work` and `reconnect`.
+- **Wire counters** live in `Traffic`, an `Arc` of relaxed atomics that `Session::new` hands to the protocol through
+  `Protocol::attach_traffic` (default no-op). Each link layer bumps it where frames cross: `CipConnection::transact`
+  (Logix, SLC), `Modbus::tcp_transact` / `rtu_transact` (plus CRC and bad frames), and S7comm-plus `exchange_on`.
+  A timeout is a receive error whose text says `timed out` (`TcpTransport`, the simulator transport and the S7
+  reader say so); Modbus counts its own `LinkError::Timeout`.
+
+`SessionOptions::hex_dump` sets a flag in `Traffic`; the same calls then log each frame at debug level on target
+`ciplink::traffic`, formatting only when that level is enabled. The plain `CipDriver` has no session: its connection
+counts into a `Traffic` nobody reads.
+
+## The driver traits (added later)
+
+`driver.rs`. The handle methods every session driver had copied (open, close, stop, connected, connection_state,
+stats, reset_stats, set_connection_callback, read, read_async, write, write_async, subscribe) and the CIP methods
+`CipDriver`, `LogixDriver` and `SlcDriver` had copied (connection size and socket timeout with their setters,
+generic and raw messages, module identity, `identity_at`, `app_at`, `ports_at`, `browse_port`, `scan_port`) now
+exist once, as default methods of two public traits re-exported at the crate root. `ciplink::prelude::*` imports
+both anonymously (`as _`), so a caller's own `Driver` or `Cip` name (the C ABI's driver enum) does not clash.
+
+```rust
+pub trait Driver {
+    #[doc(hidden)]
+    fn session(&self) -> &dyn SessionCore;  // the driver's Session<P>, protocol type erased
+    fn connected(&self) -> bool;            // each driver's own lock-free flag
+    // default methods: open, close, stop, connection_state, stats, reset_stats, set_connection_callback,
+    // read (= read_async().wait()), read_async, write, write_async, subscribe
+}
+
+mod sealed {
+    pub trait CipHooks {
+        fn with_connection<R: Send + 'static>(&self, f: impl FnOnce(&mut CipConnection) -> Result<R> + Send + 'static) -> Result<R>;
+        fn update_connection<R>(&self, f: impl FnOnce(&mut CipConnection) -> R) -> R;
+    }
+}
+
+pub trait Cip: sealed::CipHooks {
+    fn connection_size(&self) -> u16;            // facts for Logix and SLC, the lock for CipDriver
+    fn socket_timeout(&self) -> Option<Duration>;
+    // default methods: set_connection_size, set_socket_timeout (update_connection); generic_message,
+    // send_connected_raw, send_unconnected_raw, get_module_info, identity_at, app_at, ports_at, browse_port,
+    // scan_port (with_connection)
+}
+```
+
+What each driver implements:
+
+| | `session` | `connected` | `with_connection` (`CipHooks`) | `update_connection` (`CipHooks`) |
+|---|---|---|---|---|
+| `LogixDriver` | its session | `LinkFlags`, or the lock after a panic | queued on the session (`run`) | `Session::update` |
+| `SlcDriver` | its session | the inner `CipDriver`'s flags | queued; locks the inner `CipDriver` | `Session::update`, then the lock |
+| `ModbusDriver` | its session | `opened` flag | | |
+| `S7PlusDriver` | its session | `up` flag | | |
+| `S7Driver` | its session | `opened` flag | | |
+| `OpcUaDriver` | its session (overrides `subscribe`: monitored items) | `up` flag | | |
+| `CipDriver` | | (inherent) | the connection's lock | the connection's lock |
+
+`SessionCore` is a public trait in a private module (the sealed-trait pattern): `Driver` can name it, callers cannot
+name or call it, and `impl<P: Protocol> SessionCore for Session<P>` keeps `Session` and `Protocol` crate-private.
+`Driver` is object safe (`&dyn Driver` works; `tests/driver_trait.rs` in ciplink-sim drives all six that way).
+`Cip` is sealed the same way: its two hooks live in `sealed::CipHooks`, its supertrait, so outside crates can
+neither call `with_connection` / `update_connection` (a raw `&mut CipConnection` behind the session's `LinkFlags`
+and facts) nor implement `Cip`. The hooks are generic, so `Cip` is used through generics only.
+
+What stays inherent: constructors, `list_identity` / `discover` (different path rules per driver, no `self`),
+`CipDriver`'s `open`, `close`, `connected`, `target_connected` and `next_sequence` (it has no session), SLC's
+`target_connected`, and the protocol-specific calls. Modbus keeps its own `socket_timeout(): Duration` (no None),
+S7comm-plus its own `Option` pair (S7 has no `Cip`). What a tag name or an open means per protocol moved from the
+copied method docs to each driver's struct doc.
+
+## Socket timeouts (added later)
+
+CIP and Modbus bound a sent request the same way: the reply has `socket_timeout` in all, from the first read
+after the request was written, however many reads it takes. Modbus had this (`read_full` with a deadline); CIP
+(`TcpTransport`) had a per-read socket timeout, so a reply trickling in, each piece within the timeout, could take
+much longer. It now reads through `transport::DeadlineStream`, a `TcpStream` wrapper: a write (or `start_reply`,
+which `TcpTransport::receive` calls, since a CIP receive need not follow a send) clears the deadline, the next read
+sets it to now + timeout, and every read sets the socket's read timeout to what is left (`TimedOut` once nothing
+is). With None, or a timeout too large to add to now, reads block as before.
+
+S7comm-plus keeps a per-read timeout (`set_read_timeout` on its `TcpStream`): one `read_pdu` reads a whole browse
+reply, which for a large program (466 KB) streams in over several seconds, and the 10 s default was chosen for the
+gap between bytes, not for the whole reply. No hardware run shows how long the largest browse takes, so a
+whole-reply bound could fail `open()` on a big program where it worked before.
+
+Defaults are unchanged (CIP 5 s, S7 10 s, Modbus 1 s); None stays allowed for CIP and S7 only, since changing
+Modbus's `Duration` or the others' `Option` is an API change for no gain. Connect and send timeouts stay per call.
+The simulator's in-memory CIP transport hands over whole frames, so its timeout already was per reply.
 
 ## Out of scope for phase 1
 

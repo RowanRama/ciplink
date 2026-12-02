@@ -1,11 +1,12 @@
 //! The S7comm-plus driver for Python (`ciplink.S7PlusDriver`'s core): Siemens S7-1500 / S7-1200 over TLS.
 
+use ciplink::prelude::*;
 use ciplink::s7plus::{CpuInfo, S7Kind, S7PlusDriver, S7PlusOptions, S7Symbol, S7Tag, S7Type};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::session::{self, PySubscription};
-use crate::{IntoPy, pairs, sync_log_level, tag_results, timeout, write_items, written_results};
+use crate::{IntoPy, sync_log_level, timeout};
 
 fn kind_name(kind: S7Kind) -> &'static str {
     match kind {
@@ -31,6 +32,7 @@ fn tag_dict<'py>(py: Python<'py>, tag: &S7Tag) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("hmi_visible", tag.hmi_visible)?;
     d.set_item("hmi_accessible", tag.hmi_accessible)?;
     d.set_item("hmi_read_only", tag.hmi_read_only)?;
+    d.set_item("description", &tag.description)?;
     Ok(d)
 }
 
@@ -92,7 +94,9 @@ impl Drop for PyS7PlusDriver {
 impl PyS7PlusDriver {
     #[new]
     #[pyo3(signature = (path, socket_timeout=Some(10.0), init_tags=true, tls_fingerprint=None,
-                        reconnect=true, keep_alive=Some(15.0)))]
+                        reconnect=true, keep_alive=Some(15.0), max_queue=None, request_deadline=None,
+                        hex_dump=false))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         path: &str,
         socket_timeout: Option<f64>,
@@ -100,13 +104,20 @@ impl PyS7PlusDriver {
         tls_fingerprint: Option<String>,
         reconnect: bool,
         keep_alive: Option<f64>,
+        max_queue: Option<usize>,
+        request_deadline: Option<f64>,
+        hex_dump: bool,
     ) -> PyResult<Self> {
-        let options = S7PlusOptions {
-            socket_timeout: timeout(socket_timeout)?,
-            init_tags,
-            tls_fingerprint,
-        };
-        let session = session::session_options(reconnect, keep_alive)?;
+        let options = S7PlusOptions::default()
+            .with_socket_timeout(timeout(socket_timeout)?)
+            .with_init_tags(init_tags)
+            .with_tls_fingerprint(tls_fingerprint);
+        let session = session::with_limits(
+            session::session_options(reconnect, keep_alive)?,
+            max_queue,
+            request_deadline,
+            hex_dump,
+        )?;
         Ok(PyS7PlusDriver {
             inner: S7PlusDriver::with_session(path, options, session).py()?,
         })
@@ -129,8 +140,19 @@ impl PyS7PlusDriver {
 
     /// 'closed', 'connected' or 'reconnecting'.
     #[getter]
-    fn connection_state(&self) -> &'static str {
-        session::state_name(self.inner.connection_state())
+    fn connection_state(&self, py: Python<'_>) -> &'static str {
+        session::state_name(py.detach(|| self.inner.connection_state()))
+    }
+
+    /// The connection diagnostics as a dict (see `ciplink.subscription._Session.stats`). Never waits for I/O.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let stats = py.detach(|| self.inner.stats());
+        session::stats_dict(py, &stats)
+    }
+
+    /// Zeroes the counters of `stats` and forgets the last error and reconnect cause.
+    fn reset_stats(&self, py: Python<'_>) {
+        py.detach(|| self.inner.reset_stats());
     }
 
     /// Sets (or with None removes) `callback(event, error, attempt, delay)`, called on connection changes.
@@ -140,14 +162,7 @@ impl PyS7PlusDriver {
     }
 
     fn read<'py>(&self, py: Python<'py>, tags: Vec<String>) -> PyResult<Bound<'py, PyList>> {
-        sync_log_level(py);
-        let results = py
-            .detach(|| {
-                let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-                self.inner.read(&refs)
-            })
-            .py()?;
-        tag_results(py, &results)
+        session::read(py, &self.inner, tags)
     }
 
     fn write<'py>(
@@ -155,41 +170,27 @@ impl PyS7PlusDriver {
         py: Python<'py>,
         items: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let (names, values, objects) = write_items(items)?;
-        sync_log_level(py);
-        let results = py
-            .detach(|| self.inner.write(&pairs(&names, values)))
-            .py()?;
-        written_results(py, &results, &objects)
+        session::write(py, &self.inner, items)
     }
 
-    /// Queues a read; `done(results, error)` is called on the driver's callback thread.
-    fn read_async(&self, py: Python<'_>, tags: Vec<String>, done: Py<PyAny>) {
-        sync_log_level(py);
-        let callback = session::completion(done, None);
-        py.detach(|| {
-            let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-            self.inner.read_async(&refs).on_complete(callback);
-        });
+    /// Queues a read; `done(results, error)` is called on the driver's callback thread. Returns its canceller.
+    fn read_async(
+        &self,
+        py: Python<'_>,
+        tags: Vec<String>,
+        done: Py<PyAny>,
+    ) -> session::PyCanceller {
+        session::read_async(py, &self.inner, tags, done)
     }
 
-    /// Queues a write; `done(results, error)` is called on the driver's callback thread.
+    /// Queues a write; `done(results, error)` is called on the driver's callback thread. Returns its canceller.
     fn write_async(
         &self,
         py: Python<'_>,
         items: &Bound<'_, PyAny>,
         done: Py<PyAny>,
-    ) -> PyResult<()> {
-        let (names, values, objects) = write_items(items)?;
-        let callback =
-            session::completion(done, Some(objects.into_iter().map(Bound::unbind).collect()));
-        sync_log_level(py);
-        py.detach(|| {
-            self.inner
-                .write_async(&pairs(&names, values))
-                .on_complete(callback)
-        });
-        Ok(())
+    ) -> PyResult<session::PyCanceller> {
+        session::write_async(py, &self.inner, items, done)
     }
 
     #[pyo3(signature = (tags, interval=1.0, deadband=None))]
@@ -200,14 +201,7 @@ impl PyS7PlusDriver {
         interval: f64,
         deadband: Option<f64>,
     ) -> PyResult<PySubscription> {
-        let options = session::subscribe_options(interval, deadband)?;
-        let sub = py
-            .detach(|| {
-                let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-                self.inner.subscribe(&refs, options)
-            })
-            .py()?;
-        Ok(PySubscription::new(sub))
+        session::subscribe(py, &self.inner, tags, interval, deadband)
     }
 
     /// Top-level tags (data blocks and PLC tags of I, Q and M) by name; empty before the first browse.
@@ -254,6 +248,12 @@ impl PyS7PlusDriver {
     fn refresh_tags(&self, py: Python<'_>) -> PyResult<bool> {
         sync_log_level(py);
         py.detach(|| self.inner.refresh_tags()).py()
+    }
+
+    /// The number of browses whose result differed (0 before the first browse). No I/O.
+    #[getter]
+    fn tags_version(&self, py: Python<'_>) -> u64 {
+        py.detach(|| self.inner.tags_version())
     }
 
     fn get_plc_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {

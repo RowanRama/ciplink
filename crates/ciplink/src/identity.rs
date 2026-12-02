@@ -5,8 +5,8 @@ use crate::types::Elementary;
 use crate::{Result, Value, status};
 use indexmap::IndexMap;
 
-/// Major and minor revision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Major and minor revision. JSON: `{"major", "minor"}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Revision {
     /// Major revision.
     pub major: u8,
@@ -14,8 +14,9 @@ pub struct Revision {
     pub minor: u8,
 }
 
-/// Identity Object attributes (Get_Attributes_All).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Identity Object attributes (Get_Attributes_All). JSON: an object of these fields, `status` as
+/// `{"$bytes": "<hex>"}` (the same as [`to_value`](Self::to_value)'s).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ModuleIdentity {
     /// Vendor name, `"UNKNOWN"` if not listed.
     pub vendor: String,
@@ -26,6 +27,7 @@ pub struct ModuleIdentity {
     /// Firmware revision.
     pub revision: Revision,
     /// Raw status word (attribute 5).
+    #[serde(serialize_with = "crate::json::bytes")]
     pub status: [u8; 2],
     /// Serial number as 8 hex digits.
     pub serial: String,
@@ -95,14 +97,16 @@ impl ModuleIdentity {
     }
 }
 
-/// A ListIdentity reply item.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A ListIdentity reply item. JSON: `{"encap_protocol_version", "ip_address", <the identity fields>, "state"}`
+/// (the same as [`to_value`](Self::to_value)'s).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ListIdentity {
     /// Encapsulation protocol version.
     pub encap_protocol_version: u16,
     /// IP address the device reports.
     pub ip_address: String,
     /// Identity attributes.
+    #[serde(flatten)]
     pub identity: ModuleIdentity,
     /// Device state.
     pub state: u8,

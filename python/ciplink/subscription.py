@@ -22,16 +22,18 @@ import asyncio
 import functools
 import weakref
 from collections import namedtuple
-from typing import Callable, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .tag import Tag
 
-ConnectionEvent = namedtuple("ConnectionEvent", "event error attempt delay")
+ConnectionEvent = namedtuple("ConnectionEvent", "event error attempt delay comm", defaults=(None,))
 ConnectionEvent.__doc__ = """\
 A change of a driver's connection, passed to the callback of :meth:`~ciplink.LogixDriver.on_connection`.
 
 ``event`` is ``'connected'`` (opened, or reconnected), ``'disconnected'`` (``error``: why, as text) or
-``'reconnecting'`` (``attempt`` from 1, due after ``delay`` seconds).
+``'reconnecting'`` (``attempt`` from 1, due after ``delay`` seconds; ``error``: why the link is down, the loss for
+attempt 1 and the previous attempt's failure after that).  ``comm`` is the kind of that failure when the driver
+knows it (e.g. ``'lost'``, ``'refused'``; see :attr:`~ciplink.exceptions.CommError.comm_kind`), else ``None``.
 """
 
 
@@ -60,7 +62,8 @@ class Subscription:
 
     Use one way of receiving: iterate it (``for tags in sub``, blocking, the GIL released), iterate it from asyncio
     (``async for tags in sub``), or give ``callback=`` to ``subscribe``, called on the driver's callback thread.
-    Changes waiting to be received are merged per tag, so a slow consumer gets the latest value of each.
+    Changes waiting to be received are merged per tag, so a slow consumer gets the latest value of each;
+    :attr:`dropped` counts the older changes the last delivery replaced.
 
     Close it (or use it as a context manager) to unsubscribe; closing the driver closes it too.
     """
@@ -75,6 +78,12 @@ class Subscription:
     def tags(self) -> List[str]:
         """the subscribed tags, in order"""
         return self._core.tags
+
+    @property
+    def dropped(self) -> int:
+        """how many changes the last delivery replaced: a tag changed again before its change was received, so the
+        delivery has only its latest value (0 when the consumer keeps up)"""
+        return self._core.dropped
 
     @property
     def closed(self) -> bool:
@@ -146,8 +155,12 @@ class _Session:
     async def _await_core(self, method, arg):
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
-        method(arg, functools.partial(_settle_threadsafe, loop, fut))
-        return await fut
+        canceller = method(arg, functools.partial(_settle_threadsafe, loop, fut))
+        try:
+            return await fut
+        except asyncio.CancelledError:
+            canceller.cancel()  # takes the request back if it is still queued; one already sent finishes
+            raise
 
     def _close_subscriptions(self):
         for sub in list(self._subscriptions):
@@ -183,3 +196,26 @@ class _Session:
     def connection_state(self) -> str:
         """``'closed'``, ``'connected'`` or ``'reconnecting'`` (lost, reconnecting in the background)"""
         return self._core.connection_state
+
+    def stats(self) -> Dict[str, Any]:
+        """
+        The connection diagnostics, as a dict; never waits for I/O.  Times are in seconds, None when there is
+        nothing to report yet.
+
+        ``state`` and ``state_seconds`` (time in that state); ``requests`` and ``replies`` (frames sent and
+        received, the driver's own session and keep-alive frames included); ``errors`` (requests that failed as a
+        whole, not per-tag errors; a Modbus request that failed on the wire comes back as per-tag errors and shows
+        in ``timeouts``, ``crc_errors`` and ``bad_frames`` instead); ``timeouts`` (frames without a reply within the
+        socket timeout); ``rejected`` (requests failed without being sent: queue full, past their deadline, made
+        while reconnecting or closing, or made on the session thread); ``reconnects``
+        (background reconnects that succeeded) and ``last_reconnect_cause`` (why the link was last lost);
+        ``last_error`` and ``last_error_time`` (seconds since 1970 UTC, as :func:`time.time`); ``rtt_last``,
+        ``rtt_avg``, ``rtt_max`` (round trip of a request frame); ``queue_depth`` and ``oldest_queued`` (how long the
+        oldest queued request has waited); ``bytes_sent``, ``bytes_received``; Modbus ``crc_errors`` and
+        ``bad_frames``.  See the Diagnostics page of the documentation.
+        """
+        return self._core.stats()
+
+    def reset_stats(self) -> None:
+        """zeroes the counters of :meth:`stats` and forgets the last error and reconnect cause"""
+        self._core.reset_stats()

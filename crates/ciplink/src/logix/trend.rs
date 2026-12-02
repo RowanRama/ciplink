@@ -8,29 +8,27 @@
 //! 64-bit types cannot be trended this way.
 //! The controller deletes the trend of a connection that closes, so a trend never outlives its driver.
 
+use crate::CommKind;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::cip::{CipConnection, CipOptions, GenericMessage};
+use crate::codes::class;
+use crate::codes::general_status::INSUFFICIENT_PACKETS;
+use crate::codes::service::{CREATE, DELETE, SET_ATTRIBUTE_LIST, START, STOP};
 use crate::epath::{LogicalValue, tag_request_path};
 use crate::logix::driver::LogixDriver;
 use crate::logix::types::TypeRef;
-use crate::packets::INSUFFICIENT_PACKETS;
 use crate::reader::Reader;
 use crate::types::Elementary;
 use crate::{Error, Result, Value};
 
-const CLASS: i64 = 0xB2;
-const CREATE: u8 = 0x08;
-const SET_ATTRIBUTES: u8 = 0x04;
+/// Trend object services.
 const ADD_DRIVER: u8 = 0x4E;
-const START: u8 = 0x06;
 const UPLOAD: u8 = 0x4C;
-const STOP: u8 = 0x07;
 const REMOVE_DRIVER: u8 = 0x4F;
-const DELETE: u8 = 0x09;
 /// The one driver (pen group) of a trend.
 const DRIVER_ID: u16 = 1;
 /// The controller clock of the samples counts 128 µs ticks.
@@ -40,14 +38,17 @@ const CONNECTION_SIZE: u16 = 4000;
 /// The longest the driver waits between uploads.
 const MAX_POLL: Duration = Duration::from_millis(50);
 
-/// Options of a [`Trend`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Options of a [`Trend`]. JSON: an object of these fields, durations in seconds, missing ones default.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct TrendOptions {
     /// Sample period, in whole microseconds; controllers accept 1 ms or more. Default 10 ms.
+    #[serde(with = "crate::json::secs")]
     pub period: Duration,
     /// Samples kept until [`Trend::read`]; when full the oldest are dropped. Default 4096.
     pub capacity: usize,
     /// Stop sampling after this long; None runs until [`Trend::close`]. Default None.
+    #[serde(with = "crate::json::opt_secs")]
     pub duration: Option<Duration>,
 }
 
@@ -248,7 +249,7 @@ impl Ticks {
 /// Decodes the samples of an upload reply.
 fn decode(data: &[u8], pens: &[Pen], start_us: u64, ticks: &mut Ticks) -> Result<Vec<TrendSample>> {
     let size = record_size(pens.len());
-    if data.len() % size != 0 {
+    if !data.len().is_multiple_of(size) {
         return Err(Error::data(format!(
             "Trend upload of {} bytes is not a whole number of {size} byte samples",
             data.len()
@@ -303,11 +304,11 @@ impl Session {
     fn send(&mut self, service: u8, instance: u32, data: &[u8]) -> Result<(Vec<u8>, bool)> {
         // a lost connection is not reopened: a new one cannot address this connection's trend
         if instance != 0 && !self.conn.target_connected() {
-            return Err(Error::comm("Trend connection was lost"));
+            return Err(Error::comm(CommKind::Lost, "Trend connection was lost"));
         }
         let reply = self.conn.generic_message(&GenericMessage {
             service,
-            class_code: LogicalValue::Int(CLASS),
+            class_code: LogicalValue::Int(class::TREND.into()),
             instance: LogicalValue::Int(instance.into()),
             request_data: data.to_vec(),
             name: "trend".into(),
@@ -326,14 +327,21 @@ impl Session {
     /// Opens the connection and creates, configures and starts the trend.
     fn start(&mut self, period_us: u32) -> Result<()> {
         if !self.conn.open()? {
-            return Err(Error::comm("Failed to open the trend connection"));
+            return Err(Error::comm(
+                CommKind::Connect,
+                "Failed to open the trend connection",
+            ));
         }
         let (created, _) = self.send(CREATE, 0, &create_request())?;
         self.instance = Reader::new(&created).u32().unwrap_or(0);
         if self.instance == 0 {
             return Err(Error::response("Create Trend replied without an instance"));
         }
-        self.send(SET_ATTRIBUTES, self.instance, &period_request(period_us))?;
+        self.send(
+            SET_ATTRIBUTE_LIST,
+            self.instance,
+            &period_request(period_us),
+        )?;
         // marked before sending: a lost reply still removes the driver
         self.added = true;
         self.send(ADD_DRIVER, self.instance, &add_driver_request(&self.pens)?)?;
@@ -470,10 +478,9 @@ impl Trend {
         if let Some(worker) = worker {
             // the worker catches nothing that can panic; a panic is reported as an error below
             if worker.join().is_err() {
-                self.shared
-                    .lock()
-                    .error
-                    .get_or_insert_with(|| Error::comm("Trend worker panicked"));
+                self.shared.lock().error.get_or_insert_with(|| {
+                    Error::comm(CommKind::Internal, "Trend worker panicked")
+                });
             }
         }
         self.error().map_or(Ok(()), Err)
@@ -610,7 +617,12 @@ impl LogixDriver {
             std::thread::Builder::new()
                 .name("ciplink-trend".into())
                 .spawn(move || run(session, shared, capacity, poll, deadline))
-                .map_err(|e| Error::comm(format!("Failed to start the trend worker: {e}")))?
+                .map_err(|e| {
+                    Error::comm(
+                        CommKind::Internal,
+                        format!("Failed to start the trend worker: {e}"),
+                    )
+                })?
         };
         Ok(Trend {
             shared,

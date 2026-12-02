@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ciplink::cip::TagResult;
+use ciplink::session::SessionStats;
 use ciplink::{ErrorKind, TagError, Value};
 use futures_util::{SinkExt, StreamExt};
 use indexmap::IndexMap;
@@ -20,6 +21,7 @@ use crate::config::{Config, PlcConfig, load_config};
 use crate::planner::{Key, dig};
 use crate::plc::{Aoi, Catalog, Factory, Kind, Node, Plc, TypeDef};
 use crate::server::ServerHandle;
+use crate::tagpath;
 
 // ------------------------------------------------------------------------------------------------ structure
 
@@ -32,6 +34,8 @@ pub fn atomic(type_name: &str, dims: &[u64]) -> Node {
         member: false,
         instance_id: None,
         structure_size: None,
+        bool_words: true,
+        lower: Vec::new(),
     }
 }
 
@@ -272,6 +276,8 @@ pub struct FakeState {
     pub desc_calls: Vec<Vec<String>>,
     /// A descriptions call with this name fails like a lost reply.
     pub desc_fail: Option<String>,
+    /// The driver's connection diagnostics (None: a driver without a session).
+    pub session: Option<SessionStats>,
 }
 
 impl Default for FakeState {
@@ -295,6 +301,7 @@ impl Default for FakeState {
             descriptions: HashMap::new(),
             desc_calls: Vec::new(),
             desc_fail: None,
+            session: None,
         }
     }
 }
@@ -325,13 +332,8 @@ impl FakeState {
         if let Some(v) = self.values.get(name) {
             return Some(v.clone());
         }
-        let (prefix, rest) = if name.to_lowercase().starts_with("program:") {
-            let (p, r) = name.split_once('.')?;
-            (format!("{p}."), r)
-        } else {
-            (String::new(), name)
-        };
-        let parts = path_parts(rest);
+        let (prefix, rest) = tagpath::program_split(name);
+        let parts = tagpath::parts(rest);
         let base = format!("{prefix}{}", parts.first()?);
         let mut value = self
             .values
@@ -384,50 +386,21 @@ impl FakeState {
         result
     }
 
-    fn catalog(&self) -> Catalog {
+    /// The controller structure the fake serves.
+    pub fn catalog(&self) -> Catalog {
         Catalog::new(json!(self.version), self.tags.clone(), self.types.clone())
     }
 }
 
-/// `[^.\[\]]+|\[\d+\]` tokens of a path.
-fn path_parts(rest: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < rest.len() {
-        let c = rest.as_bytes()[i];
-        if c == b'[' {
-            match rest[i..].find(']') {
-                Some(close) => {
-                    out.push(&rest[i..=i + close]);
-                    i += close + 1;
-                }
-                None => i += 1,
-            }
-        } else if c == b'.' || c == b']' {
-            i += 1;
-        } else {
-            let end = rest[i..]
-                .find(['.', '[', ']'])
-                .map_or(rest.len(), |e| i + e);
-            out.push(&rest[i..end]);
-            i = end;
-        }
-    }
-    out
-}
-
 /// `X[start]{count}` or `X{count}` as (X, start, count).
 fn range(tag: &str) -> Option<(&str, usize, usize)> {
-    let body = tag.strip_suffix('}')?;
-    let open = body.rfind('{')?;
-    let count = body[open + 1..].parse().ok()?;
-    let base = &body[..open];
-    if let Some(inner) = base.strip_suffix(']') {
-        if let Some(b) = inner.rfind('[') {
-            if let Ok(start) = inner[b + 1..].parse() {
-                return Some((&base[..b], start, count));
-            }
-        }
+    let (base, count) = tagpath::split_count(tag)?;
+    let (segments, _) = tagpath::segments(base);
+    if let Some(last) = segments.last()
+        && let Some(index) = last.index()
+        && let [start] = index[..]
+    {
+        return Some((&base[..base.len() - last.text.len()], start, count));
     }
     Some((base, 0, count))
 }
@@ -529,6 +502,10 @@ impl Plc for FakePlc {
         self.0.lock().describes
     }
 
+    fn session_stats(&self) -> Option<SessionStats> {
+        self.0.lock().session.clone()
+    }
+
     fn descriptions(&mut self, tags: &[&str]) -> Result<Vec<Option<String>>, String> {
         let mut s = self.0.lock();
         s.desc_calls
@@ -613,6 +590,8 @@ secret = "view"
 [token.hmi1]
 secret = "s3cret"
 write = ["{first}/Speed*", "{first}/Program:Main.Door*"]
+
+{tail}
 "#;
 
 /// conftest.py's `make` fixture options.
@@ -625,6 +604,10 @@ pub struct Make<'a> {
     pub extra: &'a str,
     /// Lines of `[server]`.
     pub server: &'a str,
+    /// Tables after the tokens (`[mqtt]`).
+    pub tail: &'a str,
+    /// The real drivers, with this path for the first PLC (a simulator), instead of fakes.
+    pub real: Option<&'a str>,
 }
 
 impl Default for Make<'_> {
@@ -634,6 +617,8 @@ impl Default for Make<'_> {
             mock: false,
             extra: "",
             server: "grace_s = 0",
+            tail: "",
+            real: None,
         }
     }
 }
@@ -666,12 +651,19 @@ impl Make<'_> {
             .names
             .iter()
             .enumerate()
-            .map(|(i, n)| format!("[plc.{n}]\npath = \"192.0.2.{}\"\n{}", i + 1, self.extra))
+            .map(|(i, n)| {
+                let path = match (i, self.real) {
+                    (0, Some(path)) => path.to_owned(),
+                    _ => format!("192.0.2.{}", i + 1),
+                };
+                format!("[plc.{n}]\npath = \"{path}\"\n{}", self.extra)
+            })
             .collect();
         let text = CONFIG
             .replace("{server}", self.server)
             .replace("{plcs}", &plcs.join("\n"))
-            .replace("{first}", self.names[0]);
+            .replace("{first}", self.names[0])
+            .replace("{tail}", self.tail);
         let path = dir.path().join("tagserver.toml");
         std::fs::write(&path, text).unwrap();
         let config = load_config(&path).unwrap();
@@ -681,7 +673,9 @@ impl Make<'_> {
             .map(|n| ((*n).to_owned(), Fake::default()))
             .collect();
         setup(&fakes);
-        let factory = if self.mock {
+        let factory = if self.real.is_some() {
+            crate::factory(false)
+        } else if self.mock {
             crate::mock::factory().0
         } else {
             Fake::factory(&fakes)
@@ -749,6 +743,21 @@ pub async fn http(
     path: &str,
     headers: &[(&str, &str)],
 ) -> (u16, HashMap<String, String>, Json) {
+    let (status, headers, body) = http_text(addr, method, path, headers).await;
+    (
+        status,
+        headers,
+        serde_json::from_str(&body).unwrap_or(Json::Null),
+    )
+}
+
+/// (status, lowercase headers, body) of an HTTP request.
+pub async fn http_text(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (u16, HashMap<String, String>, String) {
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     for (k, v) in headers {
@@ -773,11 +782,7 @@ pub async fn http(
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_owned()))
         .collect();
-    (
-        status,
-        headers,
-        serde_json::from_str(body).unwrap_or(Json::Null),
-    )
+    (status, headers, body.to_owned())
 }
 
 type Stream =
@@ -802,6 +807,40 @@ impl Ws {
             .await
             .unwrap();
         Ws(stream)
+    }
+
+    /// Connects to `/ws`, or the HTTP status the server refused it with.
+    pub async fn try_connect(addr: SocketAddr) -> Result<Ws, u16> {
+        use tokio_tungstenite::tungstenite::Error;
+        match tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await {
+            Ok((stream, _)) => Ok(Ws(stream)),
+            Err(Error::Http(response)) => Err(response.status().as_u16()),
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    /// Sends a text message; false if the connection is gone.
+    pub async fn try_send_text(&mut self, text: &str) -> bool {
+        self.0
+            .send(tokio_tungstenite::tungstenite::Message::text(text))
+            .await
+            .is_ok()
+    }
+
+    /// Reads (answering pings) until `n` pings came in; the other messages are dropped.
+    pub async fn pings(&mut self, n: usize) {
+        use tokio_tungstenite::tungstenite::Message;
+        let mut seen = 0;
+        while seen < n {
+            let next = tokio::time::timeout(Duration::from_secs(5), self.0.next())
+                .await
+                .expect("no message in 5 s");
+            match next {
+                Some(Ok(Message::Ping(_))) => seen += 1,
+                Some(Ok(_)) => {}
+                other => panic!("closed: {other:?}"),
+            }
+        }
     }
 
     /// Sends a JSON message.

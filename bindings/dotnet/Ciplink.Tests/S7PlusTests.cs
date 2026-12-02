@@ -142,6 +142,9 @@ public sealed class S7PlusTests
         using S7PlusDriver plc = OpenPlc();
         JsonObject tags = plc.Tags();
         Assert.Equal("data_block", (string)tags["Line1"]!["kind"]!);
+        Assert.Equal("Main line", (string)tags["Line1"]!["description"]!);
+        Assert.Null(tags["StartButton"]!["description"]);
+        Assert.True(plc.DataTypes().ContainsKey("Recipe"));
         Assert.Equal("BOOL", (string)tags["StartButton"]!["type"]!);
         Assert.NotEmpty(plc.DataTypes());
         Assert.Contains(plc.TagList(), s => (string)s!["name"]! == "Line1.Conveyor.Speed");
@@ -153,7 +156,9 @@ public sealed class S7PlusTests
         JsonObject cpu = plc.GetPlcInfo();
         Assert.Equal("PLC_Line1", (string)cpu["name"]!);
         Assert.Equal(100, (int)cpu["max_read"]!);
+        Assert.Equal(1UL, plc.TagsVersion);
         Assert.False(plc.RefreshTags());
+        Assert.Equal(1UL, plc.TagsVersion);
         Assert.Equal(TimeSpan.FromSeconds(10), plc.SocketTimeout);
 
         Assert.Equal(CiplinkStatus.Unsupported, Assert.Throws<CiplinkException>(() => plc.GetIdentity()).Status);

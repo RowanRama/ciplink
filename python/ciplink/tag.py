@@ -47,17 +47,20 @@ class ErrorKind(str, Enum):
 
 class TagError(str):
     """
-    A :attr:`Tag.error` message that also carries its ``kind`` (:class:`ErrorKind`), and the CIP general
-    ``status`` and first extended status word ``ext`` of a controller error (else ``None``)
+    A :attr:`Tag.error` message that also carries its ``kind`` (:class:`ErrorKind`), the CIP general
+    ``status`` and first extended status word ``ext`` of a controller error (else ``None``), and the
+    ``comm`` kind of a ``comm`` error when the driver knows it (e.g. ``"timeout"``, else ``None``; see
+    :attr:`~ciplink.exceptions.CommError.comm_kind`)
     """
 
-    def __new__(cls, message: str, kind: ErrorKind, status: Optional[int] = None, ext: Optional[int] = None):
+    def __new__(cls, message: str, kind: ErrorKind, status: Optional[int] = None, ext: Optional[int] = None,
+                comm: Optional[str] = None):
         self = super().__new__(cls, message)
-        self.kind, self.status, self.ext = ErrorKind(kind), status, ext
+        self.kind, self.status, self.ext, self.comm = ErrorKind(kind), status, ext, comm
         return self
 
     def __reduce__(self):
-        return self.__class__, (str(self), self.kind, self.status, self.ext)
+        return self.__class__, (str(self), self.kind, self.status, self.ext, self.comm)
 
 
 class Tag(NamedTuple):

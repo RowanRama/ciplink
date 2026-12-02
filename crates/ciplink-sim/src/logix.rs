@@ -4,8 +4,12 @@ use crate::cip::{Faults, reply};
 use crate::config::{ConfigError, LogixConfig, TagConfig, TypeConfig};
 use crate::identity::Identity;
 use crate::metadata::{self, Selector};
-use crate::model::{Atomic, BASE_TAG_BIT, StructKind, Tag, Ty, Types};
+use crate::model::{Atomic, StructKind, Tag, Ty, Types};
 use crate::path::{Seg, attribute, class_instance, parse_path, parse_request};
+use ciplink::codes::extended_status::{BEYOND_END_OF_OBJECT, PRIVILEGE_FAILURE, TYPE_MISMATCH};
+use ciplink::codes::general_status::{GENERAL_ERROR, PRIVILEGE_VIOLATION};
+use ciplink::logix::descriptions::DEFAULT_LANGUAGE;
+use ciplink::logix::types::BASE_TAG_BIT;
 use ciplink::reader::Reader;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,15 +29,15 @@ fn ext(general: u8, extended: u16) -> Status {
 
 /// Permission denied, as a controller answers the read of an AOI with local tags.
 fn denied() -> Status {
-    ext(0x0F, 0x2100)
+    ext(PRIVILEGE_VIOLATION, PRIVILEGE_FAILURE)
 }
 
 fn beyond_end() -> Status {
-    ext(0xFF, 0x2105)
+    ext(GENERAL_ERROR, BEYOND_END_OF_OBJECT)
 }
 
 fn type_mismatch() -> Status {
-    ext(0xFF, 0x2107)
+    ext(GENERAL_ERROR, TYPE_MISMATCH)
 }
 
 /// A symbol of a symbol list that is not a tag: a program, routine, task or system symbol.
@@ -1130,7 +1134,7 @@ impl Logix {
     /// the member ID as owner.
     fn description_index(&self, language: u16) -> Vec<u8> {
         let mut out = Vec::new();
-        if language != metadata::LANGUAGE {
+        if language != DEFAULT_LANGUAGE {
             return out;
         }
         for def in &self.types.defs {
@@ -1180,7 +1184,7 @@ impl Logix {
             .descriptions
             .iter()
             .find(|(p, _)| p.eq_ignore_ascii_case(&key))
-            .filter(|_| language == metadata::LANGUAGE)
+            .filter(|_| language == DEFAULT_LANGUAGE)
             .map(|(_, text)| metadata::record(class, instance, owner, path, language, text))
             .unwrap_or_default())
     }

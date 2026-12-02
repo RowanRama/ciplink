@@ -24,6 +24,8 @@ public enum CiplinkStatus
     Panic = 7,
     /// <summary>A wait for a request timed out; the request carries on.</summary>
     Timeout = 8,
+    /// <summary>The request was cancelled while it was queued, and never sent.</summary>
+    Cancelled = 9,
 }
 
 /// <summary>A whole call failed. Per-tag failures are reported in <see cref="Tag.Error"/> instead.</summary>
@@ -52,6 +54,10 @@ public sealed class CiplinkException : Exception
 /// </param>
 /// <param name="Status">The CIP general status of the failure, when there is one.</param>
 /// <param name="ExtendedStatus">The CIP extended status of the failure, when there is one.</param>
+/// <param name="CommKind">
+/// The kind of a communication failure (<paramref name="ErrorKind"/> comm) when it is known: connect, refused, dns,
+/// timeout, lost, not_connected, reconnecting, closed, tls, protocol, queue_full, deadline, cancelled, internal or other.
+/// </param>
 public sealed record Tag(
     string Name,
     object? Value,
@@ -59,7 +65,8 @@ public sealed record Tag(
     string? Error,
     string? ErrorKind,
     int? Status = null,
-    int? ExtendedStatus = null)
+    int? ExtendedStatus = null,
+    string? CommKind = null)
 {
     /// <summary>True when the tag succeeded.</summary>
     public bool IsOk => Error is null;
@@ -89,6 +96,25 @@ public class DriverOptions
     /// <summary>Send a small keep-alive request after this long without traffic; null never sends one. Default 30 s.</summary>
     public TimeSpan? KeepAlive { get; init; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// Most requests that may wait in the driver's queue: one more fails at once with a <see cref="CiplinkStatus.Comm"/>
+    /// error "request queue full: N requests waiting". Null (the default) has no limit.
+    /// </summary>
+    public int? MaxQueue { get; init; }
+
+    /// <summary>
+    /// Longest a request may wait in the driver's queue: one taken later fails with a <see cref="CiplinkStatus.Comm"/>
+    /// error without being sent. Null (the default) has no limit.
+    /// </summary>
+    public TimeSpan? RequestDeadline { get; init; }
+
+    /// <summary>
+    /// Log every request and reply frame as hex at debug level, naming the endpoint. The native library logs through
+    /// the Rust <c>log</c> facade, which has no logger in a .NET process, so this only matters when the library is
+    /// built into a program that installs one. Default false.
+    /// </summary>
+    public bool HexDump { get; init; }
+
     internal virtual void AddTo(IDictionary<string, object?> json)
     {
         json["socket_timeout"] = SocketTimeout == System.Threading.Timeout.InfiniteTimeSpan ? null : SocketTimeout.TotalSeconds;
@@ -100,6 +126,9 @@ public class DriverOptions
         json["reconnect_min"] = ReconnectMin.TotalSeconds;
         json["reconnect_max"] = ReconnectMax.TotalSeconds;
         json["keep_alive"] = KeepAlive?.TotalSeconds;
+        json["max_queue"] = MaxQueue;
+        json["request_deadline"] = RequestDeadline?.TotalSeconds;
+        json["hex_dump"] = HexDump;
     }
 
     internal string ToJson()

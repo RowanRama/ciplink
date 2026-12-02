@@ -4,23 +4,28 @@
 //! handle can be shared between threads, one request/reply at a time. The Logix and SLC drivers build on the
 //! connection, holding its lock across multi-step operations.
 
+use crate::CommKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::browse::{Node, PortInfo};
+use crate::codes::{class, general_status, service};
 use crate::epath::{LogicalValue, Segment, encode_epath, parse_cip_route, parse_connection_path};
 use crate::identity::{ListIdentity, ModuleIdentity};
 use crate::packets::{self, Encap, ForwardOpen, Reply, ReplyKind};
 use crate::reader::Reader;
+use crate::session::Traffic;
 use crate::transport::{Connector, Transport, tcp_connector};
 use crate::{Error, ErrorKind, Result, TagError, Value};
 
 const DEFAULT_PORT: u16 = 44818;
 const CONTEXT: [u8; 8] = *b"_pycomm_";
 const PROTOCOL_VERSION: u16 = 1;
-const VENDOR_ID: [u8; 2] = [0x09, 0x10];
+/// The originator vendor ID of connections (Rockwell's 0x1009, as pycomm3 sends it).
+pub(crate) const VENDOR_ID: [u8; 2] = [0x09, 0x10];
+/// The originator serial number of connections until a Forward Open picks a random one.
+pub(crate) const DEFAULT_VSN: [u8; 4] = [0x09, 0x10, 0x19, 0x71];
 const NO_SESSION: &str = "A session must be registered before a Forward Open (call open() again after a connection error)";
 /// Python's `with_forward_open` reports the decorated function, a lambda for generic messages.
 const GENERIC_CALLER: &str = "<lambda>";
@@ -30,10 +35,12 @@ const GENERIC_CALLER: &str = "<lambda>";
 const KEEP_ALIVE_REQUEST: [u8; 8] = [0x0E, 0x03, 0x20, 0x01, 0x24, 0x01, 0x30, 0x01];
 const DISCOVER_LIMIT: Duration = Duration::from_secs(10);
 
-/// Connection options.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Connection options. JSON: an object of these fields, durations in seconds, missing ones default.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct CipOptions {
     /// Timeout of connecting, sends and receives; None blocks forever. Default 5 s.
+    #[serde(with = "crate::json::opt_secs")]
     pub socket_timeout: Option<Duration>,
     /// Maximum connected message size, 1 to 65535; above 511 uses a Large Forward Open. Default 4000.
     pub connection_size: u16,
@@ -103,14 +110,16 @@ impl Default for GenericMessage {
     }
 }
 
-/// The result of reading or writing one tag, or of a generic message (the Python `Tag`).
-#[derive(Clone, Debug, PartialEq)]
+/// The result of reading or writing one tag, or of a generic message (the Python `Tag`). JSON: `{"tag", "value",
+/// "type", "error"}`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TagResult {
     /// Tag name, or the name of a generic message.
     pub tag: String,
     /// Value read or written, None on error.
     pub value: Option<Value>,
-    /// Data type name.
+    /// Data type name (JSON `type`).
+    #[serde(rename = "type")]
     pub data_type: Option<String>,
     /// Error, None on success.
     pub error: Option<TagError>,
@@ -199,6 +208,8 @@ pub struct CipConnection {
     socket_timeout: Option<Duration>,
     csn: [u8; 2],
     vsn: [u8; 4],
+    /// The wire counters of the session the connection runs on.
+    traffic: Arc<Traffic>,
 }
 
 fn check_connection_size(size: u16) -> Result<()> {
@@ -221,7 +232,8 @@ fn check_socket_timeout(timeout: Option<Duration>) -> Result<()> {
 
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut out = [0u8; N];
-    getrandom::fill(&mut out).map_err(|_| Error::comm("failed to generate a connection ID"))?;
+    getrandom::fill(&mut out)
+        .map_err(|_| Error::comm(CommKind::Internal, "failed to generate a connection ID"))?;
     Ok(out)
 }
 
@@ -252,8 +264,14 @@ impl CipConnection {
             extended_forward_open: options.connection_size > 511,
             socket_timeout: options.socket_timeout,
             csn: [0x27, 0x04],
-            vsn: [0x09, 0x10, 0x19, 0x71],
+            vsn: DEFAULT_VSN,
+            traffic: Arc::default(),
         })
+    }
+
+    /// Counts this connection's frames in `traffic` (a session's).
+    pub(crate) fn set_traffic(&mut self, traffic: Arc<Traffic>) {
+        self.traffic = traffic;
     }
 
     /// A connector opening transports like this connection's (for another connection to the same device).
@@ -372,8 +390,18 @@ impl CipConnection {
     }
 
     /// Opens the transport and registers a session; Ok(false) if the target refused the session. A
-    /// CommError if the connection could not be made. Does nothing if a session is registered.
+    /// CommError `failed to open a connection` (the reference driver's message; the cause is logged) if the
+    /// connection could not be made. Does nothing if a session is registered.
     pub fn open(&mut self) -> Result<bool> {
+        self.open_with_cause().map_err(|e| {
+            let kind = e.comm_kind().unwrap_or(CommKind::Connect);
+            Error::comm(kind, "failed to open a connection")
+        })
+    }
+
+    /// [`open`](Self::open), failing with the cause instead (e.g. `Failed to open socket to host:port: <the OS
+    /// error>`): what a background reconnect reports.
+    pub fn open_with_cause(&mut self) -> Result<bool> {
         if self.link.opened() {
             return Ok(true);
         }
@@ -385,9 +413,13 @@ impl CipConnection {
                 Ok(false)
             }
             Err(err) => {
-                log::debug!("open failed: {err}");
+                log::warn!(
+                    "Failed to open a connection to {}:{}: {err}",
+                    self.host,
+                    self.port
+                );
                 self.drop_connection();
-                Err(Error::comm("failed to open a connection"))
+                Err(err)
             }
         }
     }
@@ -429,27 +461,31 @@ impl CipConnection {
     }
 
     /// Closes the CIP connection and the session and drops the transport. Every step is tried; their
-    /// errors are joined into one CommError.
+    /// errors are joined into one CommError (of the first error's kind).
     pub fn close(&mut self) -> Result<()> {
         let mut errors = Vec::new();
-        if self.link.target() {
-            if let Err(err) = self.forward_close() {
-                log::error!("Error closing connection with device: {err}");
-                errors.push(err.to_string());
-            }
+        let mut kind = None;
+        if self.link.target()
+            && let Err(err) = self.forward_close()
+        {
+            log::error!("Error closing connection with device: {err}");
+            kind = kind.or(err.comm_kind());
+            errors.push(err.to_string());
         }
         // read after the Forward Close: a transport error there has already dropped the session
-        if self.session != 0 {
-            if let Err(err) = self.unregister_session() {
-                log::error!("Error closing connection with device: {err}");
-                errors.push(err.to_string());
-            }
+        if self.session != 0
+            && let Err(err) = self.unregister_session()
+        {
+            log::error!("Error closing connection with device: {err}");
+            kind = kind.or(err.comm_kind());
+            errors.push(err.to_string());
         }
         self.drop_connection();
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(Error::comm(errors.join(" - ")))
+            let kind = kind.unwrap_or(CommKind::Other);
+            Err(Error::comm(kind, errors.join(" - ")))
         }
     }
 
@@ -510,7 +546,7 @@ impl CipConnection {
             return Ok(true);
         }
         if self.session == 0 {
-            return Err(Error::comm(NO_SESSION));
+            return Err(Error::comm(CommKind::NotConnected, NO_SESSION));
         }
         // a fresh triad per attempt: a retry must not look like the rejected connection
         let cid = random::<4>()?;
@@ -526,14 +562,24 @@ impl CipConnection {
         };
         let data = packets::forward_open_data(&params, &self.cip_path)?;
         let service = if self.extended_forward_open {
-            packets::LARGE_FORWARD_OPEN
+            service::LARGE_FORWARD_OPEN
         } else {
-            packets::FORWARD_OPEN
+            service::FORWARD_OPEN
         };
         let reply = self.generic_message(&connection_manager(service, data, "forward_open"))?;
         if reply.is_ok() {
             let data = reply.data().unwrap_or_default();
-            self.target_cid = Some(data[..data.len().min(4)].to_vec());
+            let Some(cid) = data.get(..4) else {
+                log::error!(
+                    "forward_open failed - the reply has {} data bytes, too short for the target connection ID",
+                    data.len()
+                );
+                return Err(Error::response(format!(
+                    "Forward Open reply too short: {} data bytes, the target connection ID needs 4",
+                    data.len()
+                )));
+            };
+            self.target_cid = Some(cid.to_vec());
             self.link.set_target(true);
             log::info!(
                 "{}Forward Open succeeded. Target CID={:02x?}",
@@ -553,11 +599,11 @@ impl CipConnection {
     /// Forward Close of the CIP connection; Ok(false) if the target rejected it.
     pub fn forward_close(&mut self) -> Result<bool> {
         if self.session == 0 {
-            return Err(Error::comm(NO_SESSION));
+            return Err(Error::comm(CommKind::NotConnected, NO_SESSION));
         }
         let data = packets::forward_close_data(&self.csn, &VENDOR_ID, &self.vsn, &self.cip_path)?;
         let reply = self.generic_message(&connection_manager(
-            packets::FORWARD_CLOSE,
+            service::FORWARD_CLOSE,
             data,
             "forward_close",
         ))?;
@@ -575,13 +621,19 @@ impl CipConnection {
     pub fn transact(&mut self, frame: &[u8], expect_reply: bool) -> Result<Option<Vec<u8>>> {
         let Some(transport) = self.transport.as_mut() else {
             self.drop_connection();
-            return Err(Error::comm("failed to send message"));
+            return Err(Error::comm(
+                CommKind::NotConnected,
+                "failed to send message",
+            ));
         };
         log::trace!(">>> SEND >>> {frame:02x?}");
+        let start = Instant::now();
+        self.traffic.sent(frame);
         if let Err(err) = transport.send(frame) {
             log::debug!("send failed: {err}");
             self.drop_connection();
-            return Err(Error::comm("failed to send message"));
+            let kind = err.comm_kind().unwrap_or(CommKind::Lost);
+            return Err(Error::comm(kind, "failed to send message"));
         }
         if !expect_reply {
             return Ok(None);
@@ -589,19 +641,22 @@ impl CipConnection {
         match transport.receive() {
             Ok(reply) => {
                 log::trace!("<<< RECEIVE <<< {reply:02x?}");
+                self.traffic.received(&reply, start.elapsed());
                 Ok(Some(reply))
             }
             Err(err) => {
                 log::debug!("receive failed: {err}");
+                self.traffic.receive_failed(&err);
                 self.drop_connection();
-                Err(Error::comm("failed to receive reply"))
+                let kind = err.comm_kind().unwrap_or(CommKind::Lost);
+                Err(Error::comm(kind, "failed to receive reply"))
             }
         }
     }
 
     fn request(&mut self, frame: &[u8], kind: ReplyKind) -> Result<Reply> {
         let raw = self.transact(frame, true)?.unwrap_or_default();
-        Ok(Reply::parse(kind, &raw))
+        Ok(Reply::parse(kind, raw))
     }
 
     /// Sends a connected CIP message (without its sequence count) with `sequence` from
@@ -639,7 +694,7 @@ impl CipConnection {
             )?;
             log::info!("Sending generic message: {}", msg.name);
             let raw = self.send_connected(sequence, &message)?;
-            Reply::parse(ReplyKind::SendUnitData, &raw)
+            Reply::parse(ReplyKind::SendUnitData, raw)
         } else {
             let route = self.route_path(&msg.route_path)?;
             let message = packets::generic_unconnected_message(
@@ -653,7 +708,7 @@ impl CipConnection {
             )?;
             log::info!("Sending generic message: {}", msg.name);
             let raw = self.send_unconnected(&message)?;
-            Reply::parse(ReplyKind::SendRRData, &raw)
+            Reply::parse(ReplyKind::SendRRData, raw)
         };
         let error = reply.error();
         match &error {
@@ -716,7 +771,7 @@ impl CipConnection {
     /// pass through; any other failure is a ResponseError "error getting module info".
     pub fn get_module_info(&mut self, slot: i64) -> Result<ModuleIdentity> {
         match self.module_info(slot) {
-            Err(err @ Error::Comm(_)) => Err(err),
+            Err(err @ Error::Comm { .. }) => Err(err),
             Err(err) => {
                 log::debug!("get_module_info failed: {err}");
                 Err(Error::response("error getting module info"))
@@ -729,8 +784,8 @@ impl CipConnection {
         let mut route = self.cip_path[..self.cip_path.len().saturating_sub(1)].to_vec();
         route.push(Segment::port("bp", slot));
         let msg = GenericMessage {
-            service: 0x01,                       // Get_Attributes_All
-            class_code: LogicalValue::Int(0x01), // Identity Object
+            service: service::GET_ATTRIBUTES_ALL,
+            class_code: LogicalValue::Int(class::IDENTITY.into()),
             instance: LogicalValue::Raw(vec![0x01]),
             name: "get_module_info".into(),
             connected: false,
@@ -752,7 +807,7 @@ impl CipConnection {
 fn connection_manager(service: u8, request_data: Vec<u8>, name: &str) -> GenericMessage {
     GenericMessage {
         service,
-        class_code: LogicalValue::Int(packets::CONNECTION_MANAGER.into()),
+        class_code: LogicalValue::Int(class::CONNECTION_MANAGER.into()),
         instance: LogicalValue::Int(1), // the Connection Manager has a single instance
         request_data,
         name: name.into(),
@@ -767,7 +822,9 @@ fn error_text(tag: &TagResult) -> String {
         .map_or_else(|| "None".into(), |e| e.message.clone())
 }
 
-/// A CIP driver handle that can be shared between threads.
+/// A CIP driver handle that can be shared between threads. Its connection settings, generic messages and
+/// browsing are the [`Cip`](crate::Cip) trait's (`use ciplink::prelude::*;`); each call takes the connection's
+/// lock.
 pub struct CipDriver {
     conn: Mutex<CipConnection>,
     link: Arc<LinkFlags>,
@@ -838,95 +895,9 @@ impl CipDriver {
         self.link.target()
     }
 
-    /// Maximum connected message size.
-    pub fn connection_size(&self) -> u16 {
-        self.lock().connection_size()
-    }
-
-    /// Sets the connection size used by the next Forward Open.
-    pub fn set_connection_size(&self, size: u16) -> Result<()> {
-        self.lock().set_connection_size(size)
-    }
-
-    /// The socket timeout.
-    pub fn socket_timeout(&self) -> Option<Duration> {
-        self.lock().socket_timeout()
-    }
-
-    /// Sets the socket timeout.
-    pub fn set_socket_timeout(&self, timeout: Option<Duration>) -> Result<()> {
-        self.lock().set_socket_timeout(timeout)
-    }
-
-    /// Sends a generic message; see [`CipConnection::generic_message`].
-    pub fn generic_message(&self, msg: &GenericMessage) -> Result<GenericReply> {
-        self.lock().generic_message(msg)
-    }
-
     /// Takes the next sequence count.
     pub fn next_sequence(&self) -> u16 {
         self.lock().next_sequence()
-    }
-
-    /// Sends a connected CIP message (without sequence count) with the next sequence count and returns the
-    /// raw reply frame. Does not open the CIP connection.
-    pub fn send_connected_raw(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let mut conn = self.lock();
-        let sequence = conn.next_sequence();
-        conn.send_connected(sequence, message)
-    }
-
-    /// Sends an unconnected CIP message and returns the raw reply frame.
-    pub fn send_unconnected_raw(&self, message: &[u8]) -> Result<Vec<u8>> {
-        self.lock().send_unconnected(message)
-    }
-
-    /// The identity of the module in `slot` of the rack at the end of the connection path.
-    pub fn get_module_info(&self, slot: i64) -> Result<ModuleIdentity> {
-        self.lock().get_module_info(slot)
-    }
-
-    /// The identity of the device at `route` (see [`crate::browse`]).
-    pub fn identity_at(&self, route: &str) -> Result<ModuleIdentity> {
-        self.lock().identity_at(route)
-    }
-
-    /// What the ciplink device at `route` runs, None for any other device (see [`crate::browse::AppInfo`]).
-    pub fn app_at(&self, route: &str) -> Result<Option<crate::browse::AppInfo>> {
-        self.lock().app_at(route)
-    }
-
-    /// The ports of the device at `route` (see [`crate::browse`]).
-    pub fn ports_at(&self, route: &str) -> Result<Vec<PortInfo>> {
-        self.lock().ports_at(route)
-    }
-
-    /// Probes the slots, nodes or IP addresses on `port` of the device at `route` (`nodes`, by default the
-    /// port's own) from `workers` connections at once; the nodes in address order (see [`crate::browse`]).
-    pub fn browse_port(
-        &self,
-        route: &str,
-        port: u16,
-        nodes: Option<&[String]>,
-        workers: usize,
-    ) -> Result<Vec<Node>> {
-        let scan = self.lock().scan(route, port, nodes)?;
-        Ok(scan.collect(workers))
-    }
-
-    /// [`browse_port`](Self::browse_port), calling `found` with each node as it answers (in any order) until it
-    /// returns false.
-    pub fn scan_port(
-        &self,
-        route: &str,
-        port: u16,
-        nodes: Option<&[String]>,
-        workers: usize,
-        found: &mut dyn FnMut(Node) -> bool,
-    ) -> Result<()> {
-        let scan = self.lock().scan(route, port, nodes)?;
-        scan.run(workers, found);
-        Ok(())
     }
 
     /// Identifies the target at `path` with ListIdentity over a session of its own; None if the session or
@@ -990,6 +961,29 @@ impl CipDriver {
     }
 }
 
+impl crate::driver::CipHooks for CipDriver {
+    fn with_connection<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut CipConnection) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        f(&mut self.lock())
+    }
+
+    fn update_connection<R>(&self, f: impl FnOnce(&mut CipConnection) -> R) -> R {
+        f(&mut self.lock())
+    }
+}
+
+impl crate::Cip for CipDriver {
+    fn connection_size(&self) -> u16 {
+        self.lock().connection_size()
+    }
+
+    fn socket_timeout(&self) -> Option<Duration> {
+        self.lock().socket_timeout()
+    }
+}
+
 fn broadcast_discover(
     bind: Option<IpAddr>,
     broadcast: &str,
@@ -1038,7 +1032,7 @@ fn local_addresses() -> Vec<Ipv4Addr> {
 /// which fragmented reads (templates, trends) continue from the next offset, error for anything else.
 fn failure_level(reply: &Reply) -> log::Level {
     if reply.command_status == Some(0)
-        && reply.service_status == Some(packets::INSUFFICIENT_PACKETS)
+        && reply.service_status == Some(general_status::INSUFFICIENT_PACKETS)
     {
         log::Level::Debug
     } else {
@@ -1074,7 +1068,8 @@ mod tests {
     }
 
     fn conn() -> CipConnection {
-        let connector: Connector = Box::new(|_, _, _| Err(Error::comm("no network in unit tests")));
+        let connector: Connector =
+            Box::new(|_, _, _| Err(Error::comm(CommKind::Connect, "no network in unit tests")));
         CipConnection::new("127.0.0.1", CipOptions::default(), connector, false).expect("path")
     }
 
@@ -1172,10 +1167,13 @@ mod tests {
     #[test]
     fn forward_open_and_close_need_a_session() {
         let mut c = conn();
-        let want = Err(Error::comm(NO_SESSION));
+        let want = Err(Error::comm(CommKind::NotConnected, NO_SESSION));
         assert_eq!(c.forward_open(), want);
         assert_eq!(c.forward_close(), want);
-        assert_eq!(c.ensure_forward_open("read"), Err(Error::comm(NO_SESSION)));
+        assert_eq!(
+            c.ensure_forward_open("read"),
+            Err(Error::comm(CommKind::NotConnected, NO_SESSION))
+        );
     }
 
     #[test]
@@ -1183,7 +1181,10 @@ mod tests {
         let mut c = conn();
         assert_eq!(
             c.transact(b"x", true),
-            Err(Error::comm("failed to send message"))
+            Err(Error::comm(
+                CommKind::NotConnected,
+                "failed to send message"
+            ))
         );
     }
 
@@ -1231,10 +1232,54 @@ mod tests {
         assert_eq!(c.next_sequence(), 3);
     }
 
+    /// Answers every request with `reply`.
+    struct Fixed(Vec<u8>);
+
+    impl Transport for Fixed {
+        fn send(&mut self, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<Vec<u8>> {
+            Ok(self.0.clone())
+        }
+        fn set_timeout(&mut self, _: Option<Duration>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_successful_forward_open_reply_without_a_full_connection_id_fails_the_open() {
+        // SendRRData, success, then the CIP reply at offset 40: service 0x54 reply, status 0, 2 data bytes
+        let mut frame = vec![0u8; 40];
+        frame[0] = 0x6F;
+        frame.extend([0xD4, 0x00, 0x00, 0x00, 0x01, 0x02]);
+        let mut c = conn();
+        c.transport = Some(Box::new(Fixed(frame)));
+        c.session = 7;
+        c.link.set_opened(true);
+        let err = c.forward_open().expect_err("short reply");
+        assert!(matches!(err, Error::Response { .. }), "{err:?}");
+        assert!(err.to_string().contains("too short"), "{err}");
+        assert!(!c.target_connected());
+        assert_eq!(c.target_cid, None);
+    }
+
     #[test]
     fn open_connect_failure_is_a_comm_error_and_leaves_it_closed() {
         let mut c = conn();
-        assert_eq!(c.open(), Err(Error::comm("failed to open a connection")));
+        assert_eq!(
+            c.open(),
+            Err(Error::comm(
+                CommKind::Connect,
+                "failed to open a connection"
+            ))
+        );
+        assert!(!c.connected());
+        // a background reconnect keeps the cause
+        assert_eq!(
+            c.open_with_cause(),
+            Err(Error::comm(CommKind::Connect, "no network in unit tests"))
+        );
         assert!(!c.connected());
     }
 }

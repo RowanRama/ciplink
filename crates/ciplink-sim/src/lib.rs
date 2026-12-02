@@ -17,7 +17,9 @@
 //! Faults ([`Fault`]) drop or delay replies, answer a tag or service with a status, or refuse connections, and
 //! [`Simulator::on_request`] edits the controller between two requests.
 //!
-//! [`s7plus::S7PlusSimulator`] is a separate device: an S7-1500 style CPU speaking S7comm-plus over TLS.
+//! [`s7plus::S7PlusSimulator`] is a separate device: an S7-1500 style CPU speaking S7comm-plus over TLS,
+//! [`s7::S7Simulator`] a classic S7 CPU (S7-300 / S7-400, or an S7-1200 / S7-1500 with PUT/GET) speaking S7comm, and
+//! [`opcua::OpcUaSim`] an OPC UA server with a small address space.
 //!
 //! ```
 //! use ciplink_sim::{LogixConfig, Simulator, TagConfig};
@@ -39,7 +41,9 @@ mod logix;
 mod metadata;
 mod modbus;
 mod model;
+pub mod opcua;
 mod path;
+pub mod s7;
 pub mod s7plus;
 mod scanner;
 mod server;
@@ -61,8 +65,8 @@ pub use server::{Server, UdpServer};
 pub use slc::Slc;
 pub use transport::SimTransport;
 
-use ciplink::Error;
 use ciplink::transport::{Connector, Transport};
+use ciplink::{CommKind, Error};
 use encap::{Device, Inner};
 use serde_json::Value as Json;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -154,9 +158,10 @@ impl Simulator {
         let sim = self.clone();
         Box::new(move |host, port, timeout| {
             if sim.lock().faults.refuse_connections {
-                return Err(Error::comm(format!(
-                    "Failed to open socket to {host}:{port}"
-                )));
+                return Err(Error::comm(
+                    CommKind::Refused,
+                    format!("Failed to open socket to {host}:{port}"),
+                ));
             }
             Ok(
                 Box::new(SimTransport::new(Arc::clone(&sim.inner), port, timeout))

@@ -1,5 +1,6 @@
 //! The Modbus protocol state on the session core, and the public [`ModbusDriver`].
 
+use crate::CommKind;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -17,18 +18,19 @@ use super::pdu::{self, ReplyError};
 use super::plan::{Block, Limits, Span, plan};
 use super::value::{decode_bits, decode_registers, encode_bits, encode_bool, encode_registers};
 use crate::cip::TagResult;
-use crate::session::{
-    ConnectionCallback, ConnectionState, Handle, Protocol, Session, SessionOptions,
-    SubscribeOptions, Subscription,
-};
+use crate::session::{Protocol, Session, SessionOptions, Traffic};
 use crate::{Error, ErrorKind, Result, TagError, Value};
 
-/// How a Modbus driver reads and writes.
-#[derive(Clone, Debug, PartialEq)]
+/// How a Modbus driver reads and writes. JSON: an object of these fields (`map` left out: it is loaded from a
+/// file or CSV text), durations in seconds, missing ones default.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ModbusOptions {
     /// Tag names, types and descriptions; None: plain addresses only.
+    #[serde(skip)]
     pub map: Option<TagMap>,
     /// Reply timeout. Default 1 s (Modbus devices answer in milliseconds; a dead RTU unit holds the bus this long).
+    #[serde(with = "crate::json::secs")]
     pub socket_timeout: Duration,
     /// Most registers in one read, 1..=125. Default 125.
     pub max_registers: u16,
@@ -37,6 +39,7 @@ pub struct ModbusOptions {
     /// Most unrequested registers or bits between two tags read in one request. Default 8.
     pub max_gap: u16,
     /// Word order of tags without one. Default ABCD.
+    #[serde(with = "crate::modbus::address::word_order_json")]
     pub word_order: WordOrder,
     /// Always FC15/FC16, never FC05/FC06. Default false.
     pub write_multiple: bool,
@@ -59,8 +62,9 @@ impl Default for ModbusOptions {
     }
 }
 
-/// Read Device Identification (FC43 / MEI 14) objects; None where the device has none.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Read Device Identification (FC43 / MEI 14) objects; None where the device has none. JSON: an object of these
+/// fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceInfo {
     /// Object 0.
     pub vendor_name: String,
@@ -165,9 +169,16 @@ pub(crate) struct Modbus {
     last_io: Instant,
     /// RTU: drain stale input before the next request.
     drain: bool,
+    /// The session's wire counters.
+    traffic: Arc<Traffic>,
 }
 
 impl Modbus {
+    /// The reply timeout (`ModbusDriver::set_socket_timeout` changes it between requests).
+    fn socket_timeout(&self) -> Duration {
+        self.options.socket_timeout
+    }
+
     fn set_link(&mut self, link: Option<Box<dyn Link>>) {
         self.opened.store(link.is_some(), Ordering::SeqCst);
         self.link = link;
@@ -217,7 +228,10 @@ impl Modbus {
             return Err(Error::request("a Modbus PDU is 1 to 253 bytes"));
         }
         if self.link.is_none() {
-            return Err(Error::comm("not connected: call open() first"));
+            return Err(Error::comm(
+                CommKind::NotConnected,
+                "not connected: call open() first",
+            ));
         }
         let result = if self.endpoint.is_rtu() {
             self.rtu_transact(unit, request)
@@ -225,14 +239,20 @@ impl Modbus {
             self.tcp_transact(unit, request)
         };
         result.map_err(|error| match error {
-            LinkError::Timeout => Error::comm(format!(
-                "no reply from unit {unit} within {}",
-                seconds(self.options.socket_timeout)
-            )),
-            LinkError::BadFrame(message) => Error::comm(message),
+            LinkError::Timeout => {
+                self.traffic.timeout();
+                Error::comm(
+                    CommKind::Timeout,
+                    format!(
+                        "no reply from unit {unit} within {}",
+                        seconds(self.socket_timeout())
+                    ),
+                )
+            }
+            LinkError::BadFrame(message) => Error::comm(CommKind::Protocol, message),
             LinkError::Broken(message) => {
                 self.set_link(None);
-                Error::comm(message)
+                Error::comm(CommKind::Lost, message)
             }
         })
     }
@@ -240,24 +260,37 @@ impl Modbus {
     fn tcp_transact(&mut self, unit: u8, request: &[u8]) -> Result<Vec<u8>, LinkError> {
         self.transaction = self.transaction.wrapping_add(1);
         let id = self.transaction;
-        let timeout = self.options.socket_timeout;
+        let timeout = self.socket_timeout();
+        let traffic = &self.traffic;
         let result = (|| {
             let link = self
                 .link
                 .as_deref_mut()
                 .ok_or_else(|| LinkError::Broken("not connected".into()))?;
-            send(link, &mbap_frame(id, unit, request), timeout)?;
+            let frame = mbap_frame(id, unit, request);
+            let start = Instant::now();
+            traffic.sent(&frame);
+            send(link, &frame, timeout)?;
             let deadline = Instant::now() + timeout;
             // a reply with another transaction id is a late one to an earlier request: skip it
             for _ in 0..64 {
                 let mut header = [0u8; MBAP_HEADER];
                 read_full(link, &mut header, deadline)?;
-                let mbap = parse_mbap(&header).map_err(|e| LinkError::Broken(e.to_string()))?;
+                let mbap = parse_mbap(&header).map_err(|e| {
+                    traffic.bad_frame();
+                    LinkError::Broken(e.to_string())
+                })?;
                 let mut reply = vec![0u8; mbap.pdu_len];
-                read_full(link, &mut reply, deadline)?;
+                read_full(link, &mut reply, deadline).inspect_err(|e| {
+                    if matches!(e, LinkError::Timeout) {
+                        traffic.bad_frame(); // a short frame: the header came, the rest did not
+                    }
+                })?;
                 if mbap.transaction == id {
+                    traffic.received_parts(&[&header, &reply], start.elapsed());
                     return Ok(reply);
                 }
+                traffic.stray_reply(&[&header, &reply]);
                 log::debug!(
                     "modbus: skipped a reply to transaction {} (waiting for {id})",
                     mbap.transaction
@@ -275,7 +308,7 @@ impl Modbus {
     /// After a failed request: reads and discards input until the line has been silent for
     /// max(t3.5, socket_timeout / 4), so a slightly late reply is gone before the next request.
     fn drain_input(&mut self) -> Result<(), LinkError> {
-        let quiet = self.t35().max(self.options.socket_timeout / 4);
+        let quiet = self.t35().max(self.socket_timeout() / 4);
         let Some(link) = self.link.as_deref_mut() else {
             return Ok(());
         };
@@ -306,7 +339,7 @@ impl Modbus {
             std::thread::sleep(wait);
         }
         let frame = rtu_frame(unit, request);
-        let timeout = self.options.socket_timeout + self.wire_time(frame.len() + RTU_MAX);
+        let timeout = self.socket_timeout() + self.wire_time(frame.len() + RTU_MAX);
         let link = self
             .link
             .as_deref_mut()
@@ -314,13 +347,15 @@ impl Modbus {
         // RTU replies carry no transaction id: a late reply still in the input would be taken as this
         // request's reply, and every reply after it would be one behind
         link.discard_input().map_err(|e| broken(&e))?;
+        let start = Instant::now();
+        self.traffic.sent(&frame);
         send(link, &frame, timeout)?;
         self.last_io = Instant::now();
         if unit == 0 {
             return Ok(Vec::new()); // broadcast: no reply
         }
         let deadline = Instant::now() + timeout;
-        let result = read_rtu_reply(link, unit, request[0], deadline);
+        let result = read_rtu_reply(link, unit, request[0], deadline, &self.traffic, start);
         self.last_io = Instant::now();
         if matches!(result, Err(LinkError::Timeout | LinkError::BadFrame(_))) {
             self.drain = true;
@@ -329,14 +364,20 @@ impl Modbus {
     }
 }
 
-/// Reads one RTU reply to `function` from `unit` (by its length) and returns its PDU.
+/// Reads one RTU reply to `function` from `unit` (by its length) and returns its PDU. A bad frame or CRC is
+/// counted in `traffic`, and a whole frame recorded as a reply to the request sent at `start`.
 fn read_rtu_reply(
     link: &mut dyn Link,
     unit: u8,
     function: u8,
     deadline: Instant,
+    traffic: &Traffic,
+    start: Instant,
 ) -> Result<Vec<u8>, LinkError> {
-    let bad = || LinkError::BadFrame(format!("bad reply from unit {unit}"));
+    let bad = || {
+        traffic.bad_frame();
+        LinkError::BadFrame(format!("bad reply from unit {unit}"))
+    };
     let mut buf = Vec::with_capacity(RTU_MAX);
     loop {
         if buf.len() >= 2 && (buf[0] != unit || buf[1] & 0x7F != function) {
@@ -348,9 +389,15 @@ fn read_rtu_reply(
         }
         let have = buf.len();
         buf.resize(need, 0);
-        read_full(link, &mut buf[have..], deadline)?;
+        read_full(link, &mut buf[have..], deadline).inspect_err(|e| {
+            if have > 0 && matches!(e, LinkError::Timeout) {
+                traffic.bad_frame(); // a short frame: part of the reply came, then silence
+            }
+        })?;
     }
+    traffic.received(&buf, start.elapsed());
     if !rtu_crc_ok(&buf) {
+        traffic.crc_error();
         return Err(LinkError::BadFrame(format!("bad CRC from unit {unit}")));
     }
     Ok(buf[1..buf.len() - 2].to_vec())
@@ -382,7 +429,7 @@ fn span(target: &Target) -> Span {
 impl Modbus {
     /// True when an Err from `transact` is one request's failure (RTU, the link kept), not the whole call's.
     fn per_request(&self, error: &Error) -> bool {
-        self.endpoint.is_rtu() && self.link.is_some() && matches!(error, Error::Comm(_))
+        self.endpoint.is_rtu() && self.link.is_some() && matches!(error, Error::Comm { .. })
     }
 
     /// One read request. Err only when the whole call fails (the link is lost).
@@ -412,6 +459,7 @@ impl Modbus {
     /// A reply that framed well but does not answer the request: over RTU it may be a late reply to an earlier
     /// request with the real one still coming, so the next request drains first.
     fn rejected(&mut self, unit: u8) -> TagError {
+        self.traffic.bad_frame();
         if self.endpoint.is_rtu() {
             self.drain = true;
         }
@@ -551,7 +599,10 @@ impl Modbus {
             Ok(reply) => reply,
             Err(error) if self.per_request(&error) => {
                 let message = format!("{error} (the write may have been applied)");
-                let error = TagError::new(message, ErrorKind::Comm);
+                let error = TagError {
+                    comm: error.comm_kind(),
+                    ..TagError::new(message, ErrorKind::Comm)
+                };
                 return Ok(failed(tag, Some(type_name), error));
             }
             Err(error) => return Err(error),
@@ -606,7 +657,7 @@ impl Modbus {
                 }
                 Err(ReplyError::Bad) => {
                     self.rejected(unit);
-                    return Err(Error::comm("bad reply"));
+                    return Err(Error::comm(CommKind::Protocol, "bad reply"));
                 }
             };
             seen += page.objects.len();
@@ -614,7 +665,7 @@ impl Modbus {
             match page.next {
                 None => return Ok(page.conformity),
                 Some(next) if next > object && seen < 256 => object = next,
-                Some(_) => return Err(Error::comm("bad reply")),
+                Some(_) => return Err(Error::comm(CommKind::Protocol, "bad reply")),
             }
         }
     }
@@ -684,9 +735,20 @@ fn gather(data: &[(Block, Data)], k: usize, target: &Target) -> Option<Value> {
 }
 
 impl Protocol for Modbus {
+    /// The reply timeout.
+    type Facts = Duration;
+
+    fn facts(&self, _: Option<&Duration>) -> Duration {
+        self.options.socket_timeout
+    }
+
+    fn endpoint(&self) -> String {
+        self.endpoint.to_string()
+    }
+
     fn open(&mut self) -> Result<bool> {
         self.set_link(None);
-        let link = (self.connector)(&self.endpoint, self.options.socket_timeout)?;
+        let link = (self.connector)(&self.endpoint, self.socket_timeout())?;
         self.set_link(Some(link));
         self.last_io = Instant::now();
         Ok(true)
@@ -705,6 +767,10 @@ impl Protocol for Modbus {
         self.link.is_some()
     }
 
+    fn attach_traffic(&mut self, traffic: Arc<Traffic>) {
+        self.traffic = traffic;
+    }
+
     fn read(&mut self, tags: &[&str]) -> Result<Vec<TagResult>> {
         self.read_tags(tags)
     }
@@ -718,11 +784,18 @@ impl Protocol for Modbus {
                 Err(error) if i == 0 => return Err(error),
                 // the link was lost mid-batch: Ok, so the caller sees which items were already applied
                 Err(error) => {
+                    let comm = |message: String| TagError {
+                        comm: error.comm_kind(),
+                        ..TagError::new(message, ErrorKind::Comm)
+                    };
                     let message = format!("{error} (the write may have been applied)");
-                    results.push(failed(tag, None, TagError::new(message, ErrorKind::Comm)));
+                    results.push(failed(tag, None, comm(message)));
                     for (tag, _) in &items[i + 1..] {
-                        let message = format!("'{tag}': not sent: {error}");
-                        results.push(failed(tag, None, TagError::new(message, ErrorKind::Comm)));
+                        results.push(failed(
+                            tag,
+                            None,
+                            comm(format!("'{tag}': not sent: {error}")),
+                        ));
                     }
                     break;
                 }
@@ -763,6 +836,14 @@ impl Protocol for Modbus {
 /// from several threads are planned into the fewest Modbus requests. A driver from [`new`](Self::new)
 /// reconnects in the background and, over TCP, sends a keep-alive (FC08) when idle; one from
 /// [`with_connector`](Self::with_connector) does neither.
+///
+/// Open, read, write, subscribe and the connection state are the [`Driver`](crate::Driver) trait's
+/// (`use ciplink::prelude::*;`). **Open** connects the socket or opens the serial port and sends nothing.
+/// **Reads** take map names, elements (`Totals[2]`), bits (`Drive_Status.5`) or plain addresses; a Modbus
+/// exception is that tag's error. **Writes** go one request each, in order: FC05/15 for coils, FC06/16 for
+/// registers, FC22 for a bit of a register. [`stats`](crate::Driver::stats) also counts `crc_errors` and
+/// `bad_frames`: RTU replies with a bad CRC, and replies that were malformed, short, from the wrong unit or not an
+/// answer to the request.
 pub struct ModbusDriver {
     session: Session<Modbus>,
     map: Arc<TagMap>,
@@ -773,7 +854,7 @@ pub struct ModbusDriver {
 impl ModbusDriver {
     /// A driver for `path` (`tcp://host[:port][?unit=N]`,
     /// `rtu://PORT[?baud=..&parity=..&data=..&stop=..&unit=N]` or `rtu+tcp://host[:port][?unit=N]`); not
-    /// connected until [`open`](Self::open). It reconnects; keep-alive 30 s over TCP, off on a serial port.
+    /// connected until [`open`](crate::Driver::open). It reconnects; keep-alive 30 s over TCP, off on a serial port.
     pub fn new(path: &str, options: ModbusOptions) -> Result<Self> {
         Self::with_session(
             path,
@@ -836,6 +917,7 @@ impl ModbusDriver {
             transaction: 0,
             last_io: Instant::now(),
             drain: false,
+            traffic: Arc::default(),
         };
         Ok(ModbusDriver {
             session: Session::new(state, session),
@@ -858,77 +940,18 @@ impl ModbusDriver {
         })
     }
 
-    /// Connects the socket or opens the serial port; sends nothing. Ok(true) on success.
-    pub fn open(&self) -> Result<bool> {
-        self.session.open().wait()
-    }
-
-    /// Drops the link. Queued requests fail with `CommError("driver closed")`, subscriptions end and
-    /// reconnecting stops. The driver can be opened again.
-    pub fn close(&self) -> Result<()> {
-        self.session.close()
-    }
-
-    /// Stops the session and callback threads and fails pending requests without closing the link (what drop
-    /// does). The next request starts the session thread again.
-    pub fn stop(&self) {
-        self.session.stop();
-    }
-
-    /// True while a socket or port is held. Never waits.
-    pub fn connected(&self) -> bool {
-        self.opened.load(Ordering::SeqCst)
-    }
-
-    /// Where the link is: closed, connected, or reconnecting in the background. Never waits.
-    pub fn connection_state(&self) -> ConnectionState {
-        self.session.state()
-    }
-
-    /// Sets (or with None removes) the connection callback; see
-    /// [`LogixDriver::set_connection_callback`](crate::logix::driver::LogixDriver::set_connection_callback).
-    pub fn set_connection_callback(&self, callback: Option<ConnectionCallback>) {
-        self.session.set_connection_callback(callback);
-    }
-
-    /// Reads tags: map names, elements (`Totals[2]`), bits (`Drive_Status.5`) or plain addresses. Each tag
-    /// gets its own result (a Modbus exception is its error); Err only when the link failed.
-    pub fn read(&self, tags: &[&str]) -> Result<Vec<TagResult>> {
-        self.read_async(tags).wait()
-    }
-
-    /// [`read`](Self::read) without waiting.
-    pub fn read_async(&self, tags: &[&str]) -> Handle<Vec<TagResult>> {
-        self.session.read(tags)
-    }
-
-    /// Writes tags, one request each, in order: FC05/15 for coils, FC06/16 for registers, FC22 for a bit of a
-    /// register. Each item gets its own result; Err only when the link failed.
-    pub fn write(&self, items: &[(&str, Value)]) -> Result<Vec<TagResult>> {
-        self.write_async(items).wait()
-    }
-
-    /// [`write`](Self::write) without waiting.
-    pub fn write_async(&self, items: &[(&str, Value)]) -> Handle<Vec<TagResult>> {
-        self.session.write(items)
-    }
-
-    /// Reads `tags` every `options.interval` and delivers those that changed (see [`Subscription`]).
-    pub fn subscribe(&self, tags: &[&str], options: SubscribeOptions) -> Result<Subscription> {
-        self.session.subscribe(tags, options)
-    }
-
-    /// The reply timeout.
+    /// The reply timeout. Never waits for I/O.
     pub fn socket_timeout(&self) -> Duration {
-        self.session.lock().options.socket_timeout
+        *self.session.facts()
     }
 
-    /// Sets the reply timeout (more than zero).
+    /// Sets the reply timeout (more than zero) of the next requests, after the request in flight.
     pub fn set_socket_timeout(&self, timeout: Duration) -> Result<()> {
         if timeout.is_zero() {
             return Err(Error::request("socket_timeout must be more than zero"));
         }
-        self.session.lock().options.socket_timeout = timeout;
+        self.session
+            .update(|state| state.options.socket_timeout = timeout);
         Ok(())
     }
 
@@ -948,6 +971,16 @@ impl ModbusDriver {
     pub fn send_pdu(&self, unit: Option<u8>, pdu: &[u8]) -> Result<Vec<u8>> {
         let pdu = pdu.to_vec();
         self.session.call(move |p| p.send_pdu(unit, &pdu)).wait()
+    }
+}
+
+impl crate::Driver for ModbusDriver {
+    fn session(&self) -> &dyn crate::driver::SessionCore {
+        &self.session
+    }
+
+    fn connected(&self) -> bool {
+        self.opened.load(Ordering::SeqCst)
     }
 }
 
