@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- :bug: Node-RED: a subscribe node whose subscription the PLC refuses after the call returned (an OPC UA server
+  out of subscriptions) reports the error on the node, instead of an uncaught exception that stopped Node-RED. See
+  [ciplink subscribe](node-red.md#ciplink-subscribe).
+- :bug: Node.js: while the JavaScript thread is busy a subscription no longer queues every batch in memory; each
+  tag keeps its latest value and `dropped` counts the replaced changes, as in the other bindings. A running
+  `TagServer` keeps the process alive until `stop()`, like the adapter. `scanPort` rejects with the error its
+  callback throws, and a refused scan no longer leaves a listener on the abort signal. See
+  [Node.js](node.md#subscriptions).
+- :bug: Go: a failed call reports its own message when other goroutines fail calls on the same driver at the same
+  time, instead of possibly another call's.
+- :bug: Java: when the native library cannot be found, `TagServer`, `Adapter` and `Ciplink.setLogListener` report
+  JNA's search report instead of an ABI version mismatch.
 - :sparkles: Tag server: the MQTT publisher's broker link is in the diagnostics: `mqtt` in `/stats` (connected,
   connects, disconnects, messages not sent, the last error), `ciplink_mqtt_*` in `/metrics`, and a line on
   `/status`. See [Diagnostics](server.md#diagnostics).

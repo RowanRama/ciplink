@@ -141,7 +141,8 @@ type. `null` and `undefined` are refused (`invalid_argument`).
 Option names are the [guides'](sessions.md) options in camelCase (`socketTimeout`, `reconnectMin`, `maxQueue`,
 `hexDump`, ...); every duration is in **milliseconds**, and `null` turns a timeout off. The [trends](trends.md),
 [tag server](server.md) and [adapter](adapter.md) are `plc.trend(tags, { period: 5 })`, `TagServer.start(config)`
-and `new Adapter({ inputs: { 100: 8 }, ... })`.
+and `new Adapter({ inputs: { 100: 8 }, ... })`. A running tag server or adapter keeps the process alive: stop it
+when done.
 
 ## Subscriptions
 
@@ -159,7 +160,8 @@ for await (const changes of plc.subscribe('Speed', { interval: 100 })) {
 }
 ```
 
-An open subscription keeps the process alive, like a timer.
+An open subscription keeps the process alive, like a timer. While the JavaScript thread is busy, changes are not
+queued up: each tag keeps its latest value, and the next batch's `dropped` counts the changes it replaced.
 
 `subscribe` returns at once and makes the subscription off the JavaScript thread (OPC UA creates it on the server,
 a round trip). If that fails, the subscription emits `error` with the `CiplinkError` and then `end`; in a

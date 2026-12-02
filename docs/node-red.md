@@ -125,7 +125,9 @@ Sends a message whenever a tag changes, starting with each tag's current value.
 
 The subscription starts when the PLC first connects and lasts through reconnects: a lost link sends each tag with
 its error (kind `comm`), then its value once the link is back. With OPC UA the tags are monitored items and the
-server reports changes at the rate. See [Subscriptions](sessions.md).
+server reports changes at the rate. If the PLC refuses the subscription (an OPC UA server with no subscriptions to
+spare), the node reports an error for a **catch** node and shows a red "subscribe failed" status. See
+[Subscriptions](sessions.md).
 
 ## Development
 
