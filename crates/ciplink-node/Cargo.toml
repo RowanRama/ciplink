@@ -1,0 +1,40 @@
+[package]
+name = "ciplink-node"
+description = "Node.js addon (napi-rs) over the ciplink Rust core, used by the npm package in bindings/node"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+# the addon's napi symbols resolve only inside a Node process: no Rust test binary can link it
+test = false
+doctest = false
+
+[features]
+default = []
+# the addon itself; off in the workspace's default builds (napi needs libnode.dll at build time on windows-gnu).
+# `npm run build` in bindings/node turns it on.
+addon = ["dep:napi", "dep:napi-derive", "dep:napi-build"]
+
+[dependencies]
+ciplink = { path = "../ciplink", features = ["opcua"] }
+ciplink-server = { path = "../ciplink-server" }
+indexmap = "2"
+log = "0.4"
+napi = { version = "3", features = ["napi8", "tokio_rt", "serde-json"], optional = true }
+napi-derive = { version = "3", optional = true }
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[build-dependencies]
+napi-build = { version = "2", optional = true }
+
+# not `workspace = true`: the workspace forbids unsafe code, which napi's generated glue needs
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"

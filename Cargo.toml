@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ciplink", "crates/ciplink-sim", "crates/ciplink-py", "crates/ciplink-ffi", "crates/ciplink-server"]
+members = ["crates/ciplink", "crates/ciplink-sim", "crates/ciplink-py", "crates/ciplink-ffi", "crates/ciplink-server", "crates/ciplink-node"]
 exclude = ["fuzz"]  # cargo-fuzz targets, built with nightly
 
 [workspace.package]

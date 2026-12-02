@@ -1,6 +1,6 @@
 # ciplink
 
-**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C#, Go, Java or Rust.**
+**Read and write Allen-Bradley PLC tags over EtherNet/IP from Python, C, C++, C#, Go, Java, Node.js or Rust.**
 
 ciplink is a fork of [pycomm3](https://github.com/ottowayi/pycomm3) rebuilt on a shared Rust core. Every language
 calls the same driver, so tag reads, packet packing and error handling behave the same everywhere. In Python it
@@ -13,6 +13,7 @@ flowchart LR
     CS[C# / .NET] -->|P/Invoke| CORE
     GO[Go] -->|cgo| CORE
     JV[Java] -->|JNA| CORE
+    JS[Node.js] -->|napi-rs| CORE
     RS[Rust] --> CORE
     CORE[[ciplink core<br/>Rust]] -->|EtherNet/IP| PLC[(Logix · Micro800<br/>SLC · MicroLogix)]
 ```
@@ -61,6 +62,15 @@ flowchart LR
     ```
 
     Go 1.21 or later with cgo, linking the C library of the same release: see [Go](go.md).
+
+=== "Node.js"
+
+    ```sh
+    npm install ciplink
+    ```
+
+    Node.js 18 or later, with TypeScript types. The prebuilt addon for Windows x64, Linux x64 and arm64, and macOS
+    arm64 comes as an optional platform package. See [Node.js](node.md).
 
 === "C++"
 
@@ -154,6 +164,19 @@ that tag's result rather than thrown, so one bad tag never fails a whole batch.
     }
     ```
 
+=== "Node.js"
+
+    ```ts
+    import { LogixDriver } from 'ciplink'
+
+    const plc = new LogixDriver('192.0.2.10')
+    await plc.open()
+    const counter = await plc.read('Counter')
+    console.log(counter.ok ? `${counter.tag} = ${counter.value}` : counter.error?.message)
+    await plc.write({ Counter: 0, 'Tank.Setpoint': 75.5 })
+    await plc.close()
+    ```
+
 === "C++"
 
     ```cpp
@@ -214,11 +237,11 @@ The C, C++, C#, Go and Java examples in this wiki are fragments: put them inside
 - Source: [github.com/RowanRama/ciplink](https://github.com/RowanRama/ciplink)
 - Packages: [PyPI](https://pypi.org/project/ciplink/), [crates.io](https://crates.io/crates/ciplink),
   [NuGet](https://www.nuget.org/packages/Ciplink), [Maven Central](https://central.sonatype.com/artifact/io.github.rowanrama/ciplink),
-  [GitHub releases](https://github.com/RowanRama/ciplink/releases)
+  [npm](https://www.npmjs.com/package/ciplink), [GitHub releases](https://github.com/RowanRama/ciplink/releases)
 
 ## Third-party licences
 
-ciplink is MIT licensed. The OPC UA client in the Python package and the C library (and so the C++, C#, Go and Java
-bindings) includes [async-opcua](https://github.com/freeopcua/async-opcua), licensed under the
+ciplink is MIT licensed. The OPC UA client in the Python package, the C library (and so the C++, C#, Go and Java
+bindings) and the Node.js addon includes [async-opcua](https://github.com/freeopcua/async-opcua), licensed under the
 [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); its source is available from that repository and from
 [crates.io](https://crates.io/crates/async-opcua).

@@ -61,6 +61,7 @@ nav:
       - Other languages: api.md
       - Go: go.md
       - Java: java.md
+      - Node.js: node.md
       - CIP reference: cip-reference.md
       - Hardware compatibility: hardware.md
   - Releases: releases.md
