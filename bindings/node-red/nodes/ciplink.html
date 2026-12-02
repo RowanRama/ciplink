@@ -45,8 +45,6 @@
       },
     })
 
-    const tagsHint = 'one tag per line'
-
     RED.nodes.registerType('ciplink read', {
       category: 'network',
       color: '#3FADB5',
@@ -58,7 +56,6 @@
       inputs: 1,
       outputs: 1,
       icon: 'serial.svg',
-      paletteLabel: 'ciplink read',
       label: function () {
         return this.name || 'ciplink read'
       },
@@ -76,7 +73,6 @@
       outputs: 1,
       icon: 'serial.svg',
       align: 'right',
-      paletteLabel: 'ciplink write',
       label: function () {
         return this.name || this.tag || 'ciplink write'
       },
@@ -95,7 +91,6 @@
       inputs: 0,
       outputs: 1,
       icon: 'serial.svg',
-      paletteLabel: 'ciplink subscribe',
       label: function () {
         return this.name || 'ciplink subscribe'
       },
@@ -154,8 +149,9 @@
     <dd>The driver's options as in the Node.js package, durations in milliseconds, for example
       <code>{"rack": 0, "slot": 2}</code> (S7), <code>{"mapFile": "/data/pumps.csv"}</code> (Modbus),
       <code>{"tlsFingerprint": "AB:CD:..."}</code> (S7comm-plus), <code>{"securityPolicy": "Basic256Sha256",
-      "securityMode": "SignAndEncrypt"}</code> (OPC UA), <code>{"socketTimeout": 2000, "reconnectMax": 5000}</code>
-      (any).</dd>
+      "securityMode": "SignAndEncrypt"}</code> (OPC UA), <code>{"timeout": 5000}</code> (OPC UA),
+      <code>{"reconnectMin": 100, "reconnectMax": 5000}</code> (any), <code>{"socketTimeout": 2000}</code> (any but
+      OPC UA).</dd>
     <dt>Username, Password</dt>
     <dd>OPC UA only: a username identity. Empty means anonymous. Stored as credentials, not in the flow.</dd>
   </dl>
@@ -185,8 +181,8 @@
   <h3>Inputs</h3>
   <dl class="message-properties">
     <dt class="optional">payload <span class="property-type">string | array</span></dt>
-    <dd>The tags to read: one tag, a list separated by commas or new lines, or an array. Anything else reads the
-      tags set in the node.</dd>
+    <dd>The tags to read: one tag, several on separate lines, or an array. Anything else, or an empty string,
+      reads the tags set in the node.</dd>
   </dl>
   <h3>Outputs</h3>
   <dl class="message-properties">

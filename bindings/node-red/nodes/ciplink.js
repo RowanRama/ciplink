@@ -23,11 +23,11 @@ const STATUS = {
   error: { fill: 'red', shape: 'dot', text: 'error' },
 }
 
-/** Tag names from a string (one per line, or comma separated) or an array. */
+/** Tag names from a string (one per line; a name may contain a comma, as in `Grid[1,2]`) or an array. */
 function tagList(value) {
   if (Array.isArray(value)) return value.map(String)
   return String(value ?? '')
-    .split(/[\n,]/)
+    .split(/\r?\n/)
     .map((t) => t.trim())
     .filter((t) => t)
 }
@@ -54,15 +54,22 @@ module.exports = function (RED) {
     let closing = false
     let opening = Promise.resolve()
     let timer = null
-    const opened = [] // callbacks waiting for the first successful open
+    const waiting = [] // callbacks waiting for the first successful open
 
     node.setState = (state) => {
       node.state = state
       for (const user of node.users) user.status(STATUS[state])
     }
 
-    /** Calls `fn` with the driver once it has opened (now, if it has). */
-    node.whenOpen = (fn) => (node.opened ? fn(node.driver) : opened.push(fn))
+    /** Calls `fn` with the driver once it has opened (now, if it has). Returns a function that cancels the wait. */
+    node.whenOpen = (fn) => {
+      if (node.opened) fn(node.driver)
+      else waiting.push(fn)
+      return () => {
+        const i = waiting.indexOf(fn)
+        if (i >= 0) waiting.splice(i, 1)
+      }
+    }
 
     try {
       const options = config.options ? JSON.parse(config.options) : {}
@@ -91,7 +98,13 @@ module.exports = function (RED) {
             if (closing) return
             node.opened = true
             node.setState('connected')
-            for (const fn of opened.splice(0)) fn(node.driver)
+            for (const fn of waiting.splice(0)) {
+              try {
+                fn(node.driver)
+              } catch (e) {
+                node.error(`ciplink: ${e.message}`)
+              }
+            }
           },
           (e) => {
             if (closing) return
@@ -137,11 +150,12 @@ module.exports = function (RED) {
     const configured = tagList(config.tags)
     node.on('input', (msg, send, done) => {
       if (!plc?.driver) return done(new Error('no PLC configured'))
-      const fromMsg = typeof msg.payload === 'string' || Array.isArray(msg.payload)
-      const tags = fromMsg ? tagList(msg.payload) : configured
+      // tags in msg.payload (a string or an array), else the node's own
+      const fromMsg = typeof msg.payload === 'string' || Array.isArray(msg.payload) ? tagList(msg.payload) : []
+      const tags = fromMsg.length ? fromMsg : configured
       if (tags.length === 0) return done(new Error('no tags: set them in the node or send them in msg.payload'))
       // one tag named on its own gives its value; a list gives {tag: value}
-      const single = tags.length === 1 && !Array.isArray(msg.payload)
+      const single = tags.length === 1 && !(fromMsg.length && Array.isArray(msg.payload))
       plc.driver.read(tags).then(
         (results) => {
           msg.payload = single ? results[0].value : Object.fromEntries(results.map((t) => [t.tag, t.value]))
@@ -190,25 +204,30 @@ module.exports = function (RED) {
     const node = this
     const plc = usePlc(node, config)
     const tags = tagList(config.tags)
-    const interval = Number(config.interval) > 0 ? Number(config.interval) : 1000
+    const rate = Number(config.interval)
+    const interval = Number.isFinite(rate) && rate >= 1 ? rate : 1000
     const deadband = config.deadband === '' || config.deadband == null ? null : Number(config.deadband)
     let sub = null
-    let closed = false
+    let cancelWait = null
     if (plc?.driver && tags.length) {
-      plc.whenOpen((driver) => {
-        if (closed) return
-        sub = driver.subscribe(tags, { interval, deadband })
+      cancelWait = plc.whenOpen((driver) => {
+        try {
+          sub = driver.subscribe(tags, { interval, deadband })
+        } catch (e) {
+          node.error(`ciplink: ${e.message}`)
+          return
+        }
         sub.on('changes', (c) => {
           for (const t of c.results) {
             node.send({ topic: t.tag, payload: t.value, result: t })
           }
         })
       })
-    } else if (plc) {
+    } else if (plc && tags.length === 0) {
       node.warn('ciplink: no tags to subscribe to')
     }
     node.on('close', () => {
-      closed = true
+      cancelWait?.()
       sub?.close()
     })
   }

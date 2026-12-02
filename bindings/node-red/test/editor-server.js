@@ -3,11 +3,10 @@
 // Usage: node editor-server.js <userDir>
 const http = require('node:http')
 const path = require('node:path')
-const express = require('express')
 const RED = require('node-red')
 
-const app = express()
-const server = http.createServer(app)
+// RED.httpAdmin (an express app, so a request handler) only exists once RED.init has run
+const server = http.createServer((req, res) => RED.httpAdmin(req, res))
 RED.init(server, {
   userDir: process.argv[2],
   nodesDir: [path.join(__dirname, '..')],
@@ -18,7 +17,6 @@ RED.init(server, {
   logging: { console: { level: 'warn' } },
   editorTheme: { tours: false },
 })
-app.use('/', RED.httpAdmin)
 server.listen(0, '127.0.0.1', () => {
   RED.start().then(() => console.log(`listening on ${server.address().port}`))
 })

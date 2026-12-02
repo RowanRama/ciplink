@@ -71,6 +71,30 @@ describe('ciplink nodes', function () {
     assert.deepEqual(out[2].payload, { str1: 'Hello Logix', 'No.Such': null })
     assert.equal(out[2].errors['No.Such'].kind, 'not_found')
     assert.equal(out[2].results[1].ok, false)
+
+    // an empty string reads the node's tags
+    read.receive({ payload: '' })
+    await waitFor(() => out.length === 4, 'the configured tags again')
+    assert.deepEqual(out[3].payload, { dint1: 2147483647, real1: 3.25 })
+  })
+
+  it('read: a tag name with a comma is one tag, from the node or msg.payload', async function () {
+    await helper.load(ciplinkNodes, [
+      plcNode(logix.address),
+      { id: 'r', type: 'ciplink read', plc: 'plc', tags: 'dint_2d[1,2]', wires: [['out']] },
+      { id: 'out', type: 'helper' },
+    ])
+    const out = collect('out')
+    await connected()
+    const read = helper.getNode('r')
+
+    read.receive({})
+    await waitFor(() => out.length === 1, 'the configured tag')
+    assert.equal(out[0].payload, 6)
+
+    read.receive({ payload: 'dint_2d[1,2]\r\ndint_2d[2,3]' })
+    await waitFor(() => out.length === 2, 'the tags from msg.payload')
+    assert.deepEqual(out[1].payload, { 'dint_2d[1,2]': 6, 'dint_2d[2,3]': 11 })
   })
 
   it('write: the node tag, msg.topic, or an object of values', async function () {
@@ -126,6 +150,18 @@ describe('ciplink nodes', function () {
     assert.equal(out[0].result.error.kind, 'comm')
     await logix.command({ cmd: 'clear_faults' })
     await waitFor(() => out.at(-1).payload === 2, 'the value again')
+  })
+
+  it('subscribe: a rate that is not a usable number falls back to the default', async function () {
+    await helper.load(ciplinkNodes, [
+      plcNode(logix.address),
+      { id: 's', type: 'ciplink subscribe', plc: 'plc', tags: 'dint1', interval: '1e400', wires: [['out']] },
+      { id: 's2', type: 'ciplink subscribe', plc: 'plc', tags: 'real1', interval: '0.0000001', wires: [['out']] },
+      { id: 'out', type: 'helper' },
+    ])
+    const out = collect('out')
+    await waitFor(() => out.length === 2, 'both first values')
+    assert.deepEqual(out.map((m) => m.topic).sort(), ['dint1', 'real1'])
   })
 
   it('status: connected, then disconnected and reconnecting while the link is down, then connected', async function () {

@@ -216,7 +216,7 @@ jobs:
       - run: npm test
 
   # the Node-RED nodes (bindings/node-red) on the Node.js package built from source: their mocha suite against
-  # ciplink-sim and a headless Node-RED (node-red 5 needs Node 22.9 or later)
+  # ciplink-sim and a headless Node-RED: node-red 5 on Node 24, then the oldest supported pair, node-red 3 on Node 18
   node-red:
     runs-on: ubuntu-latest
     defaults:
@@ -235,6 +235,12 @@ jobs:
       - name: npm test
         working-directory: bindings/node-red
         run: npm ci && npm test
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "18"
+      - name: npm test (node-red 3, Node 18)
+        working-directory: bindings/node-red
+        run: npm install --no-save node-red@3 && npm test
 
   # the wiki builds without warnings: no broken links, missing pages or failed API docs
   docs:

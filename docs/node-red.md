@@ -58,12 +58,12 @@ Options by driver, for example:
 
 | Driver | Options |
 |---|---|
-| any | `{"socketTimeout": 2000, "reconnectMin": 100, "reconnectMax": 10000, "keepAlive": 30000}` |
+| any | `{"reconnectMin": 100, "reconnectMax": 10000, "keepAlive": 30000}`; and `{"socketTimeout": 2000}` for all but OPC UA |
 | Logix | `{"initProgramTags": false, "lazyTags": true}` |
 | Modbus TCP | `{"mapFile": "/data/pumps.csv", "wordOrder": "CDAB"}` (see [Modbus](modbus.md)) |
 | S7comm-plus | `{"tlsFingerprint": "AB:CD:..."}` (see [S7-1500 and S7-1200](s7plus.md)) |
 | S7 classic | `{"rack": 0, "slot": 2}` (see [S7](s7.md)) |
-| OPC UA | `{"securityPolicy": "Basic256Sha256", "securityMode": "SignAndEncrypt", "trustServerCerts": false}` (see [OPC UA client](opcua-client.md)) |
+| OPC UA | `{"timeout": 5000, "securityPolicy": "Basic256Sha256", "securityMode": "SignAndEncrypt", "trustServerCerts": false}` (see [OPC UA client](opcua-client.md)) |
 
 ## ciplink read
 
@@ -71,7 +71,7 @@ Reads tags on each input message.
 
 | Input | |
 |---|---|
-| `msg.payload` (string or array, optional) | the tags to read: one tag, several separated by commas or new lines, or an array. Anything else (a timestamp from an inject node) reads the tags set in the node |
+| `msg.payload` (string or array, optional) | the tags to read: one tag, several on separate lines, or an array. Anything else (a timestamp from an inject node, an empty string) reads the tags set in the node |
 
 | Output | |
 |---|---|
@@ -84,7 +84,8 @@ error, which a **catch** node can handle, and sends nothing.
 
 Tags are the driver's own names: `Line1.Speed`, `Program:Main.Count`, `ary[0]{10}` (Logix), `N7:0`, `F8:1{4}`
 (SLC), `hr100:float32`, `co5` or a map file name (Modbus), `Line1.Conveyor.Speed` (S7comm-plus), `DB1.DBD4:REAL`,
-`MW10` (S7), `ns=2;s=Line1.Speed` (OPC UA). Values are numbers, booleans, strings, arrays and objects (UDTs); a
+`MW10` (S7), `ns=2;s=Line1.Speed` (OPC UA). A name may contain a comma (`Grid[1,2]`), which is why a list is one tag per
+line. Values are numbers, booleans, strings, arrays and objects (UDTs); a
 64-bit integer is a `BigInt`, which the debug sidebar shows but `JSON.stringify` refuses, so convert it with
 `Number(...)` in a function node before a JSON, MQTT or HTTP node if its range allows.
 
@@ -112,7 +113,7 @@ Sends a message whenever a tag changes, starting with each tag's current value.
 
 | Property | |
 |---|---|
-| Tags | one per line (or separated by commas) |
+| Tags | one per line |
 | Rate (ms) | how often the tags are read, packed with the PLC's other reads. Default 1000 |
 | Deadband | numeric tags: a change smaller than this since the last value sent is not sent. Empty for none |
 
