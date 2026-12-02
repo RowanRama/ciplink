@@ -72,6 +72,14 @@ void run_opcua_tests() {
             CHECK(cv.wait_for(lock, std::chrono::seconds(10), [&] { return !seen.empty() && seen.back() == 6; }));
         }
         sub.close();
+        ciplink::Request r = ua.read_request({"ns=2;s=Line1.Count"});
+        CHECK(r.get().at(0).value.as_int() == 6);
+        CHECK(!r.cancel());  // already done
+        CHECK(ua.write_request({{"ns=2;s=Line1.Count", 7}}).get().at(0));
+        auto pull = ua.subscribe_pull({"ns=2;s=Line1.Count"}, 0.05);
+        auto batch = pull.next(10000);
+        CHECK(batch && batch->tags.size() == 1 && batch->tags[0].value.as_int() == 7);
+        pull.close();
         ua.close();
         CHECK(ua.connection_state() == ciplink::ConnectionState::Closed);
     });

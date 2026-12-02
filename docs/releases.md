@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- :bug: C++: `ciplink::S7` and `ciplink::OpcUa` gain `read_request`, `write_request` (cancellable requests) and
+  `subscribe_pull`, which the other session drivers already had.
 - :bug: OPC UA client: after a lost connection the driver turns `Connected` as soon as the library has reconnected,
   instead of at the session's own next backoff step (up to `reconnect_max` later), when reads and writes were still
   refused as reconnecting. The library's runtime threads are named after the server (`ciplink-opcua host:port`).

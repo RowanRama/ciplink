@@ -637,9 +637,9 @@ private:
 
 /// Common driver operations; owns the handle (movable, not copyable). Thread-safe.
 ///
-/// A Logix or Slc driver does its I/O on a session thread of its own: calls from several threads queue up, reads
-/// queued together go out as one read, and after a lost link the driver reconnects in the background (options
-/// "reconnect", "reconnect_min", "reconnect_max", "keep_alive"; see ciplink_logix_new). While it reconnects, reads
+/// A Logix, Slc, Modbus, S7Plus, S7 or OpcUa driver does its I/O on a session thread of its own: calls from several
+/// threads queue up, reads queued together go out as one read, and after a lost link the driver reconnects in the
+/// background (options "reconnect", "reconnect_min", "reconnect_max", "keep_alive"; see ciplink_logix_new). While it reconnects, reads
 /// and writes fail at once with a Comm error. Options "max_queue" (most requests waiting) and "request_deadline"
 /// (seconds a request may wait in the queue) bound the queue; both are off by default. stats() reports the
 /// connection's counters; option "hex_dump" logs every frame as hex through the Rust log facade.
@@ -1377,9 +1377,16 @@ public:
     std::future<std::vector<Tag>> write_async(const std::vector<std::pair<std::string, Value>>& items) {
         return write_async_(items);
     }
+    Request read_request(const std::vector<std::string>& tags) { return read_request_(tags); }
+    Request write_request(const std::vector<std::pair<std::string, Value>>& items) { return write_request_(items); }
     Subscription subscribe(const std::vector<std::string>& tags, Subscription::Fn on_changes, double interval_s = 1.0,
                            std::optional<double> deadband = std::nullopt) {
         return subscribe_(tags, std::move(on_changes), interval_s, deadband);
+    }
+    /// subscribe without a function: take the changes with Subscription::next.
+    Subscription subscribe_pull(const std::vector<std::string>& tags, double interval_s = 1.0,
+                                std::optional<double> deadband = std::nullopt) {
+        return subscribe_(tags, nullptr, interval_s, deadband);
     }
 
     /// The CPU identity (Read SZL): {order_number, firmware, module_type, module_name, station_name,
@@ -1415,10 +1422,17 @@ public:
     std::future<std::vector<Tag>> write_async(const std::vector<std::pair<std::string, Value>>& items) {
         return write_async_(items);
     }
+    Request read_request(const std::vector<std::string>& tags) { return read_request_(tags); }
+    Request write_request(const std::vector<std::pair<std::string, Value>>& items) { return write_request_(items); }
     /// An OPC UA subscription with publishing interval `interval_s` and a monitored item per node.
     Subscription subscribe(const std::vector<std::string>& tags, Subscription::Fn on_changes, double interval_s = 1.0,
                            std::optional<double> deadband = std::nullopt) {
         return subscribe_(tags, std::move(on_changes), interval_s, deadband);
+    }
+    /// subscribe without a function: take the changes with Subscription::next.
+    Subscription subscribe_pull(const std::vector<std::string>& tags, double interval_s = 1.0,
+                                std::optional<double> deadband = std::nullopt) {
+        return subscribe_(tags, nullptr, interval_s, deadband);
     }
 
     /// The children of `node` ("i=85", the Objects folder, to start): an array of {node_id, browse_name,

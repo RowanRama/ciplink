@@ -85,6 +85,14 @@ void run_s7_tests() {
             CHECK(!seen.empty() && seen.front() == 5);
         }
         sub.close();
+        ciplink::Request r = plc.read_request({"MW10"});
+        CHECK(r.get().at(0).value.as_int() == 7);
+        CHECK(!r.cancel());  // already done
+        CHECK(plc.write_request({{"MW40", 8}}).get().at(0));
+        auto pull = plc.subscribe_pull({"MW40"}, 0.05);
+        auto batch = pull.next(5000);
+        CHECK(batch && batch->tags.size() == 1 && batch->tags[0].value.as_int() == 8);
+        pull.close();
         CHECK(plc.stats().requests >= 3);
         plc.close();
         CHECK(plc.connection_state() == ciplink::ConnectionState::Closed);
