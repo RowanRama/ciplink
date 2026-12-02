@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- :bug: OPC UA client: a write split at the server's `MaxNodesPerWrite` whose later request gets no answer (a lost
+  connection, the timeout) returns the statuses the server already confirmed, marks the writes of the request in
+  flight "the write may have been applied" and the rest "not sent", instead of failing the whole call. See
+  [Limits](opcua-client.md#limits).
+- :bug: S7: a write whose first request is sent but gets no reply reports its items as "the write may have been
+  applied" and the rest "not sent", instead of failing the whole call as if nothing had been sent. See
+  [S7](s7.md).
 - :bug: Node-RED: a subscribe node whose subscription the PLC refuses after the call returned (an OPC UA server
   out of subscriptions) reports the error on the node, instead of an uncaught exception that stopped Node-RED. See
   [ciplink subscribe](node-red.md#ciplink-subscribe).
