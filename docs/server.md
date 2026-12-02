@@ -628,13 +628,14 @@ tags = ["PLC1/Line1.Speed", "PLC1/Line1.Count", "Line2/Tank.Level"]
 # username = "ciplink"
 # password = "change-me"
 # keep_alive_s = 30
-# qos = 0                            # QoS of DDATA, 0 or 1
+# qos = 0                            # JSON mode only: 1 publishes the values at QoS 1
 # write_token = "scada"              # turns DCMD writes on, with this token's write patterns
 # mode = "sparkplug"                 # or "json" (see below)
 ```
 
 `tags` are named as clients name them (qualified, or unqualified with one PLC) and are read at tier 1 all the time,
-like a screen that never closes, at their poll group's rate. A broker that cannot be reached does not stop the
+like a screen that never closes, at their poll group's rate; at most `max_tags_per_sub` of them, or the server does
+not start. A broker that cannot be reached does not stop the
 server: it tries again every 2 seconds and logs why it failed. `group_id` and `edge_node_id` must not contain `/`,
 `+` or `#`, nor `topic_prefix` `+` or `#`. The broker is a host name or an IPv4 address (an IPv6 literal such as
 `[::1]` is not supported; give the broker a host name).
@@ -652,7 +653,8 @@ named as the PLC.
 | NCMD | `spBv1.0/<group>/NCMD/<node>` (subscribed) | `Node Control/Rebirth` = true: NBIRTH and every DBIRTH again |
 | DCMD | `spBv1.0/<group>/DCMD/<node>/+` (subscribed only with `write_token`) | writes, see below |
 
-Births and DDEATH use QoS 0, the NDEATH QoS 1 and DDATA the configured `qos`; nothing is retained. While the
+Births, DDATA and DDEATH use QoS 0 (as Sparkplug B requires; `qos = 1` is refused in this mode) and the NDEATH
+QoS 1; nothing is retained. While the
 broker is away nothing is queued: the reconnect publishes a new NBIRTH and DBIRTHs with the current values. A
 message that does not fit in the client's send queue (a slow broker) is dropped with a warning; the gap in `seq`
 tells the host to ask for a rebirth.

@@ -662,6 +662,9 @@ fn parse_mqtt(
         Some(Some(q @ (0 | 1))) => q as u8,
         Some(_) => return Err("mqtt.qos must be 0 or 1".into()),
     };
+    if qos == 1 && mode == MqttMode::Sparkplug {
+        return Err("mqtt.qos = 1 needs mode = \"json\" (Sparkplug B sends DDATA at QoS 0)".into());
+    }
     let keep_alive_s = match table.get("keep_alive_s").map(Json::as_u64) {
         None => 30,
         Some(Some(s)) if s > 0 => s,
@@ -674,6 +677,13 @@ fn parse_mqtt(
             .collect::<Result<_, _>>()?,
         _ => return Err("mqtt needs tags, a list of tag names".into()),
     };
+    if names.len() > config.max_tags_per_sub {
+        return Err(format!(
+            "mqtt.tags: {} tags, more than server.max_tags_per_sub ({})",
+            names.len(),
+            config.max_tags_per_sub
+        ));
+    }
     let mut tags: Vec<(String, String)> = Vec::new();
     for name in names {
         let (plc, tag) = config
@@ -1039,6 +1049,23 @@ qos = 2
             ))
             .contains("0 or 1")
         );
+        assert!(
+            err(&format!(
+                "{ok}tags = []
+qos = 1
+"
+            ))
+            .contains("mode = \"json\"")
+        );
+        let few = parse(&format!(
+            "[server]
+max_tags_per_sub = 1
+{plc}[mqtt]
+{ok}tags = [\"A\", \"B\"]
+"
+        ))
+        .unwrap_err();
+        assert!(few.contains("more than server.max_tags_per_sub (1)"), "{few}");
         assert!(
             err(&format!(
                 "{ok}tags = []

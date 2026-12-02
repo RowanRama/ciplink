@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- :bug: Tag server, MQTT: an `[mqtt]` tag list longer than `max_tags_per_sub` stops the start with a message,
+  instead of a publisher that never sent a value, and `qos = 1` is refused in Sparkplug mode, where DDATA must go
+  out at QoS 0. See [MQTT and Sparkplug B](server.md#mqtt-and-sparkplug-b).
 - :bug: Tag server: page learning is capped (1000 pages, paths up to 256 bytes, `max_tags_per_sub` tags per page,
   100,000 in all) and a page subscription gets at most `max_tags_per_sub` tags, so a client can no longer grow
   `pages_file` without end. A momentary release of a button the connection did not press now counts toward
