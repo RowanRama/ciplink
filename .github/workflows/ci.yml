@@ -50,6 +50,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
+      # the Node addon's napi code builds only with its feature (see crates/ciplink-node/Cargo.toml)
+      - run: cargo check -p ciplink-node --features addon --all-targets
 
   # the frozen reference driver, the fixtures and tables generated from it, the generated C header and hardware page
   generated:
@@ -175,6 +177,39 @@ jobs:
         run: cargo build --release -p ciplink-ffi
       - name: dotnet test
         run: dotnet test bindings/dotnet
+
+  # the Node.js binding: the addon (crates/ciplink-node) built by the napi CLI, its TypeScript, the example's type
+  # check and the node:test suite against ciplink-sim. Node 18 is the oldest supported.
+  node:
+    name: node ${{ matrix.node }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: ["24"]
+        include:
+          - { os: ubuntu-latest, node: "18" }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: bindings/node
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+      - name: cargo clippy (the addon feature)
+        run: cargo clippy -p ciplink-node --features addon --all-targets -- -D warnings
+      - run: npm ci
+      - name: build the native addon and the TypeScript
+        run: npm run build
+      - run: npm run typecheck
+      - run: npm test
 
   # the wiki builds without warnings: no broken links, missing pages or failed API docs
   docs:

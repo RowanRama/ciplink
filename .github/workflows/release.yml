@@ -1,7 +1,7 @@
 name: release
 
 # Push a tag like v0.3.0 to build, test and publish ciplink: wheels and an sdist to PyPI, the ciplink crate to
-# crates.io, the C# binding to NuGet, and a GitHub release with the C header, prebuilt C libraries and the
+# crates.io, the C# binding to NuGet, the Node.js binding to npm, and a GitHub release with the C header, prebuilt C libraries and the
 # ciplink-server executables.
 # See "Releasing" in CONTRIBUTING.md.
 on:
@@ -25,12 +25,13 @@ jobs:
       - name: Check the tag matches every package version
         shell: python
         run: |
-          import os, re, tomllib
+          import json, os, re, tomllib
           tag = os.environ["GITHUB_REF_NAME"]
           versions = {
               "python/ciplink/_version.py": re.search(r'__version__ = "(.+)"', open("python/ciplink/_version.py").read())[1],
               "Cargo.toml": tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"],
               "Ciplink.csproj": re.search(r"<Version>(.+)</Version>", open("bindings/dotnet/Ciplink/Ciplink.csproj").read())[1],
+              "bindings/node/package.json": json.load(open("bindings/node/package.json"))["version"],
               "crates/ciplink-server/Cargo.toml (ciplink)": tomllib.load(open("crates/ciplink-server/Cargo.toml", "rb"))["dependencies"]["ciplink"]["version"],
           }
           bad = {f: v for f, v in versions.items() if f"v{v}" != tag}
@@ -214,6 +215,104 @@ jobs:
         run: dotnet nuget push nupkg/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
         env:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+
+  # the Node.js addon per platform (napi-rs), each loaded and smoke-tested on its own runner. Linux builds on 22.04
+  # so the addon needs only glibc 2.35. The linux-x64 job also keeps the JavaScript, the types and the loader.
+  node:
+    needs: version
+    name: node ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, platform: win32-x64-msvc }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, platform: linux-x64-gnu, js: true }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, platform: linux-arm64-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin, platform: darwin-arm64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: bindings/node
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Build the addon
+        run: npm run build -- --target ${{ matrix.target }}
+      - name: Load it and check its ABI
+        run: node -e "console.log(require('.').version())"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: node-${{ matrix.platform }}
+          path: bindings/node/native/ciplink.${{ matrix.platform }}.node
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: matrix.js
+        with:
+          name: node-js
+          path: |
+            bindings/node/dist/
+            bindings/node/native/index.js
+            bindings/node/native/index.d.ts
+          if-no-files-found: error
+
+  # npm: one optional package per platform (ciplink-win32-x64-msvc, ...) and ciplink itself, which depends on them.
+  # Inert until the maintainer adds the NPM_TOKEN secret (an npm automation token) to the `npm` environment: without
+  # it the packages are still assembled and checked, and nothing is published.
+  npm:
+    needs: [node, wheels, sdist]
+    runs-on: ubuntu-latest
+    environment: npm
+    defaults:
+      run:
+        working-directory: bindings/node
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: node-*-*
+          merge-multiple: true
+          path: bindings/node/artifacts/
+      - uses: actions/download-artifact@v8
+        with:
+          name: node-js
+          path: bindings/node/
+      - name: Put each addon in its platform package
+        run: |
+          npx napi create-npm-dirs
+          npx napi artifacts --output-dir artifacts
+          for p in win32-x64-msvc linux-x64-gnu linux-arm64-gnu darwin-arm64; do
+            test -f "npm/$p/ciplink.$p.node" || { echo "missing npm/$p/ciplink.$p.node"; exit 1; }
+          done
+          npm pack --dry-run
+      - name: No NPM_TOKEN secret, nothing published
+        if: env.NODE_AUTH_TOKEN == ''
+        run: echo "::notice::NPM_TOKEN is not set in the npm environment; the npm packages were built but not published"
+      - name: npm publish
+        if: env.NODE_AUTH_TOKEN != ''
+        run: |
+          for p in win32-x64-msvc linux-x64-gnu linux-arm64-gnu darwin-arm64; do
+            (cd "npm/$p" && npm publish --access public)
+          done
+          # ciplink depends on every platform package, optionally: npm installs the one for its platform
+          node -e "
+            const fs = require('fs'), pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+            pkg.optionalDependencies = Object.fromEntries(fs.readdirSync('npm').map((p) => ['ciplink-' + p, pkg.version]))
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n')"
+          npm publish --access public
 
   github-release:
     needs: [ffi, pypi]
