@@ -597,6 +597,38 @@ fn a_link_lost_mid_write_reports_what_may_have_been_applied() {
         second.message
     );
     assert!(r[2].error.as_ref().unwrap().message.contains("not sent"));
+    assert_eq!(sim.bytes(S7Area::Marker, 0, 200).unwrap(), [1; 200]);
+    assert_eq!(sim.bytes(S7Area::Marker, 400, 200).unwrap(), [0; 200]);
+
+    // the first reply is withheld: the write was sent, so it may have been applied (it was), not "not sent"
+    sim.set_bytes(S7Area::Marker, 0, &[0; 600]).unwrap();
+    assert!(d.open().unwrap());
+    sim.inject(S7Fault::DropReplies(1));
+    let long = Value::Array(vec![Value::USInt(2); 200]);
+    let r = d
+        .write(&[
+            ("MB0{200}", long.clone()),
+            ("MB200{200}", long.clone()),
+            ("MB400{200}", long),
+        ])
+        .unwrap();
+    let first = r[0].error.as_ref().unwrap();
+    assert_eq!(first.kind, ErrorKind::Comm);
+    assert!(
+        first.message.contains("may have been applied"),
+        "{}",
+        first.message
+    );
+    for later in &r[1..] {
+        let e = later.error.as_ref().unwrap();
+        assert!(e.message.contains("not sent"), "{}", e.message);
+    }
+    assert_eq!(sim.bytes(S7Area::Marker, 0, 200).unwrap(), [2; 200]);
+    assert_eq!(sim.bytes(S7Area::Marker, 200, 400).unwrap(), [0; 400]);
+
+    // not connected: nothing is sent, so the call fails as a whole
+    let err = d.write(&[("MB0", Value::USInt(3))]).unwrap_err();
+    assert!(matches!(err, Error::Comm { .. }), "{err}");
 }
 
 #[test]

@@ -202,23 +202,33 @@ impl S7 {
     /// Sends one PDU and returns the reply PDU (its DT frames joined). Every failure drops the link: the session
     /// reconnects.
     fn transact(&mut self, request: &[u8]) -> Result<Vec<u8>> {
+        self.exchange(request).map_err(|(error, _)| error)
+    }
+
+    /// [`transact`](Self::transact), the error telling whether the request went out: false when it did not (not
+    /// connected, or the send failed before its last byte), so the CPU cannot have acted on it; true when it was
+    /// sent and the reply is missing or bad, so a write may have been applied.
+    fn exchange(&mut self, request: &[u8]) -> std::result::Result<Vec<u8>, (Error, bool)> {
         let timeout = self.options.socket_timeout;
         let endpoint = format!("{}:{}", self.host, self.port);
         let traffic = Arc::clone(&self.traffic);
         let Some(stream) = self.stream.as_mut() else {
-            return Err(Error::comm(
-                CommKind::NotConnected,
-                "not connected: call open() first",
+            return Err((
+                Error::comm(CommKind::NotConnected, "not connected: call open() first"),
+                false,
             ));
         };
         let frames = pdu::dt_frames(request, self.tpdu);
         let start = Instant::now();
         traffic.sent(&frames);
+        if let Err(e) = stream.write_all(&frames).and_then(|()| stream.flush()) {
+            self.set_link(None);
+            return Err((
+                Error::comm(CommKind::of_io(&e), format!("S7 send failed: {e}")),
+                false,
+            ));
+        }
         let result = (|| -> Result<Vec<u8>> {
-            stream
-                .write_all(&frames)
-                .and_then(|()| stream.flush())
-                .map_err(|e| Error::comm(CommKind::of_io(&e), format!("S7 send failed: {e}")))?;
             let mut raw = Vec::new();
             let mut reply = Vec::new();
             loop {
@@ -261,7 +271,10 @@ impl S7 {
             }
             Ok(reply)
         })();
-        result.inspect_err(|_| self.set_link(None))
+        result.map_err(|error| {
+            self.set_link(None);
+            (error, true)
+        })
     }
 
     fn bad(&self, e: WireError) -> Error {
@@ -468,9 +481,10 @@ impl S7 {
         for (n, group) in groups.iter().enumerate() {
             let reference = self.next_reference();
             let request = pdu::write_request(reference, &pieces[group.clone()]);
-            let outcome = self
-                .transact(&request)
-                .and_then(|reply| self.parse(&reply, |r| pdu::parse_write_reply(r, group.len())));
+            let outcome = self.exchange(&request).and_then(|reply| {
+                self.parse(&reply, |r| pdu::parse_write_reply(r, group.len()))
+                    .map_err(|error| (error, true))
+            });
             match outcome {
                 Ok(Ok(codes)) => {
                     for (k, code) in group.clone().zip(codes) {
@@ -486,10 +500,11 @@ impl S7 {
                         errors[owner[k]].get_or_insert_with(|| header_error(error));
                     }
                 }
-                // nothing was sent yet: the call fails as a read would
-                Err(error) if n == 0 => return Err(error),
-                // the link was lost mid-call: Ok, so the caller sees which items were already applied
-                Err(error) => {
+                // nothing was sent: the call fails as a read would
+                Err((error, false)) if n == 0 => return Err(error),
+                // the link was lost mid-call, or the reply to a request sent is missing: Ok, so the caller sees which
+                // items were applied, which may have been and which were not sent
+                Err((error, sent)) => {
                     let sent_before = group.start;
                     for (t, slot) in errors.iter_mut().enumerate() {
                         let first = owner.iter().position(|&o| o == t).unwrap_or(0);
@@ -498,7 +513,9 @@ impl S7 {
                             continue;
                         }
                         let tag = entries[targets[t].0].0;
-                        let message = if first < group.end {
+                        // partly written by an earlier request, or in the request sent
+                        let in_flight = first < group.start || (sent && first < group.end);
+                        let message = if in_flight {
                             format!("{error} (the write may have been applied)")
                         } else {
                             format!("'{tag}': not sent: {error}")
