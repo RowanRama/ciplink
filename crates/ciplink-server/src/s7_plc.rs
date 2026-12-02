@@ -136,6 +136,7 @@ impl Plc for S7Plc {
                     member: false,
                     instance_id: None,
                     structure_size: string.then_some(a.data_type.size() as u64),
+                    bool_words: false,
                 };
                 (name.clone(), node)
             })
@@ -201,17 +202,20 @@ mod tests {
         .unwrap();
         let server = sim.serve("127.0.0.1:0").unwrap();
         let s7 = json!({"slot": 2, "tags": {
-            "Speed": "DB1.DBD0:REAL", "Label": "DB1.DBB4:STRING[10]", "Counts": "DB1.DBW20:INT{3}", "Run": "M0.0"}});
+            "Speed": "DB1.DBD0:REAL", "Label": "DB1.DBB4:STRING[10]", "Counts": "DB1.DBW20:INT{3}", "Run": "M0.0",
+            "Longs": "DB1.DBD24:DWORD{2}"}});
         let mut plc =
             crate::factory(false)(&cfg(format!("127.0.0.1:{}", server.port()), s7)).unwrap();
         plc.open().unwrap();
         assert_eq!(plc.connection_size(), 0);
         let catalog = plc.catalog();
         let names: Vec<&String> = catalog.tags.keys().collect();
-        assert_eq!(names, ["Speed", "Label", "Counts", "Run"]);
+        assert_eq!(names, ["Speed", "Label", "Counts", "Run", "Longs"]);
         assert_eq!(catalog.info("Speed").unwrap().type_name, "REAL");
         assert_eq!(catalog.info("Label").unwrap().kind, Kind::String);
         assert_eq!(catalog.info("Counts").unwrap().dims, vec![3]);
+        let longs = catalog.info("Longs").unwrap(); // integers, not a Logix BOOL array
+        assert_eq!((longs.client_type(), longs.client_dims()), ("DWORD", vec![2]));
 
         let r = plc.read(&["Speed", "Label", "MW100", "Nope"]).unwrap();
         assert_eq!(r[0].tag, "Speed");

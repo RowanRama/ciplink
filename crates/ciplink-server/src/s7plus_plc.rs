@@ -44,6 +44,7 @@ fn node_of(tag: &S7Tag, member: bool) -> Node {
         member,
         instance_id: None,
         structure_size: None,
+        bool_words: false,
     }
 }
 

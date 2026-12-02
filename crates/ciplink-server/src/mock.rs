@@ -844,6 +844,7 @@ fn node(def: &Def, member: bool, instance_id: Option<u32>, udts: &IndexMap<Strin
         member,
         instance_id,
         structure_size,
+        bool_words: true,
     }
 }
 
@@ -1109,6 +1110,7 @@ mod tests {
                 member: false,
                 instance_id: Some(2),
                 structure_size: None,
+                bool_words: true,
             }
         );
         assert_eq!(c.types["Tank"].public, ["Level", "Temp", "Valve"]);

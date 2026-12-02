@@ -824,13 +824,13 @@ impl Build<'_> {
         reference: ReferenceTypeId,
     ) {
         let scalar = Scalar::of(node.client_type());
-        // S7comm-plus reads a WORD as an integer; Logix as a list of BOOLs (Modbus has no bit strings)
+        // Logix reads a WORD as a list of BOOLs; S7 and S7comm-plus as an integer (Modbus has no bit strings)
         let bools = self
             .shared
             .config
             .plcs
             .get(self.plc)
-            .is_some_and(|p| p.protocol != "s7plus");
+            .is_some_and(|p| p.protocol == "logix");
         let bits = match node.client_type() {
             "BYTE" if bools => 8,
             "WORD" if bools => 16,

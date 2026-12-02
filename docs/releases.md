@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- :bug: Tag server, classic S7 PLCs: OPC UA writes to a BYTE, WORD, DWORD or LWORD tag and reads of an array of
+  them failed with `BadTypeMismatch`, and a DWORD array (S7 or S7comm-plus) was shown to clients as a BOOL array.
+  Only Logix holds bit strings as lists of BOOLs.
 - :bug: Tag server: a client that sent half a request could stop the server from ever stopping (no NDEATH, pressed
   buttons not released, the audit log not flushed). HTTP connections now get `hello_timeout_ms` to send a request's
   headers, at most `max_sessions` + 64 are open at once (TLS handshakes included), and on a stop the requests in

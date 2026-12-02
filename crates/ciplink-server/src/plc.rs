@@ -77,12 +77,14 @@ pub struct Node {
     pub instance_id: Option<u32>,
     /// Bytes of a value of a structure or string type.
     pub structure_size: Option<u64>,
+    /// The protocol holds a BOOL array in DWORDs (Logix): a `DWORD` array is a BOOL array.
+    pub bool_words: bool,
 }
 
 impl Node {
-    /// A BOOL array: a DWORD array.
+    /// A BOOL array: a DWORD array where the protocol holds BOOL arrays in DWORDs.
     pub fn bool_array(&self) -> bool {
-        self.type_name == "DWORD" && !self.dims.is_empty()
+        self.bool_words && self.type_name == "DWORD" && !self.dims.is_empty()
     }
 
     /// The type as clients see it: `BOOL` for a BOOL array, `STRING` for any string type.
@@ -380,6 +382,7 @@ fn node_of(data_type: &TypeRef, dims: Vec<u64>, member: bool, instance_id: Optio
         member,
         instance_id,
         structure_size,
+        bool_words: true,
     }
 }
 
@@ -511,6 +514,7 @@ mod tests {
             member,
             instance_id: None,
             structure_size: None,
+            bool_words: true,
         }
     }
 
@@ -536,6 +540,7 @@ mod tests {
                 member: false,
                 instance_id: Some(5),
                 structure_size: Some(8),
+                bool_words: true,
             },
         );
         let mut types = IndexMap::new();

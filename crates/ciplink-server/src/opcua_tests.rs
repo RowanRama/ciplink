@@ -547,6 +547,52 @@ async fn bit_strings_are_unsigned_integers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn s7_bit_strings_are_plain_integers() {
+    // classic S7 reads and writes a WORD, a WORD[2] and a DWORD[2] as integers, not as lists of BOOLs
+    let lines = "grace_s = 0\n\n[opcua]\nport = 0\nsecurity = [\"None\"]\n";
+    let extra = format!("protocol = \"s7\"\n{WRITABLE}");
+    let server = Make {
+        server: lines,
+        extra: &extra,
+        ..Make::default()
+    }
+    .start(|f| {
+        let mut fake = f["PLC1"].lock();
+        crate::testing::plant(&mut fake);
+        let s7 = |t: &str, dims: &[u64]| Node {
+            bool_words: false,
+            ..atomic(t, dims)
+        };
+        fake.tags.insert("SpeedWord".into(), s7("WORD", &[]));
+        fake.tags.insert("SpeedWords".into(), s7("WORD", &[2]));
+        fake.tags.insert("SpeedLongs".into(), s7("DWORD", &[2]));
+        fake.set("SpeedWord", Value::UInt(5));
+        let words = vec![Value::UInt(1), Value::UInt(0x8001)];
+        fake.set("SpeedWords", Value::Array(words));
+        let longs = vec![Value::UDInt(7), Value::UDInt(8)];
+        fake.set("SpeedLongs", Value::Array(longs));
+    });
+    server.connected("PLC1").await;
+    let ua = connect(&server, SecurityPolicy::None, user("hmi1", "s3cret")).await;
+    browsable(&ua).await;
+    assert_eq!(
+        ua.read("PLC1/SpeedWord").await.value,
+        Some(Variant::UInt16(5))
+    );
+    let Some(Variant::Array(words)) = ua.read("PLC1/SpeedWords").await.value else {
+        panic!("SpeedWords");
+    };
+    assert_eq!(words.values, [Variant::UInt16(1), Variant::UInt16(0x8001)]);
+    let Some(Variant::Array(longs)) = ua.read("PLC1/SpeedLongs").await.value else {
+        panic!("SpeedLongs");
+    };
+    assert_eq!(longs.values, [Variant::UInt32(7), Variant::UInt32(8)]);
+
+    assert_eq!(ua.write("PLC1/SpeedWord", 6u16).await, StatusCode::Good);
+    assert_eq!(server.fake().written(), [("SpeedWord".to_owned(), json!(6))]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tokens_named_anonymous_are_not_anonymous_sessions() {
     let server = server(
         "security = [\"None\"]\nanonymous = true\n\n\

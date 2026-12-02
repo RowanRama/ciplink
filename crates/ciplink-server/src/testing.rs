@@ -34,6 +34,7 @@ pub fn atomic(type_name: &str, dims: &[u64]) -> Node {
         member: false,
         instance_id: None,
         structure_size: None,
+        bool_words: true,
     }
 }
 
