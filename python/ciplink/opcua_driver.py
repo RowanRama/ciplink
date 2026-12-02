@@ -47,7 +47,9 @@ class OpcUaDriver(_Session):
     :param pki_dir: the PKI directory (own certificate, ``trusted/`` and ``rejected/`` server certificates); None is
                     per user: ``ciplink/opcua-pki`` in ``%LOCALAPPDATA%`` on Windows, else in ``$XDG_DATA_HOME``
                     (or ``~/.local/share``)
-    :param trust_server_certs: accept any server certificate (else it must be in ``pki_dir/trusted``)
+    :param trust_server_certs: development only: accept any server certificate unchecked; by default it must be in
+                               ``pki_dir/trusted`` and valid (an unknown one is refused and kept in
+                               ``pki_dir/rejected``: move it to ``trusted/`` to trust it)
     :param timeout: seconds to wait for each request
     :param reconnect: reconnect in the background when the link is lost
     :param keep_alive: seconds of idle time before a keep-alive read, None for none
@@ -56,7 +58,7 @@ class OpcUaDriver(_Session):
     def __init__(self, url: str, *, security_policy: str = "None", security_mode: str = "None",
                  username: Optional[str] = None, password: Optional[str] = None,
                  certificate_path: Optional[str] = None, private_key_path: Optional[str] = None,
-                 pki_dir: Optional[str] = None, trust_server_certs: bool = True, timeout: float = 10.0,
+                 pki_dir: Optional[str] = None, trust_server_certs: bool = False, timeout: float = 10.0,
                  reconnect: bool = True, keep_alive: Optional[float] = 30.0, max_queue: Optional[int] = None,
                  request_deadline: Optional[float] = None, hex_dump: bool = False):
         self._init_session()

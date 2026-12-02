@@ -39,7 +39,8 @@ void run_opcua_tests() {
 
     run("opcua_identity_and_security", [&] {
         ciplink::OpcUa user(url, "{\"username\": \"operator\", \"password\": \"secret\", \"timeout\": 5, "
-                                 "\"security_policy\": \"Basic256Sha256\", \"security_mode\": \"SignAndEncrypt\"}");
+                                 "\"security_policy\": \"Basic256Sha256\", \"security_mode\": \"SignAndEncrypt\", "
+                                 "\"trust_server_certs\": true}");
         user.open();
         CHECK(user.read_tag("ns=2;s=Line1.Running").value.as_bool());
         ciplink::OpcUa wrong(url, "{\"username\": \"operator\", \"password\": \"nope\", \"reconnect\": false}");

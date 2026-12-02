@@ -53,6 +53,7 @@ test('identities and a signed, encrypted channel', async () => {
     securityMode: 'SignAndEncrypt',
     username: 'operator',
     password: 'secret',
+    trustServerCerts: true, // the simulator's self-signed certificate
   })
   await ua.open()
   assert.equal((await ua.read(node('Line1.Running'))).value, true)

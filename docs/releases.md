@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- :warning: OPC UA client: a signed or encrypted connection now verifies the server certificate by default
+  (`trust_server_certs` defaults to false in every binding): it must be in `pki_dir/trusted` and valid, and an
+  unknown one is refused and left in `pki_dir/rejected` for you to check and move to `trusted/`. Accepting any
+  certificate is an explicit, development-only opt-in: `trust_server_certs=True` (Go `TrustServerCerts`, which
+  replaces `NoTrustServerCerts`). See [Security and identity](opcua-client.md#security-and-identity).
 - :bug: OPC UA client: a write split at the server's `MaxNodesPerWrite` whose later request gets no answer (a lost
   connection, the timeout) returns the statuses the server already confirmed, marks the writes of the request in
   flight "the write may have been applied" and the rest "not sent", instead of failing the whole call. See

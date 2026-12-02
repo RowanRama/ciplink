@@ -486,7 +486,7 @@ Options (C keys; C# properties of `OpcUaOptions` in brackets):
 | `username`, `password` (`Username`, `Password`) | `null` | a username identity; anonymous without |
 | `certificate_path`, `private_key_path` (`CertificatePath`, `PrivateKeyPath`) | `null` | the client certificate and key (both or neither), absolute or relative to `pki_dir`; a self-signed one is made there without |
 | `pki_dir` (`PkiDir`) | per user ([OPC UA client](opcua-client.md#security-and-identity)) | own certificate, trusted and rejected server certificates |
-| `trust_server_certs` (`TrustServerCerts`) | `true` | accept any server certificate; `false` requires it in `pki_dir/trusted` |
+| `trust_server_certs` (`TrustServerCerts`) | `false` | the server certificate must be in `pki_dir/trusted` and valid; `true` accepts any (development only) |
 | `timeout` (`Timeout`) | `10` | seconds per request |
 | `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline` | as Logix | see the table above |
 

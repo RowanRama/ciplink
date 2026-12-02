@@ -698,6 +698,7 @@ fn basic256sha256_signed_and_encrypted() {
             options()
                 .with_security(SecurityPolicy::Basic256Sha256, mode)
                 .with_pki_dir(Some(pki.clone()))
+                .with_trust_server_certs(true)
                 .with_user(Some("operator".into()), Some("secret".into())),
             SessionOptions::off(),
         )
@@ -719,6 +720,40 @@ fn basic256sha256_signed_and_encrypted() {
     )
     .expect("driver");
     assert!(d.open().is_err());
+}
+
+#[test]
+fn an_unknown_server_certificate_is_refused_until_trusted() {
+    let sim = sim();
+    let pki = std::env::temp_dir().join(format!("ciplink-test-opcua-trust-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&pki);
+    let driver = || {
+        OpcUaDriver::with_session(
+            &sim.url(),
+            options()
+                .with_security(SecurityPolicy::Basic256Sha256, SecurityMode::SignAndEncrypt)
+                .with_pki_dir(Some(pki.clone())),
+            SessionOptions::off(),
+        )
+        .expect("driver")
+    };
+    // the default verifies: the simulator's certificate is unknown, so it is refused and kept in rejected/
+    let e = driver().open().expect_err("an unknown certificate");
+    assert_eq!(e.comm_kind(), Some(CommKind::Tls), "{e}");
+    let rejected: Vec<_> = std::fs::read_dir(pki.join("rejected"))
+        .expect("rejected/")
+        .map(|f| f.expect("entry").path())
+        .collect();
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    // trusting it (moving it to trusted/) lets the client connect
+    let name = rejected[0].file_name().expect("name");
+    std::fs::rename(&rejected[0], pki.join("trusted").join(name)).expect("trust");
+    let d = driver();
+    assert!(d.open().expect("open after trust"));
+    let count = sim.node_id("Line1.Count");
+    assert_eq!(read_one(&d, &count).value, Some(Value::DInt(-300)));
+    d.close().expect("close");
+    let _ = std::fs::remove_dir_all(&pki);
 }
 
 #[test]

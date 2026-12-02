@@ -49,7 +49,10 @@ public final class OpcUaOptions extends DriverOptions<OpcUaOptions> {
         return put("pki_dir", dir);
     }
 
-    /** Accept any server certificate (the default); false requires it in pkiDir/trusted and valid. */
+    /**
+     * Development only: accept any server certificate unchecked. False (the default) requires it in pkiDir/trusted
+     * and valid; an unknown one is refused and kept in pkiDir/rejected, from where moving it to trusted trusts it.
+     */
     public OpcUaOptions trustServerCerts(boolean trust) {
         return put("trust_server_certs", trust);
     }

@@ -13,8 +13,8 @@ use ciplink_core::opcua::{OpcUaDriver, OpcUaOptions};
 /// or `"SignAndEncrypt"`, default `"None"`), `username` and `password` (a username identity; anonymous without),
 /// `certificate_path` and `private_key_path` (the client certificate, absolute or relative to `pki_dir`, both or
 /// neither; default a self-signed one made on first use), `pki_dir` (default per user: `ciplink/opcua-pki` in
-/// `%LOCALAPPDATA%` on Windows, else in `$XDG_DATA_HOME` or `~/.local/share`), `trust_server_certs` (accept any
-/// server certificate, true), `timeout` (seconds per request, 10), and `reconnect`, `reconnect_min`,
+/// `%LOCALAPPDATA%` on Windows, else in `$XDG_DATA_HOME` or `~/.local/share`), `trust_server_certs` (development only:
+/// accept any server certificate unchecked; default false: it must be in `pki_dir/trusted` and valid), `timeout` (seconds per request, 10), and `reconnect`, `reconnect_min`,
 /// `reconnect_max`, `keep_alive`, `max_queue`, `request_deadline` as [`ciplink_logix_new`] (`hex_dump` is accepted
 /// and has no effect: the library does not expose its frames). A malformed URL or option is a [`CiplinkStatus::Request`] or
 /// [`CiplinkStatus::InvalidArgument`] error.

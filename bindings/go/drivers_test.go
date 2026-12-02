@@ -372,7 +372,7 @@ func TestOPCUAReadsWritesAndBrowses(t *testing.T) {
 func TestOPCUAIdentitiesAndAnEncryptedChannel(t *testing.T) {
 	_, url, node := opcuaSim(t)
 	ua := must(NewOPCUA(url, OPCUAOptions{SecurityPolicy: "Basic256Sha256", SecurityMode: "SignAndEncrypt",
-		Username: "operator", Password: "secret"}))
+		Username: "operator", Password: "secret", TrustServerCerts: true}))
 	defer ua.Close()
 	ok(t, ua.Open())
 	equal(t, must(ua.ReadTag(testCtx(t), node("Line1.Running"))).Value, true)

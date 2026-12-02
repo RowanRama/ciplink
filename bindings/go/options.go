@@ -270,8 +270,10 @@ type OPCUAOptions struct {
 	CertificatePath, PrivateKeyPath string
 	// PKIDir is the certificate store (default per user).
 	PKIDir string
-	// NoTrustServerCerts rejects server certificates not in the store (by default any is accepted).
-	NoTrustServerCerts bool
+	// TrustServerCerts, development only, accepts any server certificate unchecked. By default it must be in
+	// PKIDir/trusted and valid; an unknown one is refused and kept in PKIDir/rejected, from where moving it to
+	// trusted trusts it.
+	TrustServerCerts bool
 }
 
 func (u OPCUAOptions) json() string {
@@ -285,8 +287,8 @@ func (u OPCUAOptions) json() string {
 			o[k] = v
 		}
 	}
-	if u.NoTrustServerCerts {
-		o["trust_server_certs"] = false
+	if u.TrustServerCerts {
+		o["trust_server_certs"] = true
 	}
 	return o.json()
 }

@@ -514,7 +514,10 @@ export interface OpcUaOptions extends SessionOptions {
   privateKeyPath?: string | null
   /** The PKI directory; default per user ("ciplink/opcua-pki" in %LOCALAPPDATA%, or $XDG_DATA_HOME / ~/.local/share). */
   pkiDir?: string | null
-  /** Accept any server certificate (default true); false requires it in pkiDir/trusted and valid. */
+  /**
+   * Development only: accept any server certificate unchecked. False (the default) requires it in pkiDir/trusted and
+   * valid; an unknown one is refused and kept in pkiDir/rejected, from where moving it to trusted trusts it.
+   */
   trustServerCerts?: boolean
 }
 

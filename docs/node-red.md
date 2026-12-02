@@ -63,7 +63,7 @@ Options by driver, for example:
 | Modbus TCP | `{"mapFile": "/data/pumps.csv", "wordOrder": "CDAB"}` (see [Modbus](modbus.md)) |
 | S7comm-plus | `{"tlsFingerprint": "AB:CD:..."}` (see [S7-1500 and S7-1200](s7plus.md)) |
 | S7 classic | `{"rack": 0, "slot": 2}` (see [S7](s7.md)) |
-| OPC UA | `{"timeout": 5000, "securityPolicy": "Basic256Sha256", "securityMode": "SignAndEncrypt", "trustServerCerts": false}` (see [OPC UA client](opcua-client.md)) |
+| OPC UA | `{"timeout": 5000, "securityPolicy": "Basic256Sha256", "securityMode": "SignAndEncrypt"}` (the server certificate must be in the PKI directory's `trusted/`) (see [OPC UA client](opcua-client.md)) |
 
 ## ciplink read
 

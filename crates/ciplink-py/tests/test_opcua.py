@@ -107,7 +107,7 @@ def test_browse(sim, ua):
 
 def test_identities_and_security(sim):
     with OpcUaDriver(sim.url, username="operator", password="secret", security_policy="Basic256Sha256",
-                     security_mode="SignAndEncrypt", reconnect=False) as ua:
+                     security_mode="SignAndEncrypt", trust_server_certs=True, reconnect=False) as ua:
         assert ua.read(sim.node("Line1.Running")).value is True
     with pytest.raises(CommError):
         with OpcUaDriver(sim.url, username="operator", password="wrong", reconnect=False):

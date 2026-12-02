@@ -26,13 +26,16 @@ def main(argv=None):
     parser.add_argument("--security-mode", default="None")
     parser.add_argument("--username")
     parser.add_argument("--password")
+    parser.add_argument("--trust-server-certs", action="store_true",
+                        help="accept any server certificate (development only; by default it must be in the PKI "
+                             "directory's trusted/)")
     args = parser.parse_args(argv)
 
     from ciplink import OpcUaDriver
 
     run = hwlib.Run("OPC UA", "OPC UA (opc.tcp)")
     ua = OpcUaDriver(args.address, security_policy=args.security_policy, security_mode=args.security_mode,
-                     username=args.username, password=args.password)
+                     username=args.username, password=args.password, trust_server_certs=args.trust_server_certs)
     device = {}
     if run.step("connect", ua.open, check=lambda ok: None if ok else "the server refused the session"):
         build = run.step("build_info", lambda: ua.read(*BUILD_INFO), check=hwlib.check_tags) or []

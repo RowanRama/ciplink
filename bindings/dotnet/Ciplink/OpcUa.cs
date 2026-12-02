@@ -43,8 +43,11 @@ public sealed class OpcUaOptions : DriverOptions
     /// </summary>
     public string? PkiDir { get; init; }
 
-    /// <summary>Accept any server certificate (the default); false requires it in PkiDir/trusted and valid.</summary>
-    public bool TrustServerCerts { get; init; } = true;
+    /// <summary>
+    /// Development only: accept any server certificate unchecked. False (the default) requires it in PkiDir/trusted
+    /// and valid; an unknown one is refused and kept in PkiDir/rejected, from where moving it to trusted trusts it.
+    /// </summary>
+    public bool TrustServerCerts { get; init; }
 
     internal override void AddTo(IDictionary<string, object?> json)
     {

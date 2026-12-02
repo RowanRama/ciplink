@@ -115,7 +115,7 @@ a session.
 | User name and password | `username`, `password` | `username`, `password` | `Username`, `Password` | anonymous |
 | Client certificate and key | `certificate_path`, `private_key_path` | `certificate_path`, `private_key_path` | `CertificatePath`, `PrivateKeyPath` | a self-signed one in `pki_dir` |
 | PKI directory | `pki_dir` | `pki_dir` | `PkiDir` | per user (below) |
-| Accept any server certificate | `trust_server_certs` | `trust_server_certs` | `TrustServerCerts` | true |
+| Accept any server certificate (development only) | `trust_server_certs` | `trust_server_certs` | `TrustServerCerts` | false |
 | Request timeout (seconds) | `timeout` | `timeout` | `Timeout` | 10 |
 
 - **Policies**: `None`, `Basic256Sha256`, `Aes128_Sha256_RsaOaep` and `Aes256_Sha256_RsaPss`; **modes**: `None`
@@ -130,9 +130,13 @@ a session.
 - **PKI directory**: by default per user, so no other user of the computer can read the client key or plant a
   trusted server certificate: `%LOCALAPPDATA%\ciplink\opcua-pki` on Windows, `$XDG_DATA_HOME/ciplink/opcua-pki`
   (else `~/.local/share/ciplink/opcua-pki`) elsewhere.
-- **Server certificate**: by default any server certificate is accepted (and copied to `pki_dir/trusted`). With
-  `trust_server_certs=False` the server certificate must already be in `pki_dir/trusted` and pass the time, host
-  name and application URI checks; a new one lands in `pki_dir/rejected` and `open` fails.
+- **Server certificate**: with a signed or encrypted channel the server certificate must be in `pki_dir/trusted`
+  and pass the time, host name and application URI checks. The first `open` against a new server fails (a `tls`
+  communication error) and leaves its certificate in `pki_dir/rejected`; after checking it (its thumbprint against
+  the server's own display), move it to `pki_dir/trusted` and open again. `trust_server_certs=True` (Go
+  `TrustServerCerts`, Java `trustServerCerts(true)`, Node.js `trustServerCerts`) accepts any certificate unchecked
+  and copies it to `trusted/`: anyone on the path can then pose as the server, so keep it to development against a
+  simulator. Security mode `None` has no certificate to check.
 - **Identity**: anonymous, or user name and password (the password is encrypted with the server's certificate as
   the endpoint's user token policy asks). X.509 and issued-token identities are not offered.
 

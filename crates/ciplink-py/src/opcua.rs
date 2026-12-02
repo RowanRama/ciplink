@@ -39,7 +39,7 @@ impl Drop for PyOpcUaDriver {
 impl PyOpcUaDriver {
     #[new]
     #[pyo3(signature = (url, security_policy="None", security_mode="None", username=None, password=None,
-                        certificate_path=None, private_key_path=None, pki_dir=None, trust_server_certs=true,
+                        certificate_path=None, private_key_path=None, pki_dir=None, trust_server_certs=false,
                         timeout=10.0, reconnect=true, keep_alive=Some(30.0), max_queue=None,
                         request_deadline=None, hex_dump=false))]
     #[allow(clippy::too_many_arguments)]

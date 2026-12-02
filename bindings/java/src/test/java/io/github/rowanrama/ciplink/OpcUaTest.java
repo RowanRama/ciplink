@@ -64,7 +64,7 @@ class OpcUaTest {
     @Test
     void identitiesAndASignedEncryptedChannel() {
         try (OpcUaDriver ua = new OpcUaDriver(url, new OpcUaOptions().securityPolicy("Basic256Sha256")
-            .securityMode("SignAndEncrypt").user("operator", "secret"))) {
+            .securityMode("SignAndEncrypt").user("operator", "secret").trustServerCerts(true))) {
             ua.open();
             assertEquals(true, ua.read(node("Line1.Running")).value());
         }

@@ -137,6 +137,7 @@ public sealed class OpcUaTests
             SecurityMode = "SignAndEncrypt",
             Username = "operator",
             Password = "secret",
+            TrustServerCerts = true, // the simulator's self-signed certificate
         });
         ua.Open();
         Assert.Equal(true, ua.Read(_sim.Node("Line1.Running")).Value);

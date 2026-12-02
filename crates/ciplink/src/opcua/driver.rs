@@ -188,8 +188,10 @@ pub struct OpcUaOptions {
     /// `%LOCALAPPDATA%\ciplink\opcua-pki` on Windows, `$XDG_DATA_HOME/ciplink/opcua-pki` (else
     /// `~/.local/share/ciplink/opcua-pki`) elsewhere.
     pub pki_dir: Option<PathBuf>,
-    /// Accept any server certificate (and remember it in `trusted/`). False requires the server certificate to be
-    /// in `pki_dir/trusted` and valid (time, host name, application URI). Default true.
+    /// Development only: accept any server certificate unchecked (and remember it in `trusted/`), so anyone in
+    /// the path can pose as the server. False (the default) requires the server certificate to be in
+    /// `pki_dir/trusted` and valid (time, host name, application URI); an unknown one is refused and stored in
+    /// `pki_dir/rejected`, from where moving it to `trusted/` trusts it. Security mode None has no certificate.
     pub trust_server_certs: bool,
     /// Timeout of each request, and of connecting. Default 10 s.
     #[serde(with = "crate::json::secs")]
@@ -206,7 +208,7 @@ impl Default for OpcUaOptions {
             certificate_path: None,
             private_key_path: None,
             pki_dir: None,
-            trust_server_certs: true,
+            trust_server_certs: false,
             timeout: Duration::from_secs(10),
         }
     }
@@ -256,7 +258,7 @@ impl OpcUaOptions {
         self
     }
 
-    /// Accepting any server certificate or only trusted ones.
+    /// Accepting any server certificate (development only) or only trusted ones (the default).
     pub fn with_trust_server_certs(mut self, trust: bool) -> Self {
         self.trust_server_certs = trust;
         self
