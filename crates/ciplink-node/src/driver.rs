@@ -432,6 +432,10 @@ impl NativeDriver {
         if tags.len() != values.len() {
             return Err(invalid("one value per tag"));
         }
+        let unsafe_input: Vec<bool> = values
+            .iter()
+            .map(|v| crate::value::has_unsafe_integer(&v.0))
+            .collect();
         let items: Vec<(&str, Value)> = tags
             .iter()
             .map(String::as_str)
@@ -441,7 +445,11 @@ impl NativeDriver {
         if let Some(t) = token {
             t.add(handle.canceller());
         }
-        env.spawn_future(async move { handle.await.map(crate::value::tags).map_err(core_err) })
+        env.spawn_future(async move {
+            let mut results = handle.await.map_err(core_err)?;
+            crate::value::hint_bigint(&mut results, &unsafe_input);
+            Ok(crate::value::tags(results))
+        })
     }
 
     /// Subscribes to `tags`, polled every `interval` seconds: `callback` gets each batch of changes on the JavaScript

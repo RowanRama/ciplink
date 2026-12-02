@@ -51,7 +51,7 @@ A result is `{ ok, tag, value, type, error }`; `error` is `null` or `{ message, 
 |---|---|---|
 | BOOL, a bit | `boolean` | `boolean` (or 0 / 1) |
 | SINT, INT, DINT, USINT, UINT, UDINT (and Modbus, S7, OPC UA integers up to 32 bits) | `number` | `number` or `bigint` |
-| LINT, ULINT (any 64-bit integer) | `bigint`, always | `bigint`, or a `number` (exact up to 2^53) |
+| LINT, ULINT (any 64-bit integer) | `bigint`, always | `bigint`, or a safe-integer `number` (within ±`Number.MAX_SAFE_INTEGER`) |
 | REAL, LREAL | `number` (NaN and infinities included) | `number` (a whole number works too) |
 | strings | `string` | `string` |
 | raw bytes (a generic message's reply data) | `Buffer` | `Buffer` or `Uint8Array` |
@@ -59,8 +59,11 @@ A result is `{ ok, tag, value, type, error }`; `error` is `null` or `{ message, 
 | UDTs, structures | plain object, members in order | plain object |
 
 A 64-bit tag reads as `bigint` whatever its value, so its type never depends on the data. A `number` written is an
-integer when it is a whole number (`2`, `2.0`), otherwise a float; the driver checks the range against the tag's
-type. `null` and `undefined` are refused (`invalid_argument`).
+integer when it is a safe integer (`2`, `2.0`, up to ±`Number.MAX_SAFE_INTEGER`), otherwise a float; the driver
+checks the range against the tag's type. A whole `number` beyond the safe range may already be a different integer
+than the one written, so it is a float: an integer tag refuses it (`bad_value`, saying to pass a `bigint`), a REAL or
+LREAL tag takes it. Write such integers as `bigint` (`2n ** 53n + 1n`), which is exact. `null` and `undefined` are
+refused (`invalid_argument`).
 
 ## Per driver
 

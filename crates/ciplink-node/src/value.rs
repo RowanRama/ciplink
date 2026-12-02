@@ -4,14 +4,16 @@
 //! a 64-bit tag has one type whatever its value); REAL and LREAL `number` (NaN and infinities included); strings
 //! `string`; raw bytes `Buffer`; arrays `Array`; structures plain objects in member order.
 //!
-//! In (writes): `boolean`; a `number` that is a whole number within the 64-bit range is an integer, any other
-//! number a float (the driver range checks it against the tag's type, and accepts integers for REAL); `bigint`
-//! (64-bit signed or unsigned); `string`; `Buffer` or `Uint8Array` raw bytes; arrays; plain objects for
-//! structures. `null` and `undefined` are refused.
+//! In (writes): `boolean`; a `number` that is a safe integer (within ±`Number.MAX_SAFE_INTEGER`) is an integer,
+//! any other number a float (the driver range checks it against the tag's type, and accepts integers for REAL). A
+//! whole number beyond the safe range may already have lost precision, so as a float it writes to a REAL or LREAL
+//! tag but not to an integer one, whose error says to pass a `bigint`; `bigint` (64-bit signed or unsigned) is
+//! exact. `string`; `Buffer` or `Uint8Array` raw bytes; arrays; plain objects for structures. `null` and
+//! `undefined` are refused.
 
-use ciplink::Value;
 use ciplink::cip::TagResult;
 use ciplink::session::Changes;
+use ciplink::{ErrorKind, Value};
 use indexmap::IndexMap;
 use napi::bindgen_prelude::{
     BigInt, Buffer, FromNapiValue, Object, ToNapiValue, TypeName, Uint8Array, Unknown,
@@ -73,8 +75,30 @@ impl TypeName for In {
 
 impl ValidateNapiValue for In {}
 
-/// The largest whole `number` taken as an integer: 2^63 (above it, f64 to i64 would saturate).
-const I64_LIMIT: f64 = 9_223_372_036_854_775_808.0;
+/// `Number.MAX_SAFE_INTEGER`: the largest whole `number` taken as an integer (2^53 - 1; above it a `number` may not
+/// be the integer the caller wrote).
+const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+
+/// A float that came from a whole `number` beyond the safe range, at any depth of `value`.
+pub(crate) fn has_unsafe_integer(value: &Value) -> bool {
+    match value {
+        Value::LReal(n) => n.fract() == 0.0 && n.abs() > MAX_SAFE,
+        Value::Array(items) => items.iter().any(has_unsafe_integer),
+        Value::Struct(members) => members.values().any(has_unsafe_integer),
+        _ => false,
+    }
+}
+
+/// Points the refused writes of an unsafe whole `number` (`unsafe_input[i]`) to `bigint`.
+pub(crate) fn hint_bigint(results: &mut [TagResult], unsafe_input: &[bool]) {
+    for (r, _) in results.iter_mut().zip(unsafe_input).filter(|(_, u)| **u) {
+        if let Some(e) = r.error.as_mut().filter(|e| e.kind == ErrorKind::BadValue) {
+            e.message.push_str(
+                " (a number beyond Number.MAX_SAFE_INTEGER may not be the integer written: pass a bigint)",
+            );
+        }
+    }
+}
 
 impl FromNapiValue for In {
     unsafe fn from_napi_value(env: sys::napi_env, v: sys::napi_value) -> Result<Self> {
@@ -85,7 +109,7 @@ impl FromNapiValue for In {
                 ValueType::Boolean => Value::Bool(bool::from_napi_value(env, v)?),
                 ValueType::Number => {
                     let n = f64::from_napi_value(env, v)?;
-                    if n.fract() == 0.0 && n.abs() < I64_LIMIT {
+                    if n.fract() == 0.0 && n.abs() <= MAX_SAFE {
                         Value::LInt(n as i64)
                     } else {
                         Value::LReal(n)

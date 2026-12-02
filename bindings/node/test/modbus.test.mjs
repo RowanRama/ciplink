@@ -61,6 +61,42 @@ test('writes coils, registers and a register bit', async () => {
   await mb.close()
 })
 
+test('64-bit integers: safe numbers or exact bigints, never an unsafe number', async () => {
+  const mb = await open(`tcp://${tcp.address}`)
+  // what the simulator holds in holding registers 800-803 (ABCD: most significant word first)
+  const held = async () => {
+    const words = await tcp.command({ cmd: 'registers', unit: 1, area: 'holding', address: 800, count: 4 })
+    return BigInt.asIntN(64, words.reduce((n, w) => (n << 16n) | BigInt(w), 0n))
+  }
+  const safe = Number.MAX_SAFE_INTEGER
+  for (const sign of [1, -1]) {
+    // the largest safe number is exact
+    let w = await mb.write('hr800:int64', sign * safe)
+    assert.ok(w.ok, w.error?.message)
+    assert.equal(await held(), BigInt(sign * safe))
+    // one past it may already be another integer: refused, pointing to bigint, and nothing written
+    for (const unsafe of [sign * (safe + 1), sign * (safe + 3)]) {
+      w = await mb.write('hr800:int64', unsafe)
+      assert.equal(w.ok, false)
+      assert.equal(w.error.kind, 'bad_value')
+      assert.match(w.error.message, /bigint/)
+      assert.equal(await held(), BigInt(sign * safe))
+    }
+    // the same values as bigints arrive exactly
+    for (const exact of [BigInt(sign) * (2n ** 53n), BigInt(sign) * (2n ** 53n + 1n), BigInt(sign) * (2n ** 62n + 3n)]) {
+      w = await mb.write('hr800:int64', exact)
+      assert.ok(w.ok, w.error?.message)
+      assert.equal(await held(), exact)
+      assert.equal((await mb.read('hr800:int64')).value, exact)
+    }
+  }
+  // a whole number beyond the safe range is still a float for an LREAL
+  const f = await mb.write('hr820:float64', 2 ** 60)
+  assert.ok(f.ok, f.error?.message)
+  assert.equal((await mb.read('hr820:float64')).value, 2 ** 60)
+  await mb.close()
+})
+
 test('map rows, device info and raw PDUs', async () => {
   const mb = await open(`rtu+tcp://${rtu.address}`)
   const tags = mb.tags()

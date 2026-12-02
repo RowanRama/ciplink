@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- :bug: Node.js: a whole `number` beyond `Number.MAX_SAFE_INTEGER` (which may already have lost precision) is no
+  longer written to an integer tag: the tag's error says to pass a `bigint`, which is exact. REAL and LREAL tags
+  still take it. Modbus integer registers likewise take a float only up to ±(2^53 - 1). See
+  [Values](node.md#values-bigint-and-buffer).
 - :bug: Tag server, Sparkplug B: an NCMD or DCMD the broker delivers as retained is logged and ignored. A retained
   DCMD was written again at every (re)subscribe when `write_token` was set. See
   [MQTT and Sparkplug B](server.md#mqtt-and-sparkplug-b).

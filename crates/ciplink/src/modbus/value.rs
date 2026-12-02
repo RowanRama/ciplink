@@ -149,7 +149,8 @@ pub(crate) fn encode_bits(target: &Target, value: &Value) -> Result<Vec<bool>, S
         .collect()
 }
 
-/// An integer from an integer variant or a float with no fractional part.
+/// An integer from an integer variant or a float with no fractional part, within ±(2^53 - 1): beyond it a float
+/// may not be the integer meant (a JavaScript `number` past `Number.MAX_SAFE_INTEGER`).
 fn integer(value: &Value) -> Option<i128> {
     match value.as_i128() {
         Some(v) => Some(v),
@@ -159,8 +160,8 @@ fn integer(value: &Value) -> Option<i128> {
                 Value::LReal(f) => *f,
                 _ => return None,
             };
-            // in range of i128 for every value a Modbus type holds; the range check follows
-            (f.is_finite() && f.fract() == 0.0 && f.abs() < 1e30).then_some(f as i128)
+            // the range check against the type follows
+            (f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0).then_some(f as i128)
         }
     }
 }
