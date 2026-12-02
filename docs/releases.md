@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- :sparkles: Tag server: the MQTT publisher's broker link is in the diagnostics: `mqtt` in `/stats` (connected,
+  connects, disconnects, messages not sent, the last error), `ciplink_mqtt_*` in `/metrics`, and a line on
+  `/status`. See [Diagnostics](server.md#diagnostics).
 - :sparkles: Python: cancelling the task that awaits `read_async` or `write_async` (an `asyncio.wait_for` that
   times out, say) takes the request back if it is still queued, so a write the caller gave up on is never sent
   later; one already sent finishes. See [Sessions](sessions.md).

@@ -6,8 +6,8 @@
 //! publisher when the connection comes and goes and what commands arrive; `run` turns the service's values,
 //! types and PLC states into messages, and Sparkplug commands into rebirths and writes.
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use indexmap::IndexMap;
@@ -257,13 +257,48 @@ fn last_will(out: Out) -> LastWill {
     LastWill::new(out.topic, out.payload, qos(out.qos), out.retain)
 }
 
+/// The publisher's broker link, for `/stats`, `/metrics` and `/status`.
+#[derive(Default)]
+pub struct MqttStats {
+    /// Connected to the broker now.
+    pub connected: AtomicBool,
+    /// Connections made (each a new session, NBIRTH and bdSeq).
+    pub connects: AtomicU64,
+    /// Connections lost.
+    pub disconnects: AtomicU64,
+    /// Messages not sent (the client's queue was full, or the link down).
+    pub publish_errors: AtomicU64,
+    /// Why the link last failed (a lost connection or a failed connect), None before any failure.
+    pub last_error: Mutex<Option<String>>,
+}
+
+impl MqttStats {
+    fn failed(&self, error: String) {
+        self.connected.store(false, Ordering::Relaxed);
+        *self
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(error);
+    }
+
+    /// The last error, as `/stats` shows it.
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// Drives the MQTT connection: each connect carries the goodbye of its bdSeq (0 to 255, one more each time) as
 /// its will.
 async fn poll(
     mut eventloop: EventLoop,
     will: impl Fn(u64) -> Out + Send,
     net: mpsc::UnboundedSender<Net>,
+    stats: Arc<crate::tagservice::Shared>,
 ) {
+    let stats = &stats.mqtt;
     let mut bd_seq = 0u64;
     let mut up = false;
     eventloop
@@ -274,6 +309,8 @@ async fn poll(
             Ok(Event::Incoming(Incoming::ConnAck(_))) => {
                 log::info!("mqtt: connected to the broker");
                 up = true;
+                stats.connected.store(true, Ordering::Relaxed);
+                stats.connects.fetch_add(1, Ordering::Relaxed);
                 let _ = net.send(Net::Up(bd_seq));
             }
             Ok(Event::Incoming(Incoming::Publish(p))) => {
@@ -282,8 +319,10 @@ async fn poll(
             Ok(Event::Outgoing(Outgoing::Disconnect)) => return,
             Ok(_) => {}
             Err(err) => {
+                stats.failed(err.to_string());
                 if up {
                     log::warn!("mqtt: connection lost: {err}");
+                    stats.disconnects.fetch_add(1, Ordering::Relaxed);
                     let _ = net.send(Net::Down);
                 } else {
                     log::warn!("mqtt: cannot connect to the broker: {err}");
@@ -306,9 +345,10 @@ async fn poll(
 
 /// Queues the messages without waiting, so a lost connection is always seen before the queue is cleaned; one
 /// dropped on a full queue is a gap in seq, which a Sparkplug host answers with a rebirth request.
-fn send(client: &AsyncClient, outs: Vec<Out>) {
+fn send(client: &AsyncClient, outs: Vec<Out>, stats: &MqttStats) {
     for out in outs {
         if let Err(err) = client.try_publish(out.topic, qos(out.qos), out.retain, out.payload) {
+            stats.publish_errors.fetch_add(1, Ordering::Relaxed);
             log::warn!("mqtt: not sent: {err}");
         }
     }
@@ -359,7 +399,8 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
             json_status(&prefix, "offline")
         }
     };
-    let poller = tokio::spawn(poll(eventloop, goodbye, net_tx));
+    let poller = tokio::spawn(poll(eventloop, goodbye, net_tx, Arc::clone(&state.shared)));
+    let stats = &state.shared.mqtt;
 
     let mut closing = state.closing.clone();
     let mut bd_seq = None;
@@ -369,7 +410,7 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
             Some(ev) = ev_rx.recv() => {
                 let outs = mode.event(ev);
                 if bd_seq.is_some() {
-                    send(&client, outs);
+                    send(&client, outs, stats);
                 }
             }
             Some(net) = net_rx.recv() => match net {
@@ -384,7 +425,7 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
                         }
                     }
                     let outs = mode.connected(bd);
-                    send(&client, outs);
+                    send(&client, outs, stats);
                 }
                 Net::Down => {
                     bd_seq = None;
@@ -395,7 +436,7 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
                     match edge.command(&topic, &payload, now_ms()) {
                         Command::Rebirth(outs) => {
                             log::info!("mqtt: rebirth requested");
-                            send(&client, outs);
+                            send(&client, outs, stats);
                         }
                         Command::Writes(writes) if cfg.write_token.is_some() => {
                             for (name, value) in writes {
@@ -415,7 +456,7 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
     let abort = poller.abort_handle();
     match bd_seq {
         Some(bd) => {
-            send(&client, vec![mode.death(bd)]);
+            send(&client, vec![mode.death(bd)], stats);
             let _ = client.try_disconnect();
             if tokio::time::timeout(STOP_TIMEOUT, poller).await.is_err() {
                 abort.abort();

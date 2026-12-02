@@ -231,6 +231,8 @@ pub struct Shared {
     pub audit_errors: Arc<AtomicU64>,
     /// When the server was built (its uptime).
     pub started: std::time::Instant,
+    /// The MQTT publisher's broker link (all zero without `[mqtt]`).
+    pub mqtt: crate::mqtt::MqttStats,
 }
 
 impl Shared {

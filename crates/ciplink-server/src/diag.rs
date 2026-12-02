@@ -44,7 +44,23 @@ pub fn stats(shared: &Shared) -> Json {
         "write_rejects": shared.write_rejects.load(Ordering::Relaxed),
         "momentary_timeouts": shared.momentary_timeouts.load(Ordering::Relaxed),
         "audit_errors": shared.audit_errors.load(Ordering::Relaxed),
+        "mqtt": mqtt_json(shared),
         "plcs": plcs,
+    })
+}
+
+/// The MQTT publisher in `/stats`, null without `[mqtt]`.
+fn mqtt_json(shared: &Shared) -> Json {
+    if shared.config.mqtt.is_none() {
+        return Json::Null;
+    }
+    let m = &shared.mqtt;
+    json!({
+        "connected": m.connected.load(Ordering::Relaxed),
+        "connects": m.connects.load(Ordering::Relaxed),
+        "disconnects": m.disconnects.load(Ordering::Relaxed),
+        "publish_errors": m.publish_errors.load(Ordering::Relaxed),
+        "last_error": m.last_error(),
     })
 }
 
@@ -175,6 +191,37 @@ pub fn metrics(shared: &Shared) -> String {
         "Audit log lines that could not be written.",
         count(&shared.audit_errors),
     );
+    if shared.config.mqtt.is_some() {
+        let m = &shared.mqtt;
+        one(
+            &mut out,
+            "ciplink_mqtt_connected",
+            "gauge",
+            "1 while the MQTT publisher is connected to its broker, else 0.",
+            f64::from(u8::from(m.connected.load(Ordering::Relaxed))),
+        );
+        one(
+            &mut out,
+            "ciplink_mqtt_connects_total",
+            "counter",
+            "Connections the MQTT publisher made to its broker.",
+            count(&m.connects),
+        );
+        one(
+            &mut out,
+            "ciplink_mqtt_disconnects_total",
+            "counter",
+            "Broker connections the MQTT publisher lost.",
+            count(&m.disconnects),
+        );
+        one(
+            &mut out,
+            "ciplink_mqtt_publish_errors_total",
+            "counter",
+            "MQTT messages not sent (the client's queue full).",
+            count(&m.publish_errors),
+        );
+    }
 
     type Get = fn(&PlcWorker, &Stats) -> Option<f64>;
     let per_plc: [(&str, &str, &str, Get); 14] = [

@@ -743,7 +743,9 @@ The server is meant to face a plant network, so one client cannot take it over:
 ## Diagnostics
 
 `GET /stats` gives the server's counters: `version`, `uptime_s`, `now_ms` (the server's clock, ms since 1970), `sessions` (WebSocket clients past `hello`),
-`writes`, `write_rejects`, `momentary_timeouts`, `audit_errors`. Per PLC:
+`writes`, `write_rejects`, `momentary_timeouts`, `audit_errors`, and `mqtt`: the [MQTT publisher](#mqtt-and-sparkplug-b)'s
+broker link, null without `[mqtt]` (`connected`, `connects`, `disconnects`, `publish_errors` for messages not sent,
+`last_error` for why the link last failed or could not be made). Per PLC:
 
 | key | meaning |
 |---|---|
@@ -779,6 +781,8 @@ ciplink_plc_tag_read_errors_total{plc="PLC1",tag="Line1.Motor.Speed"} 4
 |---|---|
 | `ciplink_server_info{version}` (always 1), `ciplink_server_uptime_seconds`, `ciplink_server_clients` | gauge |
 | `ciplink_server_writes_total`, `_write_rejects_total`, `_momentary_timeouts_total`, `_audit_errors_total` | counter |
+| `ciplink_mqtt_connected` (1 or 0; with `[mqtt]` only) | gauge |
+| `ciplink_mqtt_connects_total`, `_disconnects_total`, `_publish_errors_total` (with `[mqtt]` only) | counter |
 | `ciplink_plc_connected` (1 or 0), `ciplink_plc_state_seconds`, `ciplink_plc_subscriptions`, `ciplink_plc_missing_tags` | gauge |
 | `ciplink_plc_cycle_last_seconds`, `_cycle_avg_seconds`, `_cycle_max_seconds` (none before the first cycle) | gauge |
 | `ciplink_plc_reconnects_total`, `_reloads_total`, `_poll_cycles_total`, `_cycle_overruns_total`, `_tags_polled_total`, `_read_errors_total`, `_group_fallbacks_total` | counter |
@@ -803,7 +807,8 @@ scrape_configs:
 with its connection state and how long it has been up or down, the last connection error and when it happened, reconnects, cycle time
 (last, mean, longest), poll cycles, tags read, read errors, writes, the driver's round trip and requests, the
 missing tags and the tags with read errors (each list scrolls in a box of its own), and above them the server's
-version, uptime, clients connected and how many PLCs are connected. It refreshes itself from `/stats` every 2
+version, uptime, clients connected, how many PLCs are connected and the MQTT broker link (`connected`, `offline` and
+why, or `not used`). It refreshes itself from `/stats` every 2
 seconds; the line under the header says when it last did, or that the server cannot be reached. Every value has a
 fixed place, so nothing moves while it refreshes. The page is one file served by the server, with nothing loaded
 from elsewhere, so it works on a plant network without internet access.

@@ -276,3 +276,43 @@ tags = [\"A\"]
             .contains("missing.pem")
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_broker_link_is_in_stats_and_metrics() {
+    let broker = Broker::start("spBv1.0/#");
+    let up = server(&broker, "", "");
+    let stats = up
+        .wait_get("/stats", |s| s["mqtt"]["connected"] == true)
+        .await;
+    assert_eq!(stats["mqtt"]["connects"], 1);
+    assert_eq!(stats["mqtt"]["publish_errors"], 0);
+    let metrics = crate::testing::http_text(up.handle.addr(), "GET", "/metrics", &[])
+        .await
+        .2;
+    assert!(
+        metrics.contains("\nciplink_mqtt_connected 1\n"),
+        "{metrics}"
+    );
+
+    // a broker that cannot be reached: offline, with the reason
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let tail = format!(
+        "[mqtt]\nbroker = \"mqtt://127.0.0.1:{port}\"\ngroup_id = \"G\"\nedge_node_id = \"N\"\ntags = [\"Speed\"]\n"
+    );
+    let down = Make {
+        tail: &tail,
+        ..Make::default()
+    }
+    .start(|f| plant(&mut f["PLC1"].lock()));
+    let stats = down
+        .wait_get("/stats", |s| s["mqtt"]["last_error"].is_string())
+        .await;
+    assert_eq!(stats["mqtt"]["connected"], false);
+    assert_eq!(stats["mqtt"]["connects"], 0);
+
+    // without [mqtt]
+    let none = Make::default().start(|_| {});
+    assert_eq!(none.get("/stats").await["mqtt"], json!(null));
+}

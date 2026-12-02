@@ -88,6 +88,7 @@ pub(crate) fn build(
         momentary_timeouts: AtomicU64::new(0),
         audit_errors: Arc::new(AtomicU64::new(0)),
         started: std::time::Instant::now(),
+        mqtt: crate::mqtt::MqttStats::default(),
     }))
 }
 

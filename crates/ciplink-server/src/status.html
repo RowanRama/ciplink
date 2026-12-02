@@ -28,6 +28,7 @@ h1 { font-size: 18px; margin: 0 0 8px; font-weight: 600; }
 .facts div { min-width: 0; }
 .facts dt { color: var(--muted); font-size: 12px; margin: 0; }
 .facts dd { margin: 0; height: 1.45em; }
+.facts dd.off { color: var(--bad); }
 /* the banner is always there, one line high: only its text and colour change */
 #banner { height: 2.2rem; line-height: 2.2rem; padding: 0 10px; border-radius: 6px; margin: 0 0 12px;
   background: var(--card); border: 1px solid var(--line); color: var(--muted); }
@@ -64,6 +65,7 @@ td.tall, th.tall { height: auto; padding: 4px 0; vertical-align: top; }
   <div><dt>Uptime</dt><dd class="one num" id="uptime">&mdash;</dd></div>
   <div><dt>Clients connected</dt><dd class="one num" id="clients">&mdash;</dd></div>
   <div><dt>PLCs connected</dt><dd class="one num" id="up">&mdash;</dd></div>
+  <div><dt>MQTT broker</dt><dd class="one" id="mqtt">&mdash;</dd></div>
 </dl>
 <div id="banner" class="one">Loading&hellip;</div>
 <div class="cards" id="cards"></div>
@@ -187,6 +189,10 @@ function render(s) {
   const names = Object.keys(s.plcs || {});
   const up = names.filter((p) => s.plcs[p].state === "connected").length;
   document.getElementById("up").textContent = `${up} of ${names.length}`;
+  const m = s.mqtt, mqtt = document.getElementById("mqtt");
+  mqtt.textContent = !m ? "not used" : m.connected ? "connected" : "offline" + (m.last_error ? `: ${m.last_error}` : "");
+  mqtt.title = mqtt.textContent;
+  mqtt.className = "one" + (m && !m.connected ? " off" : "");
   for (const name of PLCS) {
     const p = (s.plcs || {})[name];
     const c = cards[name];
