@@ -1,0 +1,42 @@
+{
+  "name": "ciplink",
+  "version": "0.3.7",
+  "description": "Industrial PLC driver for Node.js: Allen-Bradley Logix, SLC and CIP, Modbus TCP/RTU, Siemens S7comm-plus and classic S7, and OPC UA, on the ciplink Rust core",
+  "license": "MIT",
+  "author": "Rowan Ramamurthy",
+  "homepage": "https://rowanrama.github.io/ciplink/node/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RowanRama/ciplink.git",
+    "directory": "bindings/node"
+  },
+  "keywords": ["plc", "ethernet-ip", "cip", "allen-bradley", "logix", "modbus", "s7", "siemens", "opc-ua"],
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": ["dist", "native/index.js", "native/index.d.ts", "README.md"],
+  "engines": {
+    "node": ">= 18"
+  },
+  "napi": {
+    "binaryName": "ciplink",
+    "packageName": "ciplink",
+    "dtsHeaderFile": "native-header.d.ts",
+    "targets": [
+      "x86_64-pc-windows-msvc",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "aarch64-apple-darwin"
+    ]
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs --release",
+    "build:debug": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit -p examples",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "3.11.1",
+    "@types/node": "18.19.130",
+    "typescript": "5.9.3"
+  }
+}
