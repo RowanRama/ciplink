@@ -23,10 +23,10 @@ pub struct S7Plc {
 }
 
 /// The driver options, keep-alive and tags of a `[plc.X.s7]` table.
-type Table = (S7Options, Option<Duration>, IndexMap<String, Address>);
+pub(crate) type Table = (S7Options, Option<Duration>, IndexMap<String, Address>);
 
 /// Reads a `[plc.X.s7]` table.
-fn options(table: &Map<String, Json>) -> Result<Table, String> {
+pub(crate) fn options(table: &Map<String, Json>) -> Result<Table, String> {
     let mut driver = Map::new();
     let mut keep_alive = Some(Duration::from_secs(30));
     let mut tags = IndexMap::new();
@@ -44,7 +44,10 @@ fn options(table: &Map<String, Json>) -> Result<Table, String> {
             }
             "keep_alive" => {
                 keep_alive = match value.as_f64() {
-                    Some(s) if s > 0.0 && s.is_finite() => Some(Duration::from_secs_f64(s)),
+                    Some(s) if s > 0.0 => Some(
+                        Duration::try_from_secs_f64(s)
+                            .map_err(|_| "keep_alive is out of range".to_owned())?,
+                    ),
                     Some(_) => None,
                     None => return Err("keep_alive must be seconds (0: off)".to_owned()),
                 };
@@ -254,6 +257,8 @@ mod tests {
         let bad = |s7: Json| S7Plc::new(&cfg("192.0.2.10".into(), s7)).err().unwrap();
         assert!(bad(json!({"tags": {"X": "nonsense"}})).contains("tags.X"));
         assert!(bad(json!({"bogus": 1})).contains("unknown key bogus"));
+        // a duration too long for the clock is a config error, not a panic in the worker
+        assert!(bad(json!({"keep_alive": 1e300})).contains("keep_alive is out of range"));
         assert!(bad(json!({"slot": "two"})).contains("plc.Line.s7"));
     }
 

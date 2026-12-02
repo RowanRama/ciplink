@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- :bug: Tag server: a classic S7 or Modbus `keep_alive` (or Modbus `socket_timeout`) too long for a duration
+  (`1e300`) panicked the PLC's worker. The `[plc.X.s7]` and `[plc.X.modbus]` tables are now checked as the config
+  loads, so such a value (or an unknown key) stops the start with a message.
 - :bug: Tag server, MQTT JSON mode: a tag message the client's full queue refused (a slow broker, the replay after a
   reconnect) was dropped, leaving the old retained value while `status` said `online`. The newest refused message of
   each topic is now tried again, and `online` is published after the values, once none waits.

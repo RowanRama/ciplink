@@ -460,6 +460,16 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
         if cfg.protocol == "modbus" && cfg.map_file.is_none() {
             return Err(format!("{where_} needs a map_file (protocol = \"modbus\")"));
         }
+        // the driver tables, checked now so a bad value stops the start instead of failing each connect
+        match cfg.protocol.as_str() {
+            "modbus" => {
+                crate::modbus::check(&cfg.modbus).map_err(|e| format!("{where_}.modbus: {e}"))?
+            }
+            "s7" => {
+                crate::s7_plc::options(&cfg.s7).map_err(|e| format!("{where_}.s7: {e}"))?;
+            }
+            _ => {}
+        }
         // unknown decorators, bad entries
         Resolver::new(
             &config.decorators,

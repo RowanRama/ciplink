@@ -224,3 +224,36 @@ async fn serves_and_writes_through_the_hub() {
     ws.close().await;
     handle.stop().unwrap();
 }
+
+#[test]
+fn durations_too_long_for_the_clock_stop_the_config_load() {
+    // checked as the config loads, before any worker starts (the conversion used to panic in the worker)
+    let modbus = |table: &str| {
+        parse(&format!(
+            "[plc.Skid]\nprotocol = \"modbus\"\npath = \"tcp://127.0.0.1\"\nmap_file = \"map.csv\"\n\
+             [plc.Skid.modbus]\n{table}\n"
+        ))
+    };
+    let err = modbus("keep_alive = 1e300").unwrap_err();
+    assert!(
+        err.contains("plc.Skid.modbus: keep_alive is out of range"),
+        "{err}"
+    );
+    let err = modbus("socket_timeout = 1e300").unwrap_err();
+    assert!(err.contains("plc.Skid.modbus: socket_timeout"), "{err}");
+    assert!(modbus("keep_alive = 0\nsocket_timeout = 2.5").is_ok());
+
+    let s7 = |table: &str| {
+        parse(&format!(
+            "[plc.Press]\nprotocol = \"s7\"\npath = \"192.0.2.10\"\n[plc.Press.s7]\n{table}\n"
+        ))
+    };
+    let err = s7("keep_alive = 1e300").unwrap_err();
+    assert!(
+        err.contains("plc.Press.s7: keep_alive is out of range"),
+        "{err}"
+    );
+    let err = s7("bogus = 1").unwrap_err();
+    assert!(err.contains("plc.Press.s7: unknown key bogus"), "{err}");
+    assert!(s7("keep_alive = 30").is_ok());
+}

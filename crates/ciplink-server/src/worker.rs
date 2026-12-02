@@ -767,7 +767,10 @@ impl Shared {
         if writes.is_empty() && !self.stop.load(Ordering::SeqCst) {
             let _ = self
                 .wake
-                .wait_timeout(writes, Duration::from_secs_f64(seconds.max(0.0)))
+                .wait_timeout(
+                    writes,
+                    Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or(Duration::MAX),
+                )
                 .unwrap_or_else(PoisonError::into_inner);
         }
         self.stop.load(Ordering::SeqCst)

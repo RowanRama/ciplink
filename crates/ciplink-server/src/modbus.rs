@@ -31,22 +31,35 @@ impl ModbusPlc {
         // the worker reconnects (and Plc::read returns Err on a lost link); the scheme's keep-alive stays on
         let mut session = ModbusDriver::default_session(&cfg.path).map_err(|e| e.to_string())?;
         session.reconnect = false;
-        if let Some(keep_alive) = cfg.modbus.get("keep_alive") {
-            session.keep_alive = match keep_alive.as_f64() {
-                Some(s) if s > 0.0 && s.is_finite() => Some(Duration::from_secs_f64(s)),
-                Some(_) => None,
-                None => {
-                    return Err(format!(
-                        "plc.{}.modbus.keep_alive must be seconds (0: off)",
-                        cfg.name
-                    ));
-                }
-            };
+        if let Some(keep_alive) =
+            keep_alive(&cfg.modbus).map_err(|e| format!("plc.{}.modbus.{e}", cfg.name))?
+        {
+            session.keep_alive = keep_alive;
         }
         let driver = ModbusDriver::with_session(&cfg.path, options, session, modbus_connector())
             .map_err(|e| e.to_string())?;
         Ok(ModbusPlc { driver })
     }
+}
+
+/// The `keep_alive` of a `[plc.X.modbus]` table: None when not set, Some(None) for 0 (off).
+fn keep_alive(table: &Map<String, Json>) -> Result<Option<Option<Duration>>, String> {
+    let Some(value) = table.get("keep_alive") else {
+        return Ok(None);
+    };
+    match value.as_f64() {
+        Some(s) if s > 0.0 => Duration::try_from_secs_f64(s)
+            .map(|d| Some(Some(d)))
+            .map_err(|_| "keep_alive is out of range".to_owned()),
+        Some(_) => Ok(Some(None)),
+        None => Err("keep_alive must be seconds (0: off)".to_owned()),
+    }
+}
+
+/// Checks a `[plc.X.modbus]` table, as the config loads, so a bad value stops the start.
+pub(crate) fn check(table: &Map<String, Json>) -> Result<(), String> {
+    options(table)?;
+    keep_alive(table).map(|_| ())
 }
 
 /// The driver options of a `[plc.X.modbus]` table (`keep_alive` is a session option, read by `new`).
@@ -61,11 +74,11 @@ fn options(table: &Map<String, Json>) -> Result<ModbusOptions, String> {
         };
         match key.as_str() {
             "socket_timeout" => {
-                let s = value
+                options.socket_timeout = value
                     .as_f64()
-                    .filter(|s| *s > 0.0 && s.is_finite())
-                    .ok_or("socket_timeout must be seconds > 0")?;
-                options.socket_timeout = Duration::from_secs_f64(s);
+                    .filter(|s| *s > 0.0)
+                    .and_then(|s| Duration::try_from_secs_f64(s).ok())
+                    .ok_or("socket_timeout must be seconds > 0 (and not absurdly long)")?;
             }
             "max_registers" => options.max_registers = int()?,
             "max_bits" => options.max_bits = int()?,
