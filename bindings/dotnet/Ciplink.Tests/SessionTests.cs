@@ -225,6 +225,29 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public void A_replaced_log_callback_is_called_no_more()
+    {
+        int first = 0;
+        var second = new ConcurrentQueue<string>();
+        Library.SetLogCallback((_, _, _) => Interlocked.Increment(ref first), CiplinkLogLevel.Debug);
+        try
+        {
+            using var plc = OpenPlc(new LogixOptions { HexDump = true });
+            Assert.True(plc.Read("dint1").IsOk);
+            WaitFor(() => Volatile.Read(ref first) > 0, "a record for the first callback");
+            Library.SetLogCallback((_, _, message) => second.Enqueue(message), CiplinkLogLevel.Debug);
+            int seen = Volatile.Read(ref first);
+            Assert.True(plc.Read("dint1").IsOk);
+            WaitFor(() => !second.IsEmpty, "a record for the second callback");
+            Assert.Equal(seen, Volatile.Read(ref first));
+        }
+        finally
+        {
+            Library.SetLogCallback(null);
+        }
+    }
+
+    [Fact]
     public void Sync_callers_on_many_threads_share_one_driver()
     {
         using var plc = OpenPlc();

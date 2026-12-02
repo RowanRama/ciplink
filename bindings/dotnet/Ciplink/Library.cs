@@ -42,7 +42,7 @@ public static class Library
     /// <see cref="DriverOptions.HexDump"/>. The callback runs on the library thread that logs, possibly on several
     /// threads at once and sometimes while the library holds a driver's lock, so it must be thread-safe and short; an
     /// exception it throws is dropped. It must not call into the library, neither <see cref="SetLogCallback"/> nor a
-    /// driver (that can deadlock): copy the record and hand it to another thread for anything more. Once this returns the old callback is not running and will not be called again.
+    /// driver (that can deadlock): copy the record and hand it to another thread for anything more. Once this returns the old callback is not running and will not be called again; a record logged while one callback replaces another may be lost.
     /// </summary>
     /// <exception cref="CiplinkException">Another Rust logger runs in this process (<see cref="CiplinkStatus.Unsupported"/>).</exception>
     public static unsafe void SetLogCallback(Action<CiplinkLogLevel, string, string>? callback, CiplinkLogLevel level = CiplinkLogLevel.Info)
@@ -56,10 +56,23 @@ public static class Library
                 s_log = null;
                 return;
             }
-            // published only once the library accepted it, so a failed call never reaches the new callback; until
-            // then records go to the old one
-            Native.Check(Native.ciplink_set_log_callback(&OnLog, IntPtr.Zero, (int)level));
+            // the native callback is always OnLog, so the native wait covers the old delegate only if logging is
+            // turned off first: once that returns no record is still in the old delegate (records logged until the
+            // new one is installed are lost)
+            if (s_log is not null)
+            {
+                Native.Check(Native.ciplink_set_log_callback(null, IntPtr.Zero, 0));
+            }
             Volatile.Write(ref s_log, callback);
+            try
+            {
+                Native.Check(Native.ciplink_set_log_callback(&OnLog, IntPtr.Zero, (int)level));
+            }
+            catch
+            {
+                Volatile.Write(ref s_log, null);
+                throw;
+            }
         }
     }
 
