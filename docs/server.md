@@ -703,7 +703,10 @@ Not supported: the primary host `STATE` topic, templates, datasets, metric prope
 **Plain JSON.** With `mode = "json"` each tag is a retained topic `<topic_prefix>/<plc>/<tag>` holding
 `{"value": 12.5, "quality": "good", "t": 1767225600000, "error": null}`, published at `qos` whenever the value or
 its quality changes (including `stale` when the PLC disconnects). `<topic_prefix>/status` is a retained `online`,
-and `offline` (the will, and on a clean stop). JSON mode does not take writes.
+and `offline` (the will, and on a clean stop). On each (re)connect every tag's latest message is published again,
+then `online`. A message the MQTT client's queue cannot take (a slow broker) is not lost: the newest one of each
+topic is tried again, and `online` waits until none is waiting, so `online` means every retained topic is current.
+JSON mode does not take writes.
 
 ```toml
 [mqtt]

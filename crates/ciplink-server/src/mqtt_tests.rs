@@ -375,3 +375,65 @@ async fn the_broker_link_is_in_stats_and_metrics() {
     let none = Make::default().start(|_| {});
     assert_eq!(none.get("/stats").await["mqtt"], json!(null));
 }
+
+#[test]
+fn json_keeps_the_newest_refused_value_and_holds_online_until_it_is_sent() {
+    use std::cell::{Cell, RefCell};
+    let out = |topic: &str, v: &str| super::Out {
+        topic: topic.into(),
+        payload: v.as_bytes().to_vec(),
+        qos: 1,
+        retain: true,
+    };
+    // the client's queue has room for `room` more messages; what it takes reaches the broker
+    let room = Cell::new(1);
+    let broker = RefCell::new(Vec::<String>::new());
+    let mut publish = |o: &super::Out| {
+        if room.get() == 0 {
+            return false;
+        }
+        room.set(room.get() - 1);
+        let text = format!("{}={}", o.topic, String::from_utf8_lossy(&o.payload));
+        broker.borrow_mut().push(text);
+        true
+    };
+    let stats = super::MqttStats::default();
+    let mut outbox = super::Outbox {
+        status: Some("site/status".into()),
+        unsent: indexmap::IndexMap::new(),
+    };
+    // the replay after a reconnect: values, then online; the queue takes only the first
+    let replay = vec![
+        out("site/P/A", "1"),
+        out("site/P/B", "1"),
+        out("site/status", "online"),
+    ];
+    outbox.send(replay, &stats, &mut publish);
+    // B changes while the queue is still full: the newer value replaces the one waiting
+    outbox.send(vec![out("site/P/B", "2")], &stats, &mut publish);
+    outbox.retry(&mut publish);
+    assert_eq!(*broker.borrow(), ["site/P/A=1"]);
+    assert_eq!(
+        stats
+            .publish_errors
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+    // room again: B's newest value, then online, and nothing waits
+    room.set(10);
+    outbox.retry(&mut publish);
+    assert_eq!(
+        *broker.borrow(),
+        ["site/P/A=1", "site/P/B=2", "site/status=online"]
+    );
+    assert!(outbox.unsent.is_empty());
+
+    // Sparkplug keeps nothing: a gap in seq makes the host ask for a rebirth
+    let mut spb = super::Outbox {
+        status: None,
+        unsent: indexmap::IndexMap::new(),
+    };
+    room.set(0);
+    spb.send(vec![out("spBv1.0/G/DDATA/N/P", "x")], &stats, &mut publish);
+    assert!(spb.unsent.is_empty());
+}

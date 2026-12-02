@@ -32,6 +32,8 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 /// The subscription key of the publisher's tags.
 const KEY: &str = "mqtt";
+/// How often JSON messages the client's full queue refused are tried again.
+const RETRY: Duration = Duration::from_millis(100);
 
 /// The rumqttc options of the config: broker, client id, credentials, keep-alive and TLS.
 pub fn options(cfg: &MqttConfig) -> Result<MqttOptions, String> {
@@ -202,8 +204,9 @@ impl Mode {
         match self {
             Mode::Sparkplug(edge) => edge.connected(bd_seq, now_ms()),
             Mode::Json(json) => {
-                let mut outs = vec![json_status(&json.prefix, "online")];
-                outs.extend(json.last.values().cloned());
+                // the values first: `online` says the retained topics are current again
+                let mut outs: Vec<Out> = json.last.values().cloned().collect();
+                outs.push(json_status(&json.prefix, "online"));
                 outs
             }
         }
@@ -343,13 +346,67 @@ async fn poll(
     }
 }
 
-/// Queues the messages without waiting, so a lost connection is always seen before the queue is cleaned; one
-/// dropped on a full queue is a gap in seq, which a Sparkplug host answers with a rebirth request.
-fn send(client: &AsyncClient, outs: Vec<Out>, stats: &MqttStats) {
-    for out in outs {
-        if let Err(err) = client.try_publish(out.topic, qos(out.qos), out.retain, out.payload) {
-            stats.publish_errors.fetch_add(1, Ordering::Relaxed);
-            log::warn!("mqtt: not sent: {err}");
+/// Queues the messages without waiting, so a lost connection is always seen before the queue is cleaned.
+fn publish(client: &AsyncClient, out: &Out) -> bool {
+    client
+        .try_publish(&out.topic, qos(out.qos), out.retain, out.payload.clone())
+        .is_ok()
+}
+
+/// What the client's full queue refused. In Sparkplug mode a refused message is a gap in seq, which the host
+/// answers with a rebirth request, so nothing is kept. In JSON mode the newest refused message of each topic is
+/// kept and tried again (a retained topic must not keep an old value), and `<prefix>/status` `online` waits until
+/// no value is waiting.
+struct Outbox {
+    /// JSON mode: the status topic; None in Sparkplug mode (nothing kept)
+    status: Option<String>,
+    unsent: IndexMap<String, Out>,
+}
+
+impl Outbox {
+    fn new(cfg: &MqttConfig) -> Self {
+        Outbox {
+            status: (cfg.mode == MqttMode::Json).then(|| format!("{}/status", cfg.topic_prefix)),
+            unsent: IndexMap::new(),
+        }
+    }
+
+    /// Publishes `outs` in order, keeping what is refused (JSON mode).
+    fn send(&mut self, outs: Vec<Out>, stats: &MqttStats, publish: &mut impl FnMut(&Out) -> bool) {
+        for out in outs {
+            let Some(status) = &self.status else {
+                if !publish(&out) {
+                    stats.publish_errors.fetch_add(1, Ordering::Relaxed);
+                    log::warn!("mqtt: not sent (queue full): {}", out.topic);
+                }
+                continue;
+            };
+            // a newer message replaces the one waiting; the status waits for every value
+            self.unsent.shift_remove(&out.topic);
+            if out.topic == *status && !self.unsent.is_empty() {
+                self.unsent.insert(out.topic.clone(), out);
+            } else if !publish(&out) {
+                stats.publish_errors.fetch_add(1, Ordering::Relaxed);
+                log::warn!("mqtt: not sent yet (queue full): {}", out.topic);
+                self.unsent.insert(out.topic.clone(), out);
+            }
+        }
+    }
+
+    /// Tries the waiting messages again, values first, until the queue refuses one.
+    fn retry(&mut self, publish: &mut impl FnMut(&Out) -> bool) {
+        let Some(status) = &self.status else { return };
+        let mut waiting = std::mem::take(&mut self.unsent);
+        if let Some(s) = waiting.shift_remove(status) {
+            waiting.insert(s.topic.clone(), s);
+        }
+        let mut full = false;
+        for (topic, out) in waiting {
+            let held = topic == *status && !self.unsent.is_empty();
+            if full || held || !publish(&out) {
+                full |= !held;
+                self.unsent.insert(topic, out);
+            }
         }
     }
 }
@@ -404,13 +461,17 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
 
     let mut closing = state.closing.clone();
     let mut bd_seq = None;
+    let mut outbox = Outbox::new(&cfg);
+    let mut try_send = |out: &Out| publish(&client, out);
     loop {
+        let waiting = bd_seq.is_some() && !outbox.unsent.is_empty();
         tokio::select! {
             _ = async { let _ = closing.wait_for(|c| *c).await; } => break,
+            () = tokio::time::sleep(RETRY), if waiting => outbox.retry(&mut try_send),
             Some(ev) = ev_rx.recv() => {
                 let outs = mode.event(ev);
                 if bd_seq.is_some() {
-                    send(&client, outs, stats);
+                    outbox.send(outs, stats, &mut try_send);
                 }
             }
             Some(net) = net_rx.recv() => match net {
@@ -424,8 +485,10 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
                             let _ = client.try_subscribe(dcmd, QoS::AtLeastOnce);
                         }
                     }
+                    // the replay supersedes what waited for the lost connection
+                    outbox.unsent.clear();
                     let outs = mode.connected(bd);
-                    send(&client, outs, stats);
+                    outbox.send(outs, stats, &mut try_send);
                 }
                 Net::Down => {
                     bd_seq = None;
@@ -440,7 +503,7 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
                     match edge.command(&topic, &payload, now_ms()) {
                         Command::Rebirth(outs) => {
                             log::info!("mqtt: rebirth requested");
-                            send(&client, outs, stats);
+                            outbox.send(outs, stats, &mut try_send);
                         }
                         Command::Writes(writes) if cfg.write_token.is_some() => {
                             for (name, value) in writes {
@@ -460,7 +523,10 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
     let abort = poller.abort_handle();
     match bd_seq {
         Some(bd) => {
-            send(&client, vec![mode.death(bd)], stats);
+            // the goodbye goes whatever still waits
+            if !publish(&client, &mode.death(bd)) {
+                stats.publish_errors.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = client.try_disconnect();
             if tokio::time::timeout(STOP_TIMEOUT, poller).await.is_err() {
                 abort.abort();

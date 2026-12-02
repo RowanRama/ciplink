@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- :bug: Tag server, MQTT JSON mode: a tag message the client's full queue refused (a slow broker, the replay after a
+  reconnect) was dropped, leaving the old retained value while `status` said `online`. The newest refused message of
+  each topic is now tried again, and `online` is published after the values, once none waits.
 - :bug: Tag server, OPC UA: a monitored item of a tag past what the polling can hold (`max_subs_per_session` x
   `max_tags_per_sub` for all sessions together) was answered Good and never got a value. It is now refused with
   `BadTooManyMonitoredItems`, and a polling subscribe that fails is sent again at the next change of demand.
