@@ -665,7 +665,6 @@ impl Logix {
     }
 
     /// True if a version read differs from `loaded_at` or failed (None).
-    #[allow(dead_code)] // for the read/write engine (logix/rw.rs)
     pub(crate) fn tag_table_changed(
         versions: &[Option<TagTableVersion>],
         loaded_at: Option<TagTableVersion>,
@@ -726,7 +725,6 @@ impl Logix {
     }
 
     /// The error refused requests get: the backoff error, kind Refused.
-    #[allow(dead_code)] // for the read/write engine (logix/rw.rs)
     pub(crate) fn refused_error(&self) -> TagError {
         let message = self
             .reload_backoff

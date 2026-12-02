@@ -23,13 +23,11 @@ impl Logix {
     }
 
     /// The probe of an AOI data type, None if not an AOI or not probed.
-    #[allow(dead_code)] // for the read/write engine (logix/rw.rs)
     pub(crate) fn aoi_probe(&self, data_type: &DataType) -> Option<&AoiProbe> {
         self.aoi_applied.get(data_type)
     }
 
     /// The probe of a tag's or member's data type (Python's `_aoi_probe`).
-    #[allow(dead_code)] // for the read/write engine (logix/rw.rs)
     pub(crate) fn aoi_probe_of(&self, info: TagInfo<'_>) -> Option<&AoiProbe> {
         match info.data_type() {
             TypeRef::Struct(dt) => self.aoi_probe(dt),
