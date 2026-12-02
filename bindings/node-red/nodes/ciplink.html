@@ -1,0 +1,285 @@
+<!-- The ciplink nodes' edit dialogs and help, in the standard Node-RED format. -->
+
+<script type="text/javascript">
+  (function () {
+    const PLACEHOLDERS = {
+      logix: '192.0.2.10/0',
+      slc: '192.0.2.20',
+      modbus: '192.0.2.40:502?unit=1',
+      s7plus: '192.0.2.50',
+      s7: '192.0.2.60',
+      opcua: 'opc.tcp://192.0.2.70:4840',
+    }
+    const NAMES = {
+      logix: 'Logix',
+      slc: 'SLC',
+      modbus: 'Modbus TCP',
+      s7plus: 'S7comm-plus',
+      s7: 'S7',
+      opcua: 'OPC UA',
+    }
+
+    RED.nodes.registerType('ciplink-plc', {
+      category: 'config',
+      defaults: {
+        name: { value: '' },
+        driver: { value: 'logix', required: true },
+        address: { value: '', required: true },
+        options: { value: '{}' },
+      },
+      credentials: {
+        username: { type: 'text' },
+        password: { type: 'password' },
+      },
+      label: function () {
+        return this.name || (NAMES[this.driver] || this.driver) + ' ' + this.address
+      },
+      oneditprepare: function () {
+        $('#node-config-input-options').typedInput({ type: 'json', types: ['json'] })
+        const address = $('#node-config-input-address')
+        $('#node-config-input-driver')
+          .on('change', function () {
+            address.attr('placeholder', PLACEHOLDERS[$(this).val()] || '')
+          })
+          .trigger('change')
+      },
+    })
+
+    RED.nodes.registerType('ciplink read', {
+      category: 'network',
+      color: '#3FADB5',
+      defaults: {
+        name: { value: '' },
+        plc: { value: '', type: 'ciplink-plc', required: true },
+        tags: { value: '' },
+      },
+      inputs: 1,
+      outputs: 1,
+      icon: 'serial.svg',
+      label: function () {
+        return this.name || 'ciplink read'
+      },
+    })
+
+    RED.nodes.registerType('ciplink write', {
+      category: 'network',
+      color: '#3FADB5',
+      defaults: {
+        name: { value: '' },
+        plc: { value: '', type: 'ciplink-plc', required: true },
+        tag: { value: '' },
+      },
+      inputs: 1,
+      outputs: 1,
+      icon: 'serial.svg',
+      align: 'right',
+      label: function () {
+        return this.name || this.tag || 'ciplink write'
+      },
+    })
+
+    RED.nodes.registerType('ciplink subscribe', {
+      category: 'network',
+      color: '#3FADB5',
+      defaults: {
+        name: { value: '' },
+        plc: { value: '', type: 'ciplink-plc', required: true },
+        tags: { value: '', required: true },
+        interval: { value: 1000, required: true, validate: RED.validators.number() },
+        deadband: { value: '' },
+      },
+      inputs: 0,
+      outputs: 1,
+      icon: 'serial.svg',
+      label: function () {
+        return this.name || 'ciplink subscribe'
+      },
+    })
+  })()
+</script>
+
+<script type="text/html" data-template-name="ciplink-plc">
+  <div class="form-row">
+    <label for="node-config-input-driver"><i class="fa fa-microchip"></i> Driver</label>
+    <select id="node-config-input-driver" style="width: 70%">
+      <option value="logix">Logix</option>
+      <option value="slc">SLC 500 / MicroLogix</option>
+      <option value="modbus">Modbus TCP</option>
+      <option value="s7plus">S7comm-plus (S7-1500, S7-1200)</option>
+      <option value="s7">S7 classic</option>
+      <option value="opcua">OPC UA</option>
+    </select>
+  </div>
+  <div class="form-row">
+    <label for="node-config-input-address"><i class="fa fa-globe"></i> Address</label>
+    <input type="text" id="node-config-input-address">
+  </div>
+  <div class="form-row">
+    <label for="node-config-input-options"><i class="fa fa-sliders"></i> Options</label>
+    <input type="text" id="node-config-input-options" style="width: 70%">
+  </div>
+  <div class="form-row">
+    <label for="node-config-input-username"><i class="fa fa-user"></i> Username</label>
+    <input type="text" id="node-config-input-username" placeholder="OPC UA only">
+  </div>
+  <div class="form-row">
+    <label for="node-config-input-password"><i class="fa fa-lock"></i> Password</label>
+    <input type="password" id="node-config-input-password" placeholder="OPC UA only">
+  </div>
+  <div class="form-row">
+    <label for="node-config-input-name"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-config-input-name">
+  </div>
+</script>
+
+<script type="text/html" data-help-name="ciplink-plc">
+  <p>A PLC connection, shared by every ciplink node that uses it. It opens when the flow starts and closes on
+    redeploy.</p>
+  <h3>Properties</h3>
+  <dl class="message-properties">
+    <dt>Driver</dt>
+    <dd>Logix (ControlLogix, CompactLogix, Micro800), SLC 500 / MicroLogix, Modbus TCP, S7comm-plus (S7-1500 and
+      S7-1200 with secure communication), S7 classic (S7-300 and S7-400, or an S7-1200 / S7-1500 with PUT/GET) or
+      OPC UA.</dd>
+    <dt>Address</dt>
+    <dd>Logix: <code>ip</code> or <code>ip/slot</code>. SLC, S7comm-plus and S7: <code>ip</code> or
+      <code>ip:port</code>. Modbus TCP: <code>host[:port][?unit=N]</code>. OPC UA: the endpoint URL,
+      <code>opc.tcp://host:port/path</code>.</dd>
+    <dt>Options <span class="property-type">JSON</span></dt>
+    <dd>The driver's options as in the Node.js package, durations in milliseconds, for example
+      <code>{"rack": 0, "slot": 2}</code> (S7), <code>{"mapFile": "/data/pumps.csv"}</code> (Modbus),
+      <code>{"tlsFingerprint": "AB:CD:..."}</code> (S7comm-plus), <code>{"securityPolicy": "Basic256Sha256",
+      "securityMode": "SignAndEncrypt"}</code> (OPC UA), <code>{"timeout": 5000}</code> (OPC UA),
+      <code>{"reconnectMin": 100, "reconnectMax": 5000}</code> (any), <code>{"socketTimeout": 2000}</code> (any but
+      OPC UA).</dd>
+    <dt>Username, Password</dt>
+    <dd>OPC UA only: a username identity. Empty means anonymous. Stored as credentials, not in the flow.</dd>
+  </dl>
+  <h3>Details</h3>
+  <p>The nodes show the connection: a green dot when connected, a yellow ring while connecting or reconnecting, a red
+    ring when the link is down. A lost link reconnects in the background; a failed first open is retried every 5
+    seconds.</p>
+</script>
+
+<script type="text/html" data-template-name="ciplink read">
+  <div class="form-row">
+    <label for="node-input-plc"><i class="fa fa-microchip"></i> PLC</label>
+    <input type="text" id="node-input-plc">
+  </div>
+  <div class="form-row">
+    <label for="node-input-tags"><i class="fa fa-list"></i> Tags</label>
+    <textarea id="node-input-tags" rows="5" style="width: 70%" placeholder="one tag per line"></textarea>
+  </div>
+  <div class="form-row">
+    <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-input-name">
+  </div>
+</script>
+
+<script type="text/html" data-help-name="ciplink read">
+  <p>Reads tags from a PLC on each input message.</p>
+  <h3>Inputs</h3>
+  <dl class="message-properties">
+    <dt class="optional">payload <span class="property-type">string | array</span></dt>
+    <dd>The tags to read: one tag, several on separate lines, or an array. Anything else, or an empty string,
+      reads the tags set in the node.</dd>
+  </dl>
+  <h3>Outputs</h3>
+  <dl class="message-properties">
+    <dt>payload <span class="property-type">any | object</span></dt>
+    <dd>One tag: its value. Several: an object of values by tag name. A tag that failed has the value
+      <code>null</code>.</dd>
+    <dt>results <span class="property-type">array</span></dt>
+    <dd>One result per tag, in order: <code>{ok, tag, value, type, error}</code>.</dd>
+    <dt class="optional">errors <span class="property-type">object</span></dt>
+    <dd>Only when a tag failed: <code>{message, kind}</code> by tag name.</dd>
+  </dl>
+  <h3>Details</h3>
+  <p>Tags are the driver's names: <code>Line1.Speed</code> or <code>Program:Main.Count</code> (Logix),
+    <code>N7:0</code> (SLC), <code>hr100:float32</code> (Modbus), <code>DB1.DBD4:REAL</code> (S7),
+    <code>ns=2;s=Line1.Speed</code> (OPC UA). 64-bit integers are <code>BigInt</code>.</p>
+  <p>When the whole read fails (the PLC is unreachable), the node reports an error that a Catch node can handle and
+    sends nothing.</p>
+</script>
+
+<script type="text/html" data-template-name="ciplink write">
+  <div class="form-row">
+    <label for="node-input-plc"><i class="fa fa-microchip"></i> PLC</label>
+    <input type="text" id="node-input-plc">
+  </div>
+  <div class="form-row">
+    <label for="node-input-tag"><i class="fa fa-pencil"></i> Tag</label>
+    <input type="text" id="node-input-tag" placeholder="msg.topic, or {tag: value} in msg.payload">
+  </div>
+  <div class="form-row">
+    <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-input-name">
+  </div>
+</script>
+
+<script type="text/html" data-help-name="ciplink write">
+  <p>Writes tags to a PLC on each input message.</p>
+  <h3>Inputs</h3>
+  <dl class="message-properties">
+    <dt>payload <span class="property-type">any | object</span></dt>
+    <dd>The value to write to the tag of the node, or of <code>msg.topic</code>. With neither, an object of
+      values by tag name, written in order.</dd>
+    <dt class="optional">topic <span class="property-type">string</span></dt>
+    <dd>The tag to write when the node has none.</dd>
+  </dl>
+  <h3>Outputs</h3>
+  <dl class="message-properties">
+    <dt>payload</dt>
+    <dd>The input payload, unchanged.</dd>
+    <dt>results <span class="property-type">array</span></dt>
+    <dd>One result per tag, in order: <code>{ok, tag, value, type, error}</code>.</dd>
+    <dt class="optional">errors <span class="property-type">object</span></dt>
+    <dd>Only when a tag failed: <code>{message, kind}</code> by tag name.</dd>
+  </dl>
+  <h3>Details</h3>
+  <p>Structures (UDTs) are written from objects and arrays from arrays. A write is never sent twice. When the whole
+    write fails, the node reports an error that a Catch node can handle and sends nothing.</p>
+</script>
+
+<script type="text/html" data-template-name="ciplink subscribe">
+  <div class="form-row">
+    <label for="node-input-plc"><i class="fa fa-microchip"></i> PLC</label>
+    <input type="text" id="node-input-plc">
+  </div>
+  <div class="form-row">
+    <label for="node-input-tags"><i class="fa fa-list"></i> Tags</label>
+    <textarea id="node-input-tags" rows="5" style="width: 70%" placeholder="one tag per line"></textarea>
+  </div>
+  <div class="form-row">
+    <label for="node-input-interval"><i class="fa fa-clock-o"></i> Rate (ms)</label>
+    <input type="text" id="node-input-interval" placeholder="1000">
+  </div>
+  <div class="form-row">
+    <label for="node-input-deadband"><i class="fa fa-arrows-h"></i> Deadband</label>
+    <input type="text" id="node-input-deadband" placeholder="none">
+  </div>
+  <div class="form-row">
+    <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-input-name">
+  </div>
+</script>
+
+<script type="text/html" data-help-name="ciplink subscribe">
+  <p>Sends a message whenever a tag changes.</p>
+  <h3>Outputs</h3>
+  <dl class="message-properties">
+    <dt>topic <span class="property-type">string</span></dt>
+    <dd>The tag.</dd>
+    <dt>payload <span class="property-type">any</span></dt>
+    <dd>Its new value, or <code>null</code> when it failed.</dd>
+    <dt>result <span class="property-type">object</span></dt>
+    <dd>The whole result: <code>{ok, tag, value, type, error}</code>, <code>error</code> being
+      <code>{message, kind, ...}</code> or <code>null</code>.</dd>
+  </dl>
+  <h3>Details</h3>
+  <p>The tags are read every <b>Rate</b> milliseconds, packed with the PLC's other reads, and each tag whose value
+    or error changed is sent once, first with its current value. With a <b>Deadband</b>, a numeric tag must move by
+    at least that much. OPC UA uses monitored items: the server reports changes at that rate.</p>
+  <p>The subscription starts when the PLC first connects and lasts through reconnects; a lost link sends each tag
+    with its error, and its value again when it is back.</p>
+</script>

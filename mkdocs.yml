@@ -62,6 +62,7 @@ nav:
       - Go: go.md
       - Java: java.md
       - Node.js: node.md
+      - Node-RED: node-red.md
       - CIP reference: cip-reference.md
       - Hardware compatibility: hardware.md
   - Releases: releases.md

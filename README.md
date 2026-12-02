@@ -57,6 +57,7 @@ flowchart LR
 | 🟣 **C# / .NET 8+** | `dotnet add package Ciplink` |
 | 🐹 **Go 1.21+** | `go get github.com/RowanRama/ciplink/bindings/go` (cgo, with the C library of a release; see [Go](https://rowanrama.github.io/ciplink/go/)) |
 | 🟢 **Node.js 18+** | `npm install ciplink` |
+| 🔴 **Node-RED 3+** | `npm install node-red-contrib-ciplink` in `~/.node-red`, or **Manage palette** |
 | ⚙️ **C / C++** | `ciplink.h`, `ciplink.hpp` and prebuilt libraries on the [releases page](https://github.com/RowanRama/ciplink/releases) |
 
 The Python wheels and the NuGet package already contain the compiled core, so you don't need a Rust toolchain.
@@ -212,6 +213,7 @@ dotnet test bindings/dotnet           # C# binding
 (cd bindings/go && go test ./...)     # Go binding (Windows: target/release on PATH)
 (cd bindings/java && mvn -B test)     # Java binding (after cargo build --release -p ciplink-ffi)
 (cd bindings/node && npm ci && npm run build && npm test)   # Node.js binding
+(cd bindings/node-red && npm ci && npm test)                # Node-RED nodes, on the Node.js binding built above
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how the parity fixtures are generated and how releases are published.
@@ -226,6 +228,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how the parity fixtures are generated
 | `crates/ciplink-ffi` | the C ABI and `ciplink.h` |
 | `bindings/cpp`, `bindings/dotnet`, `bindings/go`, `bindings/java` | the C++, C#, Go and Java bindings |
 | `crates/ciplink-node`, `bindings/node` | the Node.js addon (napi-rs) and npm package |
+| `bindings/node-red` | the Node-RED nodes (`node-red-contrib-ciplink`) on the Node.js package |
 | `crates/ciplink-sim` | the simulated controller |
 </details>
 

@@ -1,0 +1,97 @@
+[
+  {
+    "id": "c1a0000000000001",
+    "type": "ciplink-plc",
+    "name": "Line 1 PLC",
+    "driver": "logix",
+    "address": "192.0.2.10/0",
+    "options": "{\"socketTimeout\": 2000}"
+  },
+  {
+    "id": "c1a0000000000002",
+    "type": "inject",
+    "name": "every 5 s",
+    "props": [],
+    "repeat": "5",
+    "once": true,
+    "onceDelay": "1",
+    "x": 130,
+    "y": 60,
+    "wires": [["c1a0000000000003"]]
+  },
+  {
+    "id": "c1a0000000000003",
+    "type": "ciplink read",
+    "name": "",
+    "plc": "c1a0000000000001",
+    "tags": "Line1.Speed\nLine1.Count",
+    "x": 320,
+    "y": 60,
+    "wires": [["c1a0000000000004"]]
+  },
+  {
+    "id": "c1a0000000000004",
+    "type": "debug",
+    "name": "values",
+    "active": true,
+    "complete": "payload",
+    "x": 510,
+    "y": 60,
+    "wires": []
+  },
+  {
+    "id": "c1a0000000000005",
+    "type": "inject",
+    "name": "setpoint 75.5",
+    "props": [{ "p": "payload" }],
+    "payload": "75.5",
+    "payloadType": "num",
+    "repeat": "",
+    "once": false,
+    "x": 140,
+    "y": 140,
+    "wires": [["c1a0000000000006"]]
+  },
+  {
+    "id": "c1a0000000000006",
+    "type": "ciplink write",
+    "name": "",
+    "plc": "c1a0000000000001",
+    "tag": "Line1.Setpoint",
+    "x": 340,
+    "y": 140,
+    "wires": [["c1a0000000000007"]]
+  },
+  {
+    "id": "c1a0000000000007",
+    "type": "debug",
+    "name": "write results",
+    "active": true,
+    "complete": "results",
+    "x": 530,
+    "y": 140,
+    "wires": []
+  },
+  {
+    "id": "c1a0000000000008",
+    "type": "ciplink subscribe",
+    "name": "",
+    "plc": "c1a0000000000001",
+    "tags": "Line1.Running\nLine1.Fault",
+    "interval": 500,
+    "deadband": "",
+    "x": 150,
+    "y": 220,
+    "wires": [["c1a0000000000009"]]
+  },
+  {
+    "id": "c1a0000000000009",
+    "type": "debug",
+    "name": "changes",
+    "active": true,
+    "complete": "true",
+    "x": 380,
+    "y": 220,
+    "wires": []
+  }
+]

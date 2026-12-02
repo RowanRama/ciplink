@@ -17,6 +17,10 @@
   `CiplinkException` subclass per status. The jar carries the native library for Windows x64, Linux x64 and arm64,
   and macOS; the release publishes it to Maven Central once the maintainer adds the `maven-central` secrets. The
   release's C library and ciplink-server archives and the NuGet package gain linux-arm64. See [Java](java.md).
+- :sparkles: Node-RED: the npm package `node-red-contrib-ciplink`, on the Node.js binding. A `ciplink-plc` config
+  node (Logix, SLC, Modbus TCP, S7comm-plus, classic S7 or OPC UA; address and driver options; one shared
+  connection, closed on redeploy) and the `ciplink read`, `ciplink write` and `ciplink subscribe` nodes, with
+  per-tag errors in `msg.errors` and the connection state as each node's status. See [Node-RED](node-red.md).
 - :sparkles: Node.js binding: the npm package `ciplink` (Node 18+, TypeScript types), a napi-rs addon on the Rust core
   (`crates/ciplink-node`). Every driver (`LogixDriver`, `SlcDriver`, `CipDriver`, `ModbusDriver`, `S7PlusDriver`,
   `S7Driver`, `OpcUaDriver`), trends, `TagServer` and `Adapter`; promises for every call that waits (never blocking
