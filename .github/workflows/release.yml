@@ -1,8 +1,8 @@
 name: release
 
 # Push a tag like v0.3.0 to build, test and publish ciplink: wheels and an sdist to PyPI, the ciplink crate to
-# crates.io, the C# binding to NuGet, and a GitHub release with the C header, prebuilt C libraries and the
-# ciplink-server executables.
+# crates.io, the C# binding to NuGet, the Go module tag bindings/go/vX.Y.Z (only when the GO_TAG_TOKEN secret is
+# set), and a GitHub release with the C header, prebuilt C libraries and the ciplink-server executables.
 # See "Releasing" in CONTRIBUTING.md.
 on:
   push:
@@ -229,6 +229,8 @@ jobs:
       GO_TAG_TOKEN: ${{ secrets.GO_TAG_TOKEN }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # else its read-only token is sent with the tag push
       - uses: actions/setup-go@v6
         with:
           go-version-file: bindings/go/go.mod

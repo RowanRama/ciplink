@@ -199,13 +199,17 @@ jobs:
       - name: build the native library
         working-directory: .
         run: cargo build --release -p ciplink-ffi
+      - name: build the simulator
+        # the tests build it too; building it here keeps that compile out of go test's timeout
+        working-directory: .
+        run: cargo build -p ciplink-sim
       - name: go vet
         run: go vet ./...
       - name: go test
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
             # ciplink.dll is loaded from PATH
-            PATH="$GITHUB_WORKSPACE/target/release:$PATH" go test -count=1 ./...
+            PATH="$(cygpath -u "$GITHUB_WORKSPACE")/target/release:$PATH" go test -count=1 ./...
           else
             go test -race -count=1 ./...
           fi
