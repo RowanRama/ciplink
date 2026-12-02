@@ -1,5 +1,6 @@
-// Runs ciplink-sim for a test file, as the C# tests do: `cargo build -p ciplink-sim` once, then the simulator with a
-// config from tools/sim on a free port. `sim.command({...})` sends one command on its standard input (see
+// Runs ciplink-sim for a test file, as the C# tests do: `cargo build -p ciplink-sim` once (or the executable that
+// CIPLINK_SIM names, built before the tests, as CI does), then the simulator with a config from tools/sim on a free
+// port. `sim.command({...})` sends one command on its standard input (see
 // crates/ciplink-sim/src/main.rs) and returns its "ok" result.
 import { execFileSync, spawn } from 'node:child_process'
 import { join } from 'node:path'
@@ -11,6 +12,7 @@ export const repo = join(fileURLToPath(import.meta.url), '..', '..', '..', '..')
 let built = false
 
 function exe() {
+  if (process.env.CIPLINK_SIM) return process.env.CIPLINK_SIM
   if (!built) {
     execFileSync('cargo', ['build', '-p', 'ciplink-sim'], { cwd: repo, stdio: 'inherit' })
     built = true

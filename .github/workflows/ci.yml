@@ -277,31 +277,48 @@ jobs:
       - run: npm test
 
   # the Node-RED nodes (bindings/node-red) on the Node.js package built from source: their mocha suite against
-  # ciplink-sim and a headless Node-RED: node-red 5 on Node 24, then the oldest supported pair, node-red 3 on Node 18
+  # ciplink-sim and a headless Node-RED, as two jobs that each report: node-red 5 on Node 24, and the oldest supported
+  # pair, node-red 3 on Node 18. ciplink-sim is built in its own step, so the build does not count against mocha's
+  # hook timeout; the tests run that executable (CIPLINK_SIM).
   node-red:
+    name: node-red ${{ matrix.node-red }} (Node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { node: "24", node-red: "5" }
+          - { node: "18", node-red: "3" }
     runs-on: ubuntu-latest
     defaults:
       run:
         shell: bash
+    env:
+      CIPLINK_SIM: ${{ github.workspace }}/target/debug/ciplink-sim
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: build ciplink-sim
+        run: cargo build -p ciplink-sim
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
       - name: build the native addon and the TypeScript
         working-directory: bindings/node
         run: npm ci && npm run build
-      - name: npm test
+      - name: npm ci
         working-directory: bindings/node-red
-        run: npm ci && npm test
+        run: npm ci
       - uses: actions/setup-node@v6
         with:
-          node-version: "18"
-      - name: npm test (node-red 3, Node 18)
+          node-version: ${{ matrix.node }}
+      - name: node-red ${{ matrix.node-red }}
+        if: matrix.node-red != '5'
         working-directory: bindings/node-red
-        run: npm install --no-save node-red@3 && npm test
+        run: npm install --no-save node-red@${{ matrix.node-red }}
+      - name: npm test
+        working-directory: bindings/node-red
+        run: npm test
 
   # the wiki builds without warnings: no broken links, missing pages or failed API docs
   docs:

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- :construction_worker: CI: the Node-RED suite runs as two jobs (node-red 5 on Node 24, node-red 3 on Node 18) that
+  each report, on a simulator built in its own step (`CIPLINK_SIM`), so the build no longer runs out mocha's hook
+  timeout.
 - :bug: Node.js: a whole `number` beyond `Number.MAX_SAFE_INTEGER` (which may already have lost precision) is no
   longer written to an integer tag: the tag's error says to pass a `bigint`, which is exact. REAL and LREAL tags
   still take it. Modbus integer registers likewise take a float only up to ±(2^53 - 1). See
