@@ -596,6 +596,82 @@ async fn s7_bit_strings_are_plain_integers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_indexed_write_selects_the_plc_element_s7plus() {
+    // ARRAY[1..3]: OPC UA index 1 (zero-based) is PLC element 2
+    use ciplink_sim::s7plus::S7PlusSimulator;
+    let sim = S7PlusSimulator::from_json(
+        r#"{"s7plus": {"dbs": [{"name": "SpeedLine", "number": 5, "members": {
+            "Items": "ARRAY[1..3] OF INT"}}]}}"#,
+    )
+    .unwrap();
+    sim.set_value("SpeedLine.Items", &json!([10, 20, 30]))
+        .unwrap();
+    let plc = sim.serve("127.0.0.1:0").unwrap();
+    let path = format!("127.0.0.1:{}", plc.port());
+    let server = Make {
+        server: "grace_s = 0\n\n[opcua]\nport = 0\nsecurity = [\"None\"]\n",
+        extra: &format!("protocol = \"s7plus\"\n{WRITABLE}"),
+        real: Some(&path),
+        ..Make::default()
+    }
+    .start(|_| {});
+    server.connected("PLC1").await;
+    let ua = connect(&server, SecurityPolicy::None, user("hmi1", "s3cret")).await;
+    let items = "PLC1/SpeedLine.Items";
+    eventually(async || ua.read(items).await.value.map(|_| ())).await;
+    assert_eq!(
+        ua.write_range(items, NumericRange::Index(1), 77i16).await,
+        StatusCode::Good
+    );
+    assert_eq!(sim.value("SpeedLine.Items").unwrap(), json!([10, 77, 30]));
+    assert_eq!(
+        ua.write_range(items, NumericRange::Index(3), 1i16).await,
+        StatusCode::BadIndexRangeNoData
+    );
+    assert_eq!(sim.value("SpeedLine.Items").unwrap(), json!([10, 77, 30]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_indexed_write_selects_the_element_of_an_s7_alias() {
+    // a configured array alias: OPC UA index 1 is the alias's second INT, DB1.DBW2
+    use ciplink_sim::s7::{S7Area, S7Simulator};
+    let sim = S7Simulator::from_json(r#"{"s7": {"dbs": [{"number": 1, "size": 16}]}}"#).unwrap();
+    sim.set_bytes(S7Area::Db(1), 0, &[0, 10, 0, 20, 0, 30])
+        .unwrap();
+    let plc = sim.serve("127.0.0.1:0").unwrap();
+    let path = format!("127.0.0.1:{}", plc.port());
+    let server = Make {
+        server: "grace_s = 0\n\n[opcua]\nport = 0\nsecurity = [\"None\"]\n",
+        extra: &format!(
+            "protocol = \"s7\"\n{WRITABLE}[plc.PLC1.s7.tags]\nSpeedItems = \"DB1.DBW0:INT{{3}}\"\n"
+        ),
+        real: Some(&path),
+        ..Make::default()
+    }
+    .start(|_| {});
+    server.connected("PLC1").await;
+    let ua = connect(&server, SecurityPolicy::None, user("hmi1", "s3cret")).await;
+    let items = "PLC1/SpeedItems";
+    eventually(async || ua.read(items).await.value.map(|_| ())).await;
+    assert_eq!(
+        ua.write_range(items, NumericRange::Index(1), 77i16).await,
+        StatusCode::Good
+    );
+    assert_eq!(
+        sim.bytes(S7Area::Db(1), 0, 6).unwrap(),
+        [0, 10, 0, 77, 0, 30]
+    );
+    assert_eq!(
+        ua.write_range(items, NumericRange::Index(3), 1i16).await,
+        StatusCode::BadIndexRangeNoData
+    );
+    assert_eq!(
+        sim.bytes(S7Area::Db(1), 0, 6).unwrap(),
+        [0, 10, 0, 77, 0, 30]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tokens_named_anonymous_are_not_anonymous_sessions() {
     let server = server(
         "security = [\"None\"]\nanonymous = true\n\n\
@@ -647,6 +723,7 @@ fn values_as_variants() {
         scalar,
         dims,
         bits: 0,
+        lower: 0,
     };
     assert_eq!(
         variant(&json!(5), &var(Scalar::Int16, None)),
@@ -674,6 +751,7 @@ fn values_as_variants() {
     // a Logix WORD[2]: one flat list of BOOLs, a word per 16
     let words = TagVar {
         bits: 16,
+        lower: 0,
         ..var(Scalar::UInt16, Some(vec![2]))
     };
     let mut flat = vec![json!(false); 32];

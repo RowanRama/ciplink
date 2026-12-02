@@ -189,6 +189,7 @@ impl Plc for ModbusPlc {
                     instance_id: None,
                     structure_size: string.then_some(u64::from(row.count)),
                     bool_words: false,
+                    lower: Vec::new(),
                 };
                 (row.name.clone(), node)
             })

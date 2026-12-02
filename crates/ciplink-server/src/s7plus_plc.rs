@@ -45,6 +45,7 @@ fn node_of(tag: &S7Tag, member: bool) -> Node {
         instance_id: None,
         structure_size: None,
         bool_words: false,
+        lower: tag.lower_bounds.iter().map(|&l| i64::from(l)).collect(),
     }
 }
 

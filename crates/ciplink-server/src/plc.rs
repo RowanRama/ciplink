@@ -79,6 +79,9 @@ pub struct Node {
     pub structure_size: Option<u64>,
     /// The protocol holds a BOOL array in DWORDs (Logix): a `DWORD` array is a BOOL array.
     pub bool_words: bool,
+    /// The declared lower bound of each dimension (S7comm-plus `Array[1..3]`: 1), as a tag path indexes it; empty:
+    /// every dimension starts at 0.
+    pub lower: Vec<i64>,
 }
 
 impl Node {
@@ -383,6 +386,7 @@ fn node_of(data_type: &TypeRef, dims: Vec<u64>, member: bool, instance_id: Optio
         instance_id,
         structure_size,
         bool_words: true,
+        lower: Vec::new(),
     }
 }
 
@@ -519,6 +523,7 @@ mod tests {
             instance_id: None,
             structure_size: None,
             bool_words: true,
+            lower: Vec::new(),
         }
     }
 
@@ -545,6 +550,7 @@ mod tests {
                 instance_id: Some(5),
                 structure_size: Some(8),
                 bool_words: true,
+                lower: Vec::new(),
             },
         );
         let mut types = IndexMap::new();

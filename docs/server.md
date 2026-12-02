@@ -193,7 +193,8 @@ Running = "Q0.0"
 ```
 
 The server serves the named tags (`Press/Speed`) with their types; other names are read as addresses
-(`Press/MW10`) but are not in the tag list. The read planner is not used for it.
+(`Press/MW10`) but are not in the tag list. An element of a named array is its name and an index from 0
+(`Press/Counts[2]` for `Counts = "DB1.DBW0:INT{3}"`). The read planner is not used for it.
 
 An `s7plus` PLC serves its data blocks and I/Q/M tags by their TIA names (`Line2/Line1.Conveyor.Speed`);
 a data block's comment is the description of the data block's own name only (quoted or in any case; members
@@ -589,7 +590,9 @@ without a filter are reported on value changes only.
 A variable's `AccessLevel` is writable when the tag settings make the tag writable (rules, decorators,
 `[plc.P.tags]`); its `UserAccessLevel` also needs the session's token to have a matching write pattern. Writes go
 through the same checks as WebSocket writes (min/max, element counts, queued writes) and are audited with the
-token's name. A whole tag is written, or one element of a one-dimensional array with an index range.
+token's name. A whole tag is written, or one element of a one-dimensional array with an index range. OPC UA
+counts elements from 0; the server writes the PLC's own element, so on an S7comm-plus `Array[1..3]` index 1 is
+element 2. An index past the end is `BadIndexRangeNoData`.
 
 | write result | StatusCode |
 |---|---|

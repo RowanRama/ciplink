@@ -165,6 +165,9 @@ pub struct TagVar {
     /// The bits of a bit string (BYTE, WORD, DWORD, LWORD) whose driver reads and writes it as a list of BOOLs
     /// (Logix; an array as one flat list); 0 for any other tag.
     pub bits: u32,
+    /// The PLC index of the first element of a one-dimensional array (its declared lower bound, S7comm-plus
+    /// `Array[1..3]`: 1): OPC UA index i is tag element `lower + i`.
+    pub lower: i64,
 }
 
 fn non_finite(s: &str) -> Option<f64> {
@@ -621,15 +624,19 @@ impl State {
             .ok_or(StatusCode::BadTypeMismatch)?;
         let name = match (&write.index_range, &var.dims) {
             (NumericRange::None, _) => var.name.clone(),
-            // one element of a one-dimensional array: written as that element
+            // one element of a one-dimensional array: written as that element, by the PLC's own index (OPC UA counts
+            // from 0, the PLC from the declared lower bound)
             (NumericRange::Index(i), Some(dims)) if dims.len() == 1 => {
+                if *i >= dims[0] {
+                    return Err(StatusCode::BadIndexRangeNoData);
+                }
                 if let Variant::Array(a) = value {
                     match a.values.as_slice() {
                         [one] => value = one,
                         _ => return Err(StatusCode::BadIndexRangeInvalid),
                     }
                 }
-                format!("{}[{i}]", var.name)
+                format!("{}[{}]", var.name, var.lower + i64::from(*i))
             }
             _ => return Err(StatusCode::BadWriteNotSupported),
         };
@@ -778,7 +785,7 @@ impl Build<'_> {
                 dims: Vec::new(),
                 ..node.clone()
             };
-            for index in indexes(&node.dims) {
+            for index in indexes(&node.dims, &node.lower) {
                 let name = format!("[{index}]");
                 self.node(
                     &format!("{path}{name}"),
@@ -872,18 +879,20 @@ impl Build<'_> {
                 scalar,
                 dims,
                 bits,
+                lower: node.lower.first().copied().unwrap_or(0),
             },
         );
     }
 }
 
-/// The indexes of an array of these dims, as a tag path writes them (`3`, `1,2`).
-fn indexes(dims: &[u64]) -> Vec<String> {
+/// The indexes of an array of these dims and lower bounds (none: 0), as a tag path writes them (`3`, `1,2`).
+fn indexes(dims: &[u64], lower: &[i64]) -> Vec<String> {
     let mut out = vec![String::new()];
     for (n, d) in dims.iter().enumerate() {
+        let low = lower.get(n).copied().unwrap_or(0);
         let mut next = Vec::new();
         for prefix in &out {
-            for i in 0..*d {
+            for i in (0..*d).map(|i| low + i as i64) {
                 next.push(if n == 0 {
                     i.to_string()
                 } else {

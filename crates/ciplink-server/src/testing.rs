@@ -35,6 +35,7 @@ pub fn atomic(type_name: &str, dims: &[u64]) -> Node {
         instance_id: None,
         structure_size: None,
         bool_words: true,
+        lower: Vec::new(),
     }
 }
 
@@ -605,6 +606,8 @@ pub struct Make<'a> {
     pub server: &'a str,
     /// Tables after the tokens (`[mqtt]`).
     pub tail: &'a str,
+    /// The real drivers, with this path for the first PLC (a simulator), instead of fakes.
+    pub real: Option<&'a str>,
 }
 
 impl Default for Make<'_> {
@@ -615,6 +618,7 @@ impl Default for Make<'_> {
             extra: "",
             server: "grace_s = 0",
             tail: "",
+            real: None,
         }
     }
 }
@@ -647,7 +651,13 @@ impl Make<'_> {
             .names
             .iter()
             .enumerate()
-            .map(|(i, n)| format!("[plc.{n}]\npath = \"192.0.2.{}\"\n{}", i + 1, self.extra))
+            .map(|(i, n)| {
+                let path = match (i, self.real) {
+                    (0, Some(path)) => path.to_owned(),
+                    _ => format!("192.0.2.{}", i + 1),
+                };
+                format!("[plc.{n}]\npath = \"{path}\"\n{}", self.extra)
+            })
             .collect();
         let text = CONFIG
             .replace("{server}", self.server)
@@ -663,7 +673,9 @@ impl Make<'_> {
             .map(|n| ((*n).to_owned(), Fake::default()))
             .collect();
         setup(&fakes);
-        let factory = if self.mock {
+        let factory = if self.real.is_some() {
+            crate::factory(false)
+        } else if self.mock {
             crate::mock::factory().0
         } else {
             Fake::factory(&fakes)

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- :bug: Tag server, OPC UA: a write to one element of an array (an index range) wrote the wrong element of an
+  S7comm-plus array whose lower bound is not 0 (`Array[1..3]`: index 1 wrote element 1, not 2), and failed on a
+  classic S7 array tag (`Counts[1]` was not found). OPC UA indexes now map to the PLC's own element, an index past
+  the end is `BadIndexRangeNoData`, and a classic S7 array tag's elements are named `Counts[0]`, `Counts[1]`...
 - :construction_worker: CI: the Node-RED suite runs as two jobs (node-red 5 on Node 24, node-red 3 on Node 18) that
   each report, on a simulator built in its own step (`CIPLINK_SIM`), so the build no longer runs out mocha's hook
   timeout.

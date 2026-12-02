@@ -7,7 +7,7 @@ use std::time::Duration;
 use ciplink::Value;
 use ciplink::cip::TagResult;
 use ciplink::prelude::*;
-use ciplink::s7::{Address, S7Driver, S7Options, S7Type};
+use ciplink::s7::{Address, Area, S7Driver, S7Options, S7Type};
 use ciplink::session::SessionOptions;
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json};
@@ -76,12 +76,48 @@ impl S7Plc {
         Ok(S7Plc { driver, tags })
     }
 
-    /// The address of a tag name, else the name itself.
-    fn address(&self, tag: &str) -> String {
-        self.tags
-            .get(tag)
-            .map_or_else(|| tag.to_owned(), Address::to_string)
+    /// The address of a tag name or of one element of an array tag (`Counts[2]`, from 0), else the name itself.
+    fn address(&self, tag: &str) -> Result<String, String> {
+        if let Some(a) = self.tags.get(tag) {
+            return Ok(a.to_string());
+        }
+        let Some((name, index)) = tag
+            .strip_suffix(']')
+            .and_then(|t| t.split_once('['))
+            .and_then(|(n, i)| Some((n, i.trim().parse::<u32>().ok()?)))
+        else {
+            return Ok(tag.to_owned());
+        };
+        match self.tags.get(name) {
+            Some(a) if a.count > 1 => element(a, index)
+                .map(|e| e.to_string())
+                .ok_or_else(|| format!("{tag}: index out of range 0..{}", a.count - 1)),
+            _ => Ok(tag.to_owned()),
+        }
     }
+}
+
+/// Element `index` (from 0) of an array address, None past its end.
+fn element(a: &Address, index: u32) -> Option<Address> {
+    if index >= u32::from(a.count) {
+        return None;
+    }
+    let (start, bit) = match (a.data_type, a.bit) {
+        // BOOL arrays are consecutive bits
+        (S7Type::Bool, Some(bit)) => {
+            let n = u32::from(bit) + index;
+            (a.start + n / 8, Some((n % 8) as u8))
+        }
+        // timers and counters by number
+        _ if matches!(a.area, Area::Timer | Area::Counter) => (a.start + index, a.bit),
+        (t, bit) => (a.start + index * t.size() as u32, bit),
+    };
+    Some(Address {
+        start,
+        bit,
+        count: 1,
+        ..*a
+    })
 }
 
 impl Plc for S7Plc {
@@ -98,7 +134,11 @@ impl Plc for S7Plc {
     }
 
     fn read(&mut self, tags: &[&str]) -> Result<Vec<TagResult>, String> {
-        let addresses: Vec<String> = tags.iter().map(|t| self.address(t)).collect();
+        // an index past an array's end reads as the bad address it names
+        let addresses: Vec<String> = tags
+            .iter()
+            .map(|t| self.address(t).unwrap_or_else(|_| (*t).to_owned()))
+            .collect();
         let refs: Vec<&str> = addresses.iter().map(String::as_str).collect();
         let mut results = self.driver.read(&refs).map_err(|e| e.to_string())?;
         for (result, tag) in results.iter_mut().zip(tags) {
@@ -108,7 +148,20 @@ impl Plc for S7Plc {
     }
 
     fn write(&mut self, tag: &str, value: &Value) -> Result<TagResult, String> {
-        let address = self.address(tag);
+        let address = match self.address(tag) {
+            Ok(address) => address,
+            Err(message) => {
+                return Ok(TagResult {
+                    tag: tag.to_owned(),
+                    value: None,
+                    data_type: None,
+                    error: Some(ciplink::TagError::new(
+                        message,
+                        ciplink::ErrorKind::BadRequest,
+                    )),
+                });
+            }
+        };
         let mut results = self
             .driver
             .write(&[(address.as_str(), value.clone())])
@@ -137,6 +190,7 @@ impl Plc for S7Plc {
                     instance_id: None,
                     structure_size: string.then_some(a.data_type.size() as u64),
                     bool_words: false,
+                    lower: Vec::new(),
                 };
                 (name.clone(), node)
             })
@@ -173,6 +227,15 @@ mod tests {
             s7: s7.as_object().cloned().unwrap_or_default(),
             ..PlcConfig::default()
         }
+    }
+
+    #[test]
+    fn array_elements_have_their_own_address() {
+        let at = |a: &str, i| element(&Address::parse(a).unwrap(), i).map(|e| e.to_string());
+        assert_eq!(at("DB1.DBW0:INT{3}", 2), Some("DB1.DBW4:INT".into()));
+        assert_eq!(at("DB1.DBX0.6:BOOL{4}", 3), Some("DB1.DBX1.1".into()));
+        assert_eq!(at("T5{3}", 1), Some("T6".into()));
+        assert_eq!(at("DB1.DBW0:INT{3}", 3), None);
     }
 
     #[test]

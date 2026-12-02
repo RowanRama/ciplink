@@ -845,6 +845,7 @@ fn node(def: &Def, member: bool, instance_id: Option<u32>, udts: &IndexMap<Strin
         instance_id,
         structure_size,
         bool_words: true,
+        lower: Vec::new(),
     }
 }
 
@@ -1111,6 +1112,7 @@ mod tests {
                 instance_id: Some(2),
                 structure_size: None,
                 bool_words: true,
+                lower: Vec::new(),
             }
         );
         assert_eq!(c.types["Tank"].public, ["Level", "Temp", "Valve"]);
