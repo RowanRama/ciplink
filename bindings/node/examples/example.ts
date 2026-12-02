@@ -15,6 +15,16 @@ async function main(path: string): Promise<void> {
     const results: Tag[] = await plc.write({ dint1: 42, lint1: 9_000_000_000n })
     for (const r of results) if (!r.ok) console.log(r.tag, 'failed:', r.error?.message)
 
+    // events: listen for `error` (a server can refuse a subscription after subscribe() returned), or read
+    // `sub.error` once it ends
+    const sub = plc.subscribe('dint1', { interval: 100 })
+    sub.on('changes', (c: Changes) => console.log('dint1 changed', c.results[0]?.value))
+    sub.on('error', (e) => console.error('subscription refused:', e.message))
+    sub.on('end', (e) => console.log('subscription ended', e ? `(${e.message})` : ''))
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    sub.close()
+
+    // a loop: a refused subscription makes the loop throw (caught below)
     let batches = 0
     for await (const changes of plc.subscribe(['dint1', 'real1'], { interval: 100 })) {
       const c: Changes = changes

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- :bug: Node.js: a subscription refused after `subscribe()` returned (an OPC UA server out of subscriptions) no
+  longer throws EventEmitter's unheard `error` and stops the process: it ends with the error (`end`'s argument,
+  `sub.error`), and an `error` listener still gets it. The `for await` loop no longer queues every batch while its
+  body is busy: each tag keeps its latest result and `dropped` counts the ones replaced. Leaving the loop settles a
+  pending step. See [Subscriptions](node.md#subscriptions).
 - :bug: Tag server, OPC UA: a write to one element of an array (an index range) wrote the wrong element of an
   S7comm-plus array whose lower bound is not 0 (`Array[1..3]`: index 1 wrote element 1, not 2), and failed on a
   classic S7 array tag (`Counts[1]` was not found). OPC UA indexes now map to the PLC's own element, an index past

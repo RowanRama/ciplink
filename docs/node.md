@@ -156,6 +156,7 @@ the driver ends it (`end` event, the loop finishes).
 ```ts
 const sub = plc.subscribe(['Speed', 'Count'], { interval: 100 })
 sub.on('changes', ({ time, results, dropped }) => console.log(time, results))
+sub.on('error', (e) => console.error('refused:', e.message))   // optional, see below
 sub.close()
 
 for await (const changes of plc.subscribe('Speed', { interval: 100 })) {
@@ -163,12 +164,14 @@ for await (const changes of plc.subscribe('Speed', { interval: 100 })) {
 }
 ```
 
-An open subscription keeps the process alive, like a timer. While the JavaScript thread is busy, changes are not
-queued up: each tag keeps its latest value, and the next batch's `dropped` counts the changes it replaced.
+An open subscription keeps the process alive, like a timer. While the JavaScript thread (or the body of a
+`for await` loop) is busy, changes are not queued up: each tag keeps its latest value, and the next batch's
+`dropped` counts the changes it replaced.
 
 `subscribe` returns at once and makes the subscription off the JavaScript thread (OPC UA creates it on the server,
-a round trip). If that fails, the subscription emits `error` with the `CiplinkError` and then `end`; in a
-`for await` loop the next step throws it. Invalid arguments and a driver kind without subscriptions still throw from
+a round trip). If that fails, the subscription ends with the `CiplinkError`: `end` gets it as its argument and
+`sub.error` holds it, and an `error` listener, if there is one, gets it first (without one nothing throws, unlike
+a plain EventEmitter). In a `for await` loop the next step throws it. Invalid arguments and a driver kind without subscriptions still throw from
 `subscribe` itself.
 
 ## Connection events and reconnect

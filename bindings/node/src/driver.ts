@@ -346,6 +346,7 @@ export class Subscription extends EventEmitter implements AsyncIterable<Changes>
   readonly tags: readonly string[]
   private readonly handle: ReturnType<NativeDriver['subscribe']>
   private ended = false
+  private failure: Error | null = null
 
   /** @internal */
   constructor(driver: NativeDriver, tags: string[], options: SubscribeOptions) {
@@ -360,12 +361,14 @@ export class Subscription extends EventEmitter implements AsyncIterable<Changes>
   private deliver(c: NativeChanges | string | null): void {
     if (c === null) {
       this.ended = true
-      this.emit('end')
+      this.emit('end', this.failure)
       return
     }
     if (typeof c === 'string') {
-      // the subscribe failed (it runs off the JavaScript thread); `end` follows
-      this.emit('error', convertError(new Error(c)))
+      // the subscribe failed (it runs off the JavaScript thread); `end` follows with the error. `error` is emitted
+      // only to its listeners: EventEmitter throws an `error` nobody listens to, and a refusal is no reason to crash
+      this.failure = convertError(new Error(c)) as Error
+      if (this.listenerCount('error') > 0) this.emit('error', this.failure)
       return
     }
     this.emit('changes', { time: new Date(c.time), results: c.results, dropped: c.dropped })
@@ -376,15 +379,23 @@ export class Subscription extends EventEmitter implements AsyncIterable<Changes>
     return this.ended
   }
 
+  /** Why the subscription failed (the server refused it, say), null if it did not. */
+  get error(): Error | null {
+    return this.failure
+  }
+
   /** Unsubscribes; `end` follows the changes already on their way. */
   close(): void {
     this.handle.close()
   }
 
-  /** Adds a listener: `changes` with each batch, `error` if the subscribe failed, `end` once it ended. */
+  /**
+   * Adds a listener: `changes` with each batch, `error` if the subscribe failed, `end` once it ended (with the
+   * failure, else null). Without an `error` listener a failure only ends the subscription: see `end` or `error`.
+   */
   on(event: 'changes', listener: (changes: Changes) => void): this
   on(event: 'error', listener: (error: Error) => void): this
-  on(event: 'end', listener: () => void): this
+  on(event: 'end', listener: (error: Error | null) => void): this
   on(event: string | symbol, listener: (...args: any[]) => void): this {
     return super.on(event, listener)
   }
@@ -392,66 +403,79 @@ export class Subscription extends EventEmitter implements AsyncIterable<Changes>
   /** Adds a one-time listener. */
   once(event: 'changes', listener: (changes: Changes) => void): this
   once(event: 'error', listener: (error: Error) => void): this
-  once(event: 'end', listener: () => void): this
+  once(event: 'end', listener: (error: Error | null) => void): this
   once(event: string | symbol, listener: (...args: any[]) => void): this {
     return super.once(event, listener)
   }
 
-  /** The batches from now on, until the subscription ends; leaving the loop early closes it. */
+  /**
+   * The batches from now on, until the subscription ends; leaving the loop early closes it. While the loop body is
+   * busy the batches are not queued up: each tag keeps its latest result and the next batch's `dropped` counts the
+   * ones replaced, as for `changes` listeners. A failed subscribe makes the next step throw.
+   */
   [Symbol.asyncIterator](): AsyncIterator<Changes> {
-    const queue: Changes[] = []
-    let waiting: { resolve: (r: IteratorResult<Changes>) => void; reject: (e: unknown) => void } | null = null
-    let failed: unknown = null
+    // what arrived since the last step: the latest result per tag
+    let pending = new Map<string, Tag>()
+    let time: Date | null = null
+    let dropped = 0
+    const waiting: { resolve: (r: IteratorResult<Changes>) => void; reject: (e: unknown) => void }[] = []
+    let failed: unknown = this.failure
     let done = this.ended
-    const onChanges = (c: Changes) => {
-      if (waiting) {
-        waiting.resolve({ value: c, done: false })
-        waiting = null
-      } else {
-        queue.push(c)
-      }
-    }
-    const onError = (e: unknown) => {
-      if (waiting) {
-        waiting.reject(e)
-        waiting = null
-      } else {
-        failed = e
-      }
-    }
-    const onEnd = () => {
-      done = true
-      detach()
-      if (waiting) {
-        waiting.resolve({ value: undefined, done: true })
-        waiting = null
-      }
+    const take = (): Changes => {
+      const c = { time: time as Date, results: [...pending.values()], dropped }
+      pending = new Map()
+      time = null
+      dropped = 0
+      return c
     }
     const detach = () => {
       this.off('changes', onChanges)
       this.off('error', onError)
-      this.off('end', onEnd)
+      this.off('end', finish)
     }
-    this.on('changes', onChanges)
-    this.on('error', onError)
-    this.on('end', onEnd)
+    const finish = () => {
+      done = true
+      detach()
+      for (const w of waiting.splice(0)) w.resolve({ value: undefined, done: true })
+    }
+    const onChanges = (c: Changes) => {
+      for (const r of c.results) {
+        if (pending.has(r.tag)) {
+          pending.delete(r.tag) // re-inserted last: the batch keeps the order the latest changes came in
+          dropped++
+        }
+        pending.set(r.tag, r)
+      }
+      dropped += c.dropped
+      time = c.time
+      const w = waiting.shift()
+      if (w) w.resolve({ value: take(), done: false })
+    }
+    const onError = (e: unknown) => {
+      const w = waiting.shift()
+      if (w) w.reject(e)
+      else failed = e
+    }
+    if (!done) {
+      this.on('changes', onChanges)
+      this.on('error', onError)
+      this.on('end', finish)
+    }
     return {
       next: () => {
-        const c = queue.shift()
-        if (c) return Promise.resolve({ value: c, done: false })
+        if (time !== null) return Promise.resolve({ value: take(), done: false })
         if (failed !== null) {
           const e = failed
           failed = null
           return Promise.reject(e)
         }
         if (done) return Promise.resolve({ value: undefined, done: true })
-        return new Promise((resolve, reject) => {
-          waiting = { resolve, reject }
-        })
+        return new Promise((resolve, reject) => waiting.push({ resolve, reject }))
       },
       return: () => {
-        detach()
-        done = true
+        pending = new Map()
+        time = null
+        finish()
         this.close()
         return Promise.resolve({ value: undefined, done: true })
       },
