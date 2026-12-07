@@ -324,17 +324,40 @@ fn decode_scalar(code: u8, s: &Scalar) -> Option<Value> {
     })
 }
 
-/// The bytes of a one-dimensional BOOL array as Bools (element i = bit i % 8 of byte i / 8).
-fn unpack_bools(items: &[Scalar], count: usize) -> Option<Vec<Value>> {
-    let bytes: Vec<u8> = items
-        .iter()
-        .map(|s| match s {
-            Scalar::Byte(b) | Scalar::USInt(b) => Some(*b),
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
+/// The slot of element `i` (flat, last dimension fastest) of a BOOL array with these counts: each run of the last
+/// dimension of a multi-dimensional BOOL array starts at a multiple of 8 slots (spec 11.6).
+pub(crate) fn bool_slot(counts: &[u32], i: usize) -> Option<usize> {
+    let inner = *counts.last()? as usize;
+    if counts.len() == 1 {
+        return Some(i);
+    }
+    if inner == 0 {
+        return None;
+    }
+    let padded = inner.div_ceil(8).checked_mul(8)?;
+    (i / inner).checked_mul(padded)?.checked_add(i % inner)
+}
+
+/// A whole BOOL array as read, as Bools: the wire holds one Bool per slot, or bytes of 8 slots each (slot p = bit
+/// p % 8 of byte p / 8).
+fn unpack_bools(items: &[Scalar], counts: &[u32], count: usize) -> Option<Vec<Value>> {
+    let per_slot = matches!(items.first(), Some(Scalar::Bool(_)));
     (0..count)
-        .map(|i| bytes.get(i / 8).map(|b| Value::Bool(b >> (i % 8) & 1 != 0)))
+        .map(|i| {
+            let p = bool_slot(counts, i)?;
+            let on = if per_slot {
+                match items.get(p)? {
+                    Scalar::Bool(b) => *b,
+                    _ => return None,
+                }
+            } else {
+                match items.get(p / 8)? {
+                    Scalar::Byte(b) | Scalar::USInt(b) => b >> (p % 8) & 1 != 0,
+                    _ => return None,
+                }
+            };
+            Some(Value::Bool(on))
+        })
         .collect()
 }
 
@@ -397,21 +420,12 @@ fn decode_array(tree: &SymbolTree, leaf: &Member, v: &WireValue) -> Option<Value
     }
     let items = v.as_array()?;
     if leaf.is_bool() {
-        return if leaf.layout.counts.len() == 1 {
-            Some(Value::Array(unpack_bools(
-                items,
-                leaf.layout.total() as usize,
-            )?))
-        } else {
-            let bytes = items
-                .iter()
-                .map(|s| match s {
-                    Scalar::Byte(b) | Scalar::USInt(b) => Some(*b),
-                    _ => None,
-                })
-                .collect::<Option<Vec<u8>>>()?;
-            Some(Value::Bytes(bytes))
-        };
+        return unpack_bools(
+            items,
+            &leaf.layout.counts,
+            usize::try_from(leaf.layout.total()).ok()?,
+        )
+        .map(Value::Array);
     }
     if leaf.layout.is_struct_array() {
         let values = items
@@ -500,6 +514,57 @@ fn memory_scalar(code: u8, data: &[u8], off: usize) -> Option<Scalar> {
     })
 }
 
+/// Bytes one elementary value of `code` takes in a memory image (the sizes `memory_scalar` reads).
+fn scalar_size(code: u8) -> Option<usize> {
+    Some(match code {
+        sdt::BYTE | sdt::CHAR | sdt::USINT | sdt::SINT => 1,
+        sdt::WORD
+        | sdt::S5TIME
+        | sdt::WCHAR
+        | sdt::HW_ANY..=sdt::HW_ID_LAST
+        | sdt::INT
+        | sdt::DATE
+        | sdt::UINT
+        | sdt::DB_ANY => 2,
+        sdt::DWORD | sdt::DINT | sdt::TIME | sdt::REAL | sdt::TIME_OF_DAY | sdt::UDINT => 4,
+        sdt::LREAL
+        | sdt::ULINT
+        | sdt::LTOD
+        | sdt::LINT
+        | sdt::LWORD
+        | sdt::LTIME
+        | sdt::LDT
+        | sdt::DATE_AND_TIME => 8,
+        _ => return None,
+    })
+}
+
+/// One elementary value (not a BOOL) of `code` at `off` in a memory image.
+fn packed_scalar(code: u8, data: &[u8], off: usize) -> Option<Value> {
+    if code == sdt::DATE_AND_TIME {
+        return dt_string(data.get(off..off.checked_add(8)?)?).map(Value::String);
+    }
+    decode_scalar(code, &memory_scalar(code, data, off)?)
+}
+
+/// A STRING (max length, length, characters) or WSTRING (the same in UTF-16 units) at `off` in a memory image.
+fn packed_string(code: u8, data: &[u8], off: usize) -> Option<Value> {
+    if code == sdt::WSTRING {
+        let unit = |i: usize| -> Option<u16> {
+            let at = off.checked_add(2 * i)?;
+            Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
+        };
+        let len = usize::from(unit(1)?);
+        let units = (0..len)
+            .map(|i| unit(2 + i))
+            .collect::<Option<Vec<u16>>>()?;
+        Some(Value::String(String::from_utf16_lossy(&units)))
+    } else {
+        let len = usize::from(*data.get(off.checked_add(1)?)?);
+        Some(Value::String(latin1(data.get(off + 2..off + 2 + len)?)))
+    }
+}
+
 /// One member of a packed struct (spec 11.8).
 fn packed_member(
     tree: &SymbolTree,
@@ -523,28 +588,50 @@ fn packed_member(
                     byte >> m.bit() & 1 != 0
                 }));
             }
-            if m.softdatatype == sdt::DATE_AND_TIME {
-                return dt_string(data.get(off..off + 8)?).map(Value::String);
-            }
-            decode_scalar(m.softdatatype, &memory_scalar(m.softdatatype, data, off)?)
+            packed_scalar(m.softdatatype, data, off)
         }
-        2 => {
-            if m.softdatatype == sdt::WSTRING {
-                let unit = |i: usize| -> Option<u16> {
-                    Some(u16::from_be_bytes(
-                        data.get(off + 2 * i..off + 2 * i + 2)?.try_into().ok()?,
-                    ))
-                };
-                let len = usize::from(unit(1)?);
-                let units = (0..len)
-                    .map(|i| unit(2 + i))
-                    .collect::<Option<Vec<u16>>>()?;
-                Some(Value::String(String::from_utf16_lossy(&units)))
-            } else {
-                let len = usize::from(*data.get(off + 1)?);
-                Some(Value::String(latin1(data.get(off + 2..off + 2 + len)?)))
+        // arrays of an elementary type or of strings: the elements back to back from the offset, flat (last
+        // dimension fastest) as a whole-array read returns them (spec 11.8)
+        3 | 4 => {
+            let count = usize::try_from(m.layout.total()).ok()?;
+            let at = |i: usize, size: usize| off.checked_add(i.checked_mul(size)?);
+            if m.is_bool() {
+                // a byte per slot in the optimized layout, a bit per slot in the classic one (bool_slot)
+                return (0..count)
+                    .map(|i| {
+                        let p = bool_slot(&m.layout.counts, i)?;
+                        let on = if classic {
+                            *data.get(off.checked_add(p / 8)?)? >> (p % 8) & 1 != 0
+                        } else {
+                            *data.get(off.checked_add(p)?)? != 0
+                        };
+                        Some(Value::Bool(on))
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(Value::Array);
             }
+            let size = match m.softdatatype {
+                sdt::STRING | sdt::WSTRING => {
+                    let n = usize::from(m.layout.string_length?) + 2;
+                    if m.softdatatype == sdt::WSTRING {
+                        2 * n
+                    } else if classic {
+                        n.next_multiple_of(2)
+                    } else {
+                        n
+                    }
+                }
+                code => scalar_size(code)?,
+            };
+            (0..count)
+                .map(|i| match m.softdatatype {
+                    sdt::STRING | sdt::WSTRING => packed_string(m.softdatatype, data, at(i, size)?),
+                    code => packed_scalar(code, data, at(i, size)?),
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(Value::Array)
         }
+        2 => packed_string(m.softdatatype, data, off),
         5 => {
             let rid = m.layout.relation?;
             let sub = data.get(off..)?;
@@ -553,7 +640,7 @@ fn packed_member(
             }
             decode_packed(tree, rid, sub, classic, depth + 1).map(Value::Struct)
         }
-        6 => {
+        6 | 7 => {
             let rid = m.layout.relation?;
             let (classic_size, optimized_size) = m.layout.struct_size?;
             let size = if classic {
@@ -561,7 +648,7 @@ fn packed_member(
             } else {
                 optimized_size
             } as usize;
-            let count = *m.layout.counts.first()? as usize;
+            let count = usize::try_from(m.layout.total()).ok()?;
             (0..count)
                 .map(|i| {
                     let sub = data.get(off + i * size..)?;
@@ -1208,6 +1295,153 @@ mod tests {
             "0017 92010005 000000000000000b 02 01 01",
         );
         assert_eq!(v, Value::Bytes(vec![1]));
+    }
+
+    #[test]
+    fn structs_with_elementary_arrays_decode_member_by_member() {
+        use crate::s7plus::browse::tests::{element, type_object};
+        // Count INT; Levels ARRAY[1..3] OF REAL; Grid ARRAY[0..1, 0..2] OF INT, at the same offsets in both layouts
+        let mut grid = vec![0, 14, 14, 0, 6];
+        grid.extend([0, 0, 0, 0, 0, 0, 3, 2, 0, 0, 0, 0]); // innermost dimension first
+        let udt = type_object(
+            0x9100_0002,
+            "",
+            13,
+            vec![
+                element("Count", 1, sdt::INT, 1, 0, &[0, 0]),
+                element("Levels", 2, sdt::REAL, 3, 0, &[0, 2, 2, 1, 3]),
+                element("Grid", 3, sdt::INT, 4, 0, &grid),
+            ],
+        );
+        let mut tree = sample_tree();
+        for t in crate::s7plus::browse::type_infos(&[udt]) {
+            tree.types.insert(t.rid, t);
+        }
+        let data = hex("0007 3f800000 40000000 40400000 0001 0002 0003 0004 0005 0006");
+        for classic in [false, true] {
+            let v = decode_packed(&tree, 0x9100_0002, &data, classic, 0).expect("udt");
+            assert_eq!(v["Count"], Value::Int(7));
+            assert_eq!(
+                v["Levels"],
+                Value::Array(vec![Value::Real(1.0), Value::Real(2.0), Value::Real(3.0)])
+            );
+            assert_eq!(v["Grid"], Value::Array((1..=6).map(Value::Int).collect()));
+        }
+        // too short for the last array: no struct, never a panic
+        assert!(decode_packed(&tree, 0x9100_0002, &data[..25], false, 0).is_none());
+    }
+
+    /// Two types as a CPU 1516 (V3.1, PLCSIM Advanced V7) sent them, in an optimized and a standard DB.
+    fn bench_types() -> SymbolTree {
+        use crate::s7plus::browse::tests::{element, type_object};
+        // B3 ARRAY[0..2] OF BOOL; Next BYTE; B9 ARRAY[0..1, 0..8] OF BOOL; Tail INT
+        let mut b9 = vec![0, 11, 4, 0, 18];
+        b9.extend([0, 0, 0, 0, 0, 0, 9, 2, 0, 0, 0, 0]);
+        let bools = type_object(
+            0x9100_0010,
+            "",
+            14,
+            vec![
+                element("B3", 1, sdt::BOOL, 3, 0, &[0, 2, 0, 0, 3]),
+                element("Next", 2, sdt::BYTE, 1, 0, &[2, 10]),
+                element("B9", 3, sdt::BOOL, 4, 0, &b9),
+                element("Tail", 4, sdt::INT, 1, 0, &[8, 0]),
+            ],
+        );
+        // S9 ARRAY[0..1] OF STRING[9]; W ARRAY[0..1] OF WSTRING[5]; C ARRAY[0..2] OF CHAR; Tail INT
+        let strings = type_object(
+            0x9100_0011,
+            "",
+            15,
+            vec![
+                element("S9", 1, sdt::STRING, 3, 0, &[9 | 11 << 16, 30, 0, 0, 2]),
+                element("W", 2, sdt::WSTRING, 3, 0, &[5 | 7 << 16, 0, 24, 0, 2]),
+                element("C", 3, sdt::CHAR, 3, 0, &[0, 52, 52, 0, 3]),
+                element("Tail", 4, sdt::INT, 1, 0, &[56, 28]),
+            ],
+        );
+        let mut tree = sample_tree();
+        for t in crate::s7plus::browse::type_infos(&[bools, strings]) {
+            tree.types.insert(t.rid, t);
+        }
+        tree
+    }
+
+    #[test]
+    fn bool_and_string_arrays_in_structs_decode_in_both_layouts() {
+        let tree = bench_types();
+        let (t, f) = (Value::Bool(true), Value::Bool(false));
+        let b9 = Value::Array(vec![
+            t.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            t.clone(),
+            f.clone(),
+            t.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            t.clone(),
+        ]);
+        // optimized: a byte per BOOL, each row of B9 padded to 16; members not in declaration order
+        let opt = hex("0042 000101 0000000000 5a \
+             01000000000000000100000000000000 00010000000000000100000000000000");
+        // classic: a bit per BOOL, each row of B9 padded to 16 bits
+        let classic = hex("06 00 5a 00 0101 0201 0042");
+        for (data, is_classic) in [(opt, false), (classic, true)] {
+            let v = decode_packed(&tree, 0x9100_0010, &data, is_classic, 0).expect("bools");
+            assert_eq!(
+                v["B3"],
+                Value::Array(vec![f.clone(), t.clone(), t.clone()]),
+                "{is_classic}"
+            );
+            assert_eq!(v["Next"], Value::USInt(0x5A));
+            assert_eq!(v["B9"], b9, "{is_classic}");
+            assert_eq!(v["Tail"], Value::Int(66));
+        }
+        // STRING[9] elements 11 bytes apart (optimized) or 12 (classic, even); WSTRING[5] 14 in both
+        let opt = hex(
+            "0005000200680069000000000000 000500050077006f0072006c0064 002c \
+             0903616263000000000000 09096465666768696a6b6c 78797a",
+        );
+        let classic = hex("090361626300000000000000 09096465666768696a6b6c 00 \
+             0005000200680069000000000000 000500050077006f0072006c0064 78797a 00 002c");
+        let text =
+            |v: &[&str]| Value::Array(v.iter().map(|s| Value::String((*s).into())).collect());
+        for (data, is_classic) in [(opt, false), (classic, true)] {
+            let v = decode_packed(&tree, 0x9100_0011, &data, is_classic, 0).expect("strings");
+            assert_eq!(v["S9"], text(&["abc", "defghijkl"]), "{is_classic}");
+            assert_eq!(v["W"], text(&["hi", "world"]), "{is_classic}");
+            assert_eq!(v["C"], text(&["x", "y", "z"]));
+            assert_eq!(v["Tail"], Value::Int(44));
+        }
+    }
+
+    #[test]
+    fn whole_multi_dimensional_bool_arrays_drop_the_row_padding() {
+        // Line1.Bits ARRAY[0..2, 0..4] OF BOOL: one Bool per padded slot (optimized) or bytes (classic)
+        let tree = sample_tree();
+        let mut slots = [0u8; 24];
+        for p in [0, 9, 12, 20] {
+            slots[p] = 1; // [0,0], [1,1], [1,4], [2,4]
+        }
+        let mut h = String::from("1001 18");
+        h.extend(slots.iter().map(|b| format!("{b:02x}")));
+        let want: Vec<Value> = (0..15)
+            .map(|i| Value::Bool(matches!(i, 0 | 6 | 9 | 14)))
+            .collect();
+        let (v, t) = read(&tree, "Line1.Bits", &h);
+        assert_eq!((v, t.as_str()), (Value::Array(want.clone()), "BOOL[3,5]"));
+        let (v, _) = read(&tree, "Line1.Bits", "100a 03 01 12 10");
+        assert_eq!(v, Value::Array(want));
     }
 
     #[test]

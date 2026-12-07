@@ -304,15 +304,20 @@ fn arrays_structures_areas_and_classic_blocks_read() {
     assert_eq!(flags[4], Value::Bool(true));
     assert_eq!(flags.iter().filter(|f| **f == Value::Bool(true)).count(), 1);
     assert_eq!(value(&d, "Line1.Flags[4]"), Value::Bool(true));
-    // elements of multi-dimensional arrays are refused until their flat order is verified on a CPU
-    assert_eq!(
-        d.read(&["Line1.Grid[2,1]"]).expect("read")[0].error_kind(),
-        Some(ErrorKind::BadRequest)
-    );
+    // elements of multi-dimensional arrays: one index LID into the flat order, last dimension fastest
+    assert_eq!(value(&d, "Line1.Grid[2,1]"), Value::DInt(-9));
     let Value::Array(grid) = value(&d, "Line1.Grid") else {
         panic!("Grid is an array")
     };
     assert_eq!(grid[2 * 3 + 1], Value::DInt(-9), "last dimension fastest");
+    let w = d
+        .write(&[("Line1.Grid[1,2]", Value::DInt(77))])
+        .expect("write");
+    assert!(w[0].error.is_none(), "{:?}", w[0].error);
+    let Value::Array(grid) = value(&d, "Line1.Grid") else {
+        panic!("Grid is an array")
+    };
+    assert_eq!(grid[3 + 2], Value::DInt(77));
 
     // structures: members, whole structs, arrays of structs, system types
     assert_eq!(value(&d, "Line1.Conveyor.Speed"), Value::Real(1.5));

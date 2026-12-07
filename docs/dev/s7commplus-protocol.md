@@ -17,6 +17,7 @@ Evidence markers used below:
 | **[C]** | Observed in plaintext captures of sessions against a real S7-1500 F-CPU, firmware V3.1, project from TIA Portal V19, TLS mode: read-only sessions plus one session that wrote a single BOOL. |
 | **[R]** | Known from studying an existing implementation's behaviour but **not** seen in our captures. Treat as likely, verify before relying on it. |
 | **[W]** | From public protocol notes (Wireshark developer list). |
+| **[S]** | Observed with the driver against PLCSIM Advanced V7 simulating a CPU 1516-3 PN/DP V3.1 (TIA Portal V20 project, TLS), checked against the simulator's own symbolic reads. Not yet seen on a real CPU. |
 
 Scope: connect, session setup, CPU information, browse, symbolic read of many tags, symbolic write
 (SetMultiVariables, section 17), symbol comments, disconnect. Subscriptions, alarms, password login (legitimation)
@@ -898,12 +899,18 @@ The time zone of DT, DTL and LDT values (PLC local time or UTC) is not stated on
   comes back as one flat array of all elements (a 2-dimensional DINT array of 16 x 4 came back as a DInt array of
   64). An element is addressed with **one** extra LID holding the linear index 0 .. total - 1 into that flat order:
   linear indices 5, 6 and 63 returned the same values as positions 5, 6 and 63 of the whole read. Index = total
-  (64) gave item error 0x814E8D000641FFC3. [C] Which declared dimension varies fastest in the flat order (last
-  dimension fastest is expected) is not verified, because the declarations were not available. [R] An address with
-  two index LIDs (`.B.1.1`) was not rejected: it returned a DInt array of **one** element; its meaning is unknown and
-  a client must not use that form. [C] For multi-dimensional BOOL arrays in optimized blocks each run of the
-  innermost dimension is padded to a multiple of 8 indices. [R] Multi-dimensional arrays of structs (offset-info
-  type 14) were not seen.
+  (64) gave item error 0x814E8D000641FFC3. [C] The last declared dimension varies fastest, lower bounds as declared
+  (`ARRAY[1..2, 0..1, 5..6] OF DINT`: element `[1,0,6]` is linear index 1). [S] An address with two index LIDs
+  (`.B.1.1`) was not rejected: it returned a DInt array of **one** element; its meaning is unknown and a client must
+  not use that form. [C]
+* **Multi-dimensional BOOL arrays** [S]: each run of the last dimension starts at a multiple of 8 slots, in optimized
+  and standard blocks alike (`ARRAY[0..2, 0..2] OF BOOL` takes 24 slots). An element's LID is its slot
+  (`[1,1]` is slot 9), not its plain linear index. A whole read returns, from a standard block, a Byte array of
+  8 slots per byte (3 bytes here) and, from an optimized block, a **Bool array of one value per slot** (24 values,
+  the padding included). A one-dimensional BOOL array in an optimized block also came as a Bool array (16 values
+  for 10 elements: padded to 8) on the simulator, where the CPU above sent bytes.
+* **Multi-dimensional arrays of structs** (offset-info type 7 in a struct, 14 in a DB) [S]: as one-dimensional ones;
+  an element is the array LID, the linear index, the literal LID `1`, then the member LID.
 * **Element or whole array of structs** [C]: the value has flags `10` (array) and datatype `17`, but no
   element count: one packed struct follows whose transport flags have bit 0x400 (0x402 optimized, 0x403 classic),
   then the element size and the total byte count, then the elements back to back. An element read
@@ -988,7 +995,21 @@ struct ID). Those are struct-element forms (offset-info types 1 to 7, 13.5), who
 | 1 (elementary) | second u16 | first u16 | [C] |
 | 2 (string) | first u32 | second u32 | [C] |
 | 5, 6 (struct, array of struct) | first u32 | second u32 | [C] |
-| 3, 4 (arrays) | first u32 | second u32 | [R, not seen in struct forms] |
+| 3, 4 (arrays) | first u32 | second u32 | [S] |
+
+Arrays in a packed struct (offset-info types 3, 4 and 7) [S]: the elements lie back to back from the member's
+offset, in the flat order of a whole-array read (11.6, last dimension fastest):
+
+* an elementary element takes its own size (BYTE / CHAR 1, INT 2, REAL 4, LREAL 8, ...);
+* STRING[n]: n + 2 bytes per element in the optimized layout, n + 2 rounded up to even in the classic one
+  (STRING[9]: 11 and 12); WSTRING[n]: 2 (n + 2) bytes in both; each element as a STRING / WSTRING member;
+* BOOL: one byte (0 / 1) per slot in the optimized layout, one bit per slot in the classic one (slot p = bit p mod 8
+  of byte p div 8); in a multi-dimensional BOOL array each run of the last dimension starts at a multiple of 8
+  slots (`ARRAY[0..1, 0..8] OF BOOL` takes 32 slots);
+* a struct element its struct size (types 6, 7), as for one-dimensional arrays of structs.
+
+The optimized layout does not keep declaration order (an INT declared last was placed at offset 0); always take
+each member's offset from the type information.
 
 This field order was cross-checked on all 1,433 members of the struct types that also exist as a classic DB-form
 variant (13.5): the classic offset above equals the variant's offset every time. [C]
@@ -1731,8 +1752,7 @@ Never captured (parsers should recognise them, behaviour unknown)
   return value as fatal. Default: accept and ignore unless the return value is negative.
 * Opcode `02` responses, `A4` relation elements, value flag `80`, the [R] datatypes in 8.2, blobs with root ID > 1,
   the packed-struct 0x400 double count.
-* Offset-info types 0, 3, 4, 7 and 14; multi-dimensional struct arrays; multi-dimensional arrays with more than two
-  dimensions or non-zero lower bounds.
+* Offset-info types 0, 3, 4, 7 and 14 on a real CPU (3, 4, 7 and 14 seen on PLCSIM Advanced only, [S]).
 * Explore paging or splitting of responses larger than about 466 KB; client requests split over several frames.
 * Write item errors and writes of anything other than a single BOOL (17).
 
@@ -1748,9 +1768,8 @@ Value semantics
 
 * Encodings marked [R]: DATE, TOD, S5TIME, LTIME, LTOD, CHAR, WCHAR, LWORD; none of these types existed in the test
   program.
-* Order of a multi-dimensional array's flat index (11.6). The studied implementation stores the dimensions in the
-  offset info innermost first (count 1 belongs to the **last** declared dimension) and lets the last declared
-  dimension vary fastest. [R] The meaning of an address with two index LIDs is unknown.
+* Order of a multi-dimensional array's flat index (11.6): last declared dimension fastest, offset-info dimensions
+  stored innermost first [S]; to confirm on a real CPU. The meaning of an address with two index LIDs is unknown.
 * n-dimensional CRC beyond the 2-dimensional, zero-lower-bound case (11.7). Default: use the vartype CRC, or 0.
 * Time zone of DT, DTL and LDT values: not on the wire. Default: present them as PLC local time without conversion.
 * STRING code page: not on the wire; only ASCII was seen. The studied implementation defaults to ISO-8859-1 and lets

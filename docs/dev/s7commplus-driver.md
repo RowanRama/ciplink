@@ -726,9 +726,9 @@ private repo, never committed:
    idle session (open question 10.7).
 7. Reconnect: `stop()` without DeleteObject, then a new driver: session accepted again (open question 10.3).
 8. 10 minutes of a 100-tag subscription at 100 ms: no errors, no drift in sequence / integrity.
-9. Multi-dimensional arrays (to lift the element refusal): read a whole 2-dimensional array of known
-   declaration, then single elements by linear LID, and compare: which declared dimension is stored first and
-   which varies fastest; the same for a 2-dimensional BOOL array in an optimized block (padding per run).
+9. Multi-dimensional arrays: done on PLCSIM Advanced V7 (CPU 1516, V3.1), 2026-12-04, see below. Repeat on a
+   real CPU when one is on the bench: whole read, element reads and writes of a 2- and 3-dimensional array and a
+   2-dimensional BOOL array, in an optimized and a standard block.
 10. An array of DTL: read `<array>.<index>` and `<array>.<index>.1`; which one returns the element.
 11. An array of STRING / WSTRING: the two u16 fields of its offset info against the declared length.
 12. The TPDU size the CPU confirms (expected 1024).
@@ -781,14 +781,12 @@ Steps 1 to 7 are in `crates/ciplink/src/s7plus/`. Where the code differs from th
   11.7) and the driver uses the vartype CRC.
 - Multi-dimensional arrays: the six lower bounds and counts in the offset info are read innermost (last
   declared) dimension first, as the spec's open questions describe, and reversed into declared order; the last
-  declared dimension varies fastest. The simulator stores them the same way. Unverified on a CPU (the captured
-  arrays have no declarations to compare with).
+  declared dimension varies fastest. The simulator stores them the same way. Verified on PLCSIM Advanced V7
+  (below); not yet on a real CPU.
 - Review fixes (all [R] points stay on the bench list below):
-  - Elements of multi-dimensional arrays (`Grid[1,2]`, any type, BOOL included) are refused with `BadRequest`:
-    the flat order is unverified (the PLC's vartype CRC hints that the stored dimension order may be the
-    declared one, not reversed) and so is the BOOL padding of each innermost run, and an element address has
-    CRC 0, so a wrong guess would silently read or write another element. The whole array reads and writes;
-    `tag_list()` lists multi-dimensional arrays of structures once instead of element by element.
+  - Elements of multi-dimensional arrays were refused until their order was verified; they are now addressed
+    (next section). `tag_list()` still lists multi-dimensional arrays of structures once instead of element by
+    element.
   - A whole element of an array of a system type (`Stamps[1]` of `ARRAY OF DTL`) is addressed without the
     literal LID 1, as `tag_list()` lists it (`<array>.<index>`); its members keep the 1 (`.1.1.A`). [R]
   - STRING / WSTRING arrays take their maximum length from the same two u16 fields as a string (the smaller);
@@ -842,8 +840,7 @@ Done after the bench run, from the spec only and tested against the simulator (n
 - **API.** `S7Tag`, `S7Type`, `S7Symbol`, `CpuInfo`, `S7PlusOptions` are `#[non_exhaustive]`; options have
   `with_*` builders. Softdatatype codes are named constants (`types::sdt`). `tags_version()` is in every
   binding.
-- **Still refused (hardware-gated):** elements of multi-dimensional arrays, password login, member comments,
-  firmware before 2.9.
+- **Still refused (hardware-gated):** password login, member comments, firmware before 2.9.
 
 ## Bench results (2026-11-19)
 
@@ -881,3 +878,23 @@ private repository (real names and values are there, in `bench-report.md`). Summ
 - Program-change detection on reconnect (ServerSessionVersion) is a guess; the CRC check is the safety net, but
   array elements carry CRC 0 and so are not protected; indexed names therefore browse again after a reconnect.
 - ring on `x86_64-pc-windows-gnu` needs the MinGW gcc on PATH (it is, per the toolchain setup).
+
+## Arrays checked on PLCSIM Advanced (2026-12-04)
+
+Issue #3 (a UDT holding an array of an elementary type read as bytes) was reproduced and fixed against PLCSIM
+Advanced V7 running a CPU 1516-3 PN/DP V3.1 (TIA Portal V20 project, secure PG/HMI communication, TLS). The test
+blocks: one optimized and one standard DB, each with UDTs holding INT / REAL / DINT / BYTE / LREAL / WORD / BOOL /
+STRING / WSTRING / CHAR arrays, 2-dimensional INT / REAL / BOOL arrays and a 2-dimensional array of UDTs, and
+top-level 2- and 3-dimensional INT / DINT / BOOL arrays. The PLCSIM API's own symbolic reads (`"DB".G2[1,0]`) were
+the reference for which declared index holds which value.
+
+- Whole multi-dimensional arrays: flat, last declared dimension fastest, non-zero lower bounds included.
+- Element addresses: one LID, the flat index; for a multi-dimensional BOOL array the padded slot (each run of the
+  last dimension starts at a multiple of 8 slots). 36 element reads and 12 element writes, each write checked by
+  reading the whole array back; out-of-range indexes are refused by the driver.
+- Packed structs (11.8): array members lie back to back from their offset. A BOOL array takes a byte per slot in
+  the optimized layout and a bit per slot in the classic one; STRING[n] elements are n + 2 bytes apart (rounded up
+  to even in the classic layout), WSTRING[n] elements 2(n + 2).
+- A whole BOOL array arrives as bytes (classic) or, in an optimized block, as one Bool per padded slot.
+
+A simulator is not hardware: these points are not in the hardware matrix, and stay to be repeated on a CPU.

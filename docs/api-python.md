@@ -95,8 +95,9 @@ with S7PlusDriver("10.20.30.40") as plc:
 - The certificate is not verified by default. To pin it, pass the fingerprint seen once:
   `S7PlusDriver("10.20.30.40", tls_fingerprint="AB:CD:...")`; another certificate fails `open` with a
   `CommError`.
-- Whole structures (except DTL) and whole BOOL arrays cannot be written; write their members. Elements of
-  multi-dimensional arrays are refused (read or write the whole array).
+- Whole structures (except DTL) and whole BOOL arrays cannot be written; write their members. A whole
+  multi-dimensional array reads as one flat list, last index fastest (`Grid[0,0]`, `Grid[0,1]`, ...); its elements
+  read and write by name (`Line1.Grid[2,5]`).
 
 ::: ciplink.S7PlusDriver
 

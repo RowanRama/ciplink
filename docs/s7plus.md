@@ -148,7 +148,9 @@ not fit the type is that tag's `BadValue` error; the other tags of the call are 
   while one is in flight go out together.
 - A tag that fails has its own error (unknown name, index out of range, refused by the PLC); the other tags are
   unaffected.
-- Elements of multi-dimensional arrays (`Line1.Grid[2,5]`) are refused: read or write the whole array.
+- A whole multi-dimensional array reads as one flat list, last index fastest: `ARRAY[0..1, 0..2] OF INT` comes back
+  as `[Grid[0,0], Grid[0,1], Grid[0,2], Grid[1,0], ...]` (the type says the shape, `INT[2,3]`). Its elements read
+  and write by name (`Line1.Grid[1,2]`), BOOL arrays and arrays inside structures included.
 - A CPU refuses a large whole array of structures (in an optimized block) with item error -47. The driver then
   reads its elements, in requests of the PLC's item limit, and returns the array as usual; an element that fails
   fails the array, and its error names the element.
@@ -171,7 +173,6 @@ With a pin, a different certificate fails `open` with a `CommError` before anyth
 
 - The legacy non-TLS login (firmware before 2.9) and password-protected access (legitimation).
 - Member comments: only data block comments are read (`description` of a data block in `tags`).
-- Elements of multi-dimensional arrays (read or write the whole array).
 - Siemens trends and traces, alarms, and CPU start / stop or downloads.
 
 ## Testing without a PLC

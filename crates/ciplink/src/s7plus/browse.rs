@@ -8,6 +8,7 @@ use indexmap::IndexMap;
 use super::codec::{Cursor, Payload, Scalar, WireValue, address_crc};
 use super::pdu::{ItemAddress, Object, VarType, ids};
 use super::types::{S7Kind, S7Symbol, S7Tag, S7Type, sdt, softdatatype_name, system_type_name};
+use super::values::bool_slot;
 use crate::{ErrorKind, TagError};
 
 /// The fixed type RIDs of the I, Q and M areas (spec 13.3), with their access areas.
@@ -485,17 +486,15 @@ fn linear(name: &str, m: &Member, index: &[i64]) -> Result<u32, TagError> {
     if !m.layout.is_array() {
         return Err(bad_name(name, "index on a member that is not an array"));
     }
-    // The flat order of a multi-dimensional array (which dimension varies fastest, and the padding of BOOL runs)
-    // is not verified on a CPU (spec 11.6), and an element address carries CRC 0, so a wrong guess would read or
-    // write another element without an error. Refused until a bench read settles it; the whole array reads and
-    // writes.
-    if m.layout.counts.len() > 1 {
-        return Err(bad_name(
-            name,
-            "elements of multi-dimensional arrays are not supported: read or write the whole array",
-        ));
+    // An element is one more LID: its index in the flat order of the whole array, last dimension fastest, and for a
+    // multi-dimensional BOOL array the padded slot (spec 11.6; verified on a CPU 1516 under PLCSIM Advanced V7).
+    let plain = linear_index(&m.layout, index).ok_or_else(|| not_found(name))?;
+    if m.is_bool() && m.layout.counts.len() > 1 {
+        return bool_slot(&m.layout.counts, plain as usize)
+            .and_then(|p| u32::try_from(p).ok())
+            .ok_or_else(|| not_found(name));
     }
-    linear_index(&m.layout, index).ok_or_else(|| not_found(name))
+    Ok(plain)
 }
 
 /// A path being walked: the address so far.
@@ -1345,8 +1344,8 @@ pub(crate) mod tests {
         assert!(a.element);
         assert!(matches!(tree.resolve("Line1.Items[0]"), Err(e) if e.kind == ErrorKind::NotFound));
         assert!(matches!(tree.resolve("Line1.Items[51]"), Err(e) if e.kind == ErrorKind::NotFound));
-        assert!(tree.resolve("Line1.Grid[2,3]").is_err());
         assert!(tree.resolve("Line1.Grid[16,0]").is_err());
+        assert!(tree.resolve("Line1.Grid[0,4]").is_err());
         assert!(tree.resolve("Line1.Grid[1]").is_err(), "too few indices");
         let a = tree.resolve("Line1.Parts[2].Count").expect("struct array");
         assert_eq!(a.item.access(), "8A0E0005.13.2.1.C");
@@ -1357,20 +1356,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn elements_of_multi_dimensional_arrays_are_refused_until_their_order_is_verified() {
+    fn elements_of_multi_dimensional_arrays_take_their_flat_index() {
+        // as a CPU 1516 under PLCSIM Advanced V7 addressed them: one LID, last dimension fastest; a BOOL array's
+        // rows padded to 8 slots
         let tree = sample_tree();
-        for name in [
-            "Line1.Grid[1,2]",
-            "Line1.Grid[5,0]",
-            "Line1.Bits[1,0]",
-            "Line1.Cells[1,1].Weight",
+        for (name, access) in [
+            ("Line1.Grid[1,2]", "8A0E0005.12.6"),
+            ("Line1.Grid[15,3]", "8A0E0005.12.3F"),
+            ("Line1.Bits[0,4]", "8A0E0005.18.4"),
+            ("Line1.Bits[1,0]", "8A0E0005.18.8"),
+            ("Line1.Bits[2,4]", "8A0E0005.18.14"),
+            ("Line1.Cells[1,0].Weight", "8A0E0005.19.2.1.B"),
         ] {
-            assert_eq!(
-                tree.resolve(name).expect_err(name).kind,
-                ErrorKind::BadRequest,
-                "{name}"
-            );
+            let a = tree.resolve(name).expect(name);
+            assert_eq!(a.item.access(), access, "{name}");
+            assert_eq!(a.item.crc, 0, "{name}");
         }
+        assert!(tree.resolve("Line1.Bits[3,0]").is_err());
+        assert!(tree.resolve("Line1.Bits[0,5]").is_err());
         let whole = tree.resolve("Line1.Bits").expect("whole BOOL array");
         assert_eq!(whole.leaf.layout.counts, vec![3, 5]);
         let symbols = tree.symbols();

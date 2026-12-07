@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- :bug: S7comm-plus: a whole struct or UDT holding an array (`ARRAY[1..3] OF REAL`, of BOOL, STRING, WSTRING or
+  CHAR, multi-dimensional, or a multi-dimensional array of structs) read as raw bytes instead of its members. Such
+  arrays now decode, flat (last index fastest) as a whole-array read returns them. (#3)
+- :sparkles: S7comm-plus: elements of multi-dimensional arrays (`Line1.Grid[1,2]`) read and write; they were
+  refused. A whole multi-dimensional BOOL array reads as its elements (it was bytes from a standard block, and from
+  an optimized block a list that included each row's padding). Checked on PLCSIM Advanced V7 (CPU 1516, V3.1) in
+  optimized and standard blocks; not yet on a real CPU. (#3)
 - :bug: Tag server: a classic S7 or Modbus `keep_alive` (or Modbus `socket_timeout`) too long for a duration
   (`1e300`) panicked the PLC's worker. The `[plc.X.s7]` and `[plc.X.modbus]` tables are now checked as the config
   loads, so such a value (or an unknown key) stops the start with a message.
