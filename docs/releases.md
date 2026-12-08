@@ -9,6 +9,85 @@
   refused. A whole multi-dimensional BOOL array reads as its elements (it was bytes from a standard block, and from
   an optimized block a list that included each row's padding). Checked on PLCSIM Advanced V7 (CPU 1516, V3.1) in
   optimized and standard blocks; not yet on a real CPU. (#3)
+- :bug: S7comm-plus: after a program download, an array element (`Line1.Items[3]`, `Grid[2,1]`) or a whole
+  structure could be read from, or written to, another variable (even in another data block) without an error until
+  `refresh_tags()`: they were sent without a symbol CRC. An element now carries its array's CRC, which the PLC
+  checks, and a whole structure's reply is checked against its type and the type's interface version. A stale
+  address is refused, browsed once and sent again; writes too (a write refused because the program changed used to
+  fail once). A CPU that refuses a check right after a browse gets that address unchecked, with a warning. Checked
+  across two downloads on PLCSIM Advanced V7 (CPU 1516, V3.1). See
+  [Tag list and CPU information](s7plus.md#tag-list-and-cpu-information).
+- :bug: S7comm-plus: a request the PLC refused whole (a negative return value without item errors) dropped the
+  connection. Each of its tags now gets the error, and the connection stays.
+- :bug: S7comm-plus: a whole STRING, WSTRING or DATE_AND_TIME array (`ARRAY[0..1] OF STRING[10]`) read as raw bytes
+  typed `USInt[]` / `UInt[]`. It now reads as a list of strings typed `STRING[2]`, in optimized and standard blocks.
+- :bug: S7comm-plus: `tag_list()` listed a multi-dimensional array of structures once; it now lists its elements'
+  members. Such an array a CPU refuses to send whole (item error -47) is read element by element.
+- :bug: S7comm-plus: `close()` on a PLC that stopped answering waited the whole socket timeout (forever with none);
+  it now waits 2 s at most.
+- :bug: S7 (both drivers): a REAL write of a finite number beyond the REAL range (`1e39`) was stored as infinity; it
+  is now that tag's `bad_value`. NaN and infinity are still written.
+- :bug: S7 (both drivers): DTL and LDT writes past 2262-04-11T23:47:16.854775807 were accepted; they are now
+  `bad_value`. DATE takes 1990-01-01 to 2169-06-06 in both drivers (classic stopped at 2168-12-31).
+- :bug: S7 (both drivers): a DTL, DATE_AND_TIME, TIME_OF_DAY, LTOD or LDT the CPU holds that is not valid (a DTL of
+  month 13, an all-zero DT) read as a plausible but wrong date. It is now that tag's `bad_value`, e.g.
+  `invalid DTL from the PLC: month 13`.
+- :bug: Classic S7: with a wrong slot or TSAP an S7-1500 resets the TCP connection, and `open()` raised `CommError`
+  10054. It now returns False and logs the TSAP, rack and slot.
+- :bug: Classic S7: `{1}` read and wrote a scalar. An explicit count now always gives a list (`DB1.DBW0:INT{1}`
+  reads `[5]`, type `INT[1]`).
+- :bug: Classic S7: the keep-alive (Read SZL) keeps the link on any reply to it, so a LOGO! or S7-200 that answers
+  SZL with an error is not reconnected every idle period.
+- :bug: Python: a write value no tag can take (`None`) is now that tag's `bad_value`, and the other tags of the call
+  are still written; the whole call used to raise `TypeError`.
+- :bug: Python: `S7Driver` refuses out-of-range arguments (`pdu_size` outside 64 to 65535, a TSAP, rack, slot or
+  connection type out of range) and `socket_timeout=None` with `ValueError` when it is built. `max_queue` below 1
+  (which made every request fail with "request queue full") and a negative or NaN `subscribe(deadband=...)` are
+  refused with `ValueError` by every driver.
+- :sparkles: Python logging: S7comm-plus, S7, Modbus, OPC UA and session records use loggers under `ciplink`
+  (`ciplink.s7plus`, `ciplink.s7`, `ciplink.session`, ...); the TLS library's records go to `ciplink.tls` and other
+  libraries' to `ciplink.deps`, both at warnings only unless turned on. See [Logging](logging.md).
+- :bug: Node.js, Node-RED: a write result gives the value back in the form it was written, so a number written comes
+  back a number, not a BigInt, and a Node-RED write message goes through `JSON.stringify` again. A `Date` writes to
+  S7 date and time tags as its UTC time in ISO form.
+- :bug: C#: writes take `BigInteger`, and `DateTime`, `DateTimeOffset`, `DateOnly`, `TimeOnly` and `TimeSpan` as the
+  ISO strings of the S7 date and time types, instead of throwing for the whole call.
+- :bug: C ABI, C++, C#, Go, Java, Node.js, Node-RED: an option key the driver does not take is refused with an error
+  naming it, so a misspelt `tls_fingerprint` no longer opens without the pin. `max_queue` 0 and an S7 `pdu_size`
+  below 64 are refused when the driver is made.
+- :bug: C ABI, C#, Java, Go: writing an integer too big for 64 bits names the integer in its error instead of
+  `1e+20`. C++: `Value('q')` is a one-character string. Go: `S7PlusDriver.TagList` and `TagInfo` give integers as
+  int64.
+- :bug: Tag server, S7: bits of words (`Word.3`, rule `bits` names, `X.n` subscriptions) are read on both S7 drivers
+  and written on classic S7 as the CPU's own bit. On S7comm-plus a bit write (and momentary on it) is refused with
+  `bad_request`: the PLC has no bit access to a word.
+- :bug: Tag server, codegen: on S7 PLCs BYTE/WORD/DWORD/LWORD are numbers, dates and DTL are strings, and arrays
+  keep their declared lower bounds (`/tags` gives `lower`); data block types get readable names.
+- :bug: Tag server: `dump-tags` of an S7comm-plus PLC writes a file `--mock` loads (it looped on
+  `bad type "0x92000001"`).
+- :bug: Tag server, S7: classic S7 tag names ignore case, an element past an array's end is `missing` with an
+  "index out of range" message, and write errors name the tag. A TIA-quoted S7comm-plus name (`"Line1".Count`) gets
+  the rules, writability and token patterns of its plain name. A data block's own name is `missing` and is neither
+  polled nor learned by pages.
+- :bug: Tag server: an array element takes its array's rule settings, so a writable array has writable elements
+  (OPC UA AccessLevel included).
+- :sparkles: Tag server, S7: a list can be written to a whole array (WebSocket, MQTT, OPC UA).
+- :sparkles: Tag server, S7comm-plus: a name the PLC does not have makes the driver browse again (at most once a
+  minute), so members added by a download are served without a restart.
+- :bug: Tag server: an `s7plus` / `s7` PLC with a bad `path` or `tls_fingerprint`, or a key of another driver
+  (`tag_cache_file`, `map_file`, `[plc.X.s7]`, ...), stops the start with a message instead of retrying forever or
+  ignoring the key.
+- :bug: Tag server, Sparkplug B: S7 BYTE/WORD/DWORD/LWORD are UInt8 to UInt64 metrics, not String. REAL/LREAL
+  writes accept the `"NaN"`, `"Infinity"` and `"-Infinity"` that reads send.
+- :bug: Tag server, OPC UA: a Read right after a write returns the new value (an element write updates its array at
+  once); an element of a multi-dimensional array is writable with one index per dimension (`1,2`); a Read the
+  polling has no room for answers `BadResourceUnavailable` at once instead of after 5 s; CreateMonitoredItems over
+  the limit fails only the extra items; keep-alives are no longer late (asyncua recreated its subscriptions about
+  every 70 s), and a PublishRequest without a timeout hint no longer times out after 30 s.
+- :white_check_mark: Tests: both S7 drivers read through a proxy that hands replies over one to three bytes at a
+  time, and several frames in one piece.
+- :memo: Docs: S7comm-plus needs S7-1500 firmware 2.9 or S7-1200 firmware 4.5 or later; the bindings overview, the
+  .NET package and `docs/values.md` cover the Siemens drivers; the Go S7comm-plus example checks its errors.
 - :bug: Tag server: a classic S7 or Modbus `keep_alive` (or Modbus `socket_timeout`) too long for a duration
   (`1e300`) panicked the PLC's worker. The `[plc.X.s7]` and `[plc.X.modbus]` tables are now checked as the config
   loads, so such a value (or an unknown key) stops the start with a message.
