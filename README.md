@@ -65,24 +65,6 @@ flowchart LR
 The Python wheels, the NuGet package, the Maven jar and the npm platform packages already contain the compiled
 core, so you don't need a Rust toolchain.
 
-## Tag server
-
-`ciplink-server` owns the PLC connections of a site and serves tag values to web apps over a WebSocket, with a React
-client ([@ciplink/react](https://www.npmjs.com/package/@ciplink/react)): one connection and one poll loop per PLC,
-however many screens are open, with write permissions, limits, momentary buttons and an audit log set in a TOML
-config. The same values can also be served by an [OPC UA server](https://rowanrama.github.io/ciplink/server/#opc-ua) and
-published to an [MQTT broker](https://rowanrama.github.io/ciplink/server/#mqtt-and-sparkplug-b) (Sparkplug B or
-JSON), with Prometheus [`/metrics` and a `/status` page](https://rowanrama.github.io/ciplink/server/#diagnostics) for
-the PLC links.
-
-```
-ciplink-server run --config tagserver.toml          # pip install ciplink, cargo install ciplink-server, or the releases page
-ciplink-server run --config tagserver.toml --mock   # simulated values, no PLC needed
-```
-
-It also runs inside a program: `ciplink.server.TagServer` (Python), `ciplink_server::ServerHandle` (Rust),
-`ciplink::Server` (C++), `Ciplink.TagServer` (C#) and `ciplink_server_start` (C). See [docs/server.md](docs/server.md).
-
 ## Quick start
 
 The path is the controller's IP address, `IP/slot` for a ControlLogix outside slot 0, or a full route such as
