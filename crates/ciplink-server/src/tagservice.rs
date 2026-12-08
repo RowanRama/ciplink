@@ -20,8 +20,8 @@ use crate::config::{Config, TokenConfig};
 use crate::kinds::{PlcState, WriteErrorKind};
 use crate::pages::Pages;
 use crate::rules::{Rules, glob_match, truthy};
-use crate::tagpath::{QName, canonical, split_bit};
-use crate::values::{Entry, from_json};
+use crate::tagpath::{QName, canonical, split_bit, unquote};
+use crate::values::{Entry, from_json, special_floats};
 use crate::worker::{Event, PlcWorker, Structure, WriteResult};
 
 /// Page learning is saved at most this often.
@@ -306,6 +306,13 @@ fn in_range(value: &Json, lo: Option<f64>, hi: Option<f64>) -> bool {
             let v = n.as_f64().unwrap_or(0.0);
             lo.is_none_or(|lo| v >= lo) && hi.is_none_or(|hi| v <= hi)
         }
+        // the infinities a REAL write takes as text; NaN is in no range
+        Json::String(s) => match s.as_str() {
+            "Infinity" => hi.is_none(),
+            "-Infinity" => lo.is_none(),
+            "NaN" => lo.is_none() && hi.is_none(),
+            _ => true,
+        },
         _ => true,
     }
 }
@@ -494,7 +501,14 @@ impl TagService {
     /// Resolves a name: `<plc>/<tag>`, or a tag of the only PLC; indexes canonical, a bit alias as its bit.
     pub fn qualify(&self, name: &str) -> Result<Qualified, String> {
         let (plc, tag) = self.shared.config.qualify(name)?;
-        let sent = canonical(tag);
+        let s7plus = self
+            .shared
+            .config
+            .plcs
+            .get(plc)
+            .is_some_and(|p| p.protocol == "s7plus");
+        // a TIA-quoted name is its unquoted name: same tag, same settings
+        let sent = canonical(&if s7plus { unquote(tag) } else { tag.to_owned() });
         let resolved = self.shared.rules.resolve(plc, &sent);
         Ok(Qualified {
             qname: QName::new(plc, resolved),
@@ -515,13 +529,21 @@ impl TagService {
         let (plc, tag) = (qname.plc.as_str(), qname.tag.as_str());
         let rule = self.shared.rules.effective(plc, tag);
         let group = self.shared.rules.group(plc, tag);
-        let writable = self.shared.writable_by(
-            token,
-            plc,
-            tag,
-            &[&QName::new(plc, sent).to_string(), &qname.to_string()],
-        );
         let bit = split_bit(tag).is_some();
+        // S7comm-plus has no bit access to a word: its driver refuses a bit write
+        let s7plus = self
+            .shared
+            .config
+            .plcs
+            .get(plc)
+            .is_some_and(|p| p.protocol == "s7plus");
+        let writable = !(bit && s7plus)
+            && self.shared.writable_by(
+                token,
+                plc,
+                tag,
+                &[&QName::new(plc, sent).to_string(), &qname.to_string()],
+            );
         let type_info = if bit {
             crate::worker::TypeInfo {
                 type_: Some("BOOL".into()),
@@ -947,11 +969,13 @@ impl TagService {
         }
     }
 
-    /// The tag (a bit: its word) is in the PLC's tag table, as last loaded.
+    /// The tag (a bit: its word) is in the PLC's tag table, as last loaded, and can be read (not a data block).
     fn exists(&self, qname: &QName) -> bool {
         let tag = split_bit(&qname.tag).map_or(qname.tag.as_str(), |(word, _)| word);
-        self.worker(&qname.plc)
-            .is_some_and(|w| w.structure().catalog.info(tag).is_some())
+        self.worker(&qname.plc).is_some_and(|w| {
+            let catalog = &w.structure().catalog;
+            catalog.info(tag).is_some() && !catalog.is_container(tag)
+        })
     }
 
     // -------------------------------------------------------------------------------------------- writes
@@ -1124,8 +1148,15 @@ impl TagService {
             .and_then(|w| w.snapshot(&qname.tag))
             .map_or(Json::Null, |e| e.value);
         let type_info = worker.map(|w| w.type_info(&qname.tag)).unwrap_or_default();
-        if type_info.dims.is_some() {
-            // written by name, an array takes one value at element 0: its rules would be skipped
+        let s7 = self
+            .shared
+            .config
+            .plcs
+            .get(&qname.plc)
+            .is_some_and(|p| matches!(p.protocol.as_str(), "s7plus" | "s7"));
+        // written by name, a Logix array takes one value at element 0: its rules would be skipped. The S7 drivers
+        // write a list to the whole array (or refuse it), checked against the array's settings.
+        if type_info.dims.is_some() && !(s7 && value.is_array()) {
             return fail(old, "write an element of the array", BAD_REQUEST.into());
         }
         if momentary && type_info.type_.as_deref().is_some_and(|t| t != "BOOL") {
@@ -1152,7 +1183,9 @@ impl TagService {
         if !in_range(value, bound("min"), bound("max")) {
             return fail(old, "out of range", WriteErrorKind::OutOfRange);
         }
+        let float = matches!(type_info.type_.as_deref(), Some("REAL" | "LREAL"));
         match from_json(value) {
+            Some(converted) if float => (Some(qname), old, Ok(special_floats(converted))),
             Some(converted) => (Some(qname), old, Ok(converted)),
             // a null inside a list or struct ([null], {"x": null}) has no PLC value
             None => fail(
@@ -1322,6 +1355,9 @@ mod tests {
         assert!(!in_range(&json!({"a": [1, 20]}), None, Some(10.0)));
         assert!(in_range(&json!(true), Some(5.0), None));
         assert!(in_range(&json!("x"), Some(5.0), None));
+        assert!(!in_range(&json!("Infinity"), None, Some(10.0)));
+        assert!(in_range(&json!("Infinity"), Some(0.0), None));
+        assert!(!in_range(&json!(["NaN"]), Some(0.0), None));
     }
 
     #[test]

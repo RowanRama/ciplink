@@ -12,12 +12,30 @@ use serde_json::{Map, Value as Json};
 use crate::rules::{Resolver, truthy};
 
 /// Plain integers, typed `IntRef` (a number with `.bit(n)`). Unlike ciplink-tagserver, BYTE, WORD and LWORD are
-/// not here: ciplink reads every bit string as a list of bools, so they are typed like DWORD (see `BIT_STRINGS`).
+/// not here: ciplink's Logix driver reads every bit string as a list of bools, so they are typed like DWORD (see
+/// `BIT_STRINGS`). The S7 drivers read them as integers: on an S7 PLC they are `IntRef`s too.
 const INTS: [&str; 8] = [
     "SINT", "INT", "DINT", "LINT", "USINT", "UINT", "UDINT", "ULINT",
 ];
 /// Bit strings: values are lists of bools (least significant first) and `X.n` is a bit.
 const BIT_STRINGS: [&str; 4] = ["BYTE", "WORD", "DWORD", "LWORD"];
+/// S7 types whose values are text: characters, and the dates and times (ISO 8601; DTL is a structure the drivers
+/// read whole as one string).
+const S7_TEXT: [&str; 11] = [
+    "CHAR",
+    "WCHAR",
+    "WSTRING",
+    "DATE",
+    "TIME_OF_DAY",
+    "TOD",
+    "LTOD",
+    "LTIME_OF_DAY",
+    "DATE_AND_TIME",
+    "LDT",
+    "DTL",
+];
+/// S7 durations: numbers (milliseconds; LTIME nanoseconds).
+const S7_DURATIONS: [&str; 3] = ["TIME", "S5TIME", "LTIME"];
 /// Names the tree proxy answers itself (amendment 31).
 const RESERVED: [&str; 5] = ["bit", "length", "then", "toString", "toJSON"];
 
@@ -222,8 +240,10 @@ pub fn tree_module(bodies: &[Json], qualified: bool) -> Result<String, String> {
         .iter()
         .map(|b| {
             let plc = py_str(b.get("plc").unwrap_or(&Json::Null));
-            let version = py_str(b.get("version").unwrap_or(&Json::Null));
-            format!("{plc} tag table version {version}")
+            match b.get("version") {
+                None | Some(Json::Null) => format!("{plc}, no tag table version"),
+                Some(version) => format!("{plc} tag table version {}", py_str(version)),
+            }
         })
         .collect();
     Ok(format!(
@@ -365,10 +385,27 @@ struct TreeGen<'a> {
     prefix: String,
     dims: Map<String, Json>,
     bits: Map<String, Json>,
+    /// Declared lower bounds of the array paths whose first index is not 0 (S7).
+    lower: Map<String, Json>,
+    /// An S7 PLC (`protocol` `s7plus` or `s7`): bit strings are integers.
+    s7: bool,
+    /// An S7comm-plus PLC: bits of words are not writable.
+    s7plus: bool,
+    /// Readable names of types the PLC names by number (an S7comm-plus data block's own type, `0x92000001`).
+    names: std::collections::HashMap<String, String>,
 }
 
 fn str_of<'a>(value: &'a Json, key: &str) -> &'a str {
     value.get(key).and_then(Json::as_str).unwrap_or_default()
+}
+
+/// The `lower` bounds of an array tag or member, empty when all are 0.
+fn lower_of(value: &Json) -> &[Json] {
+    value
+        .get("lower")
+        .and_then(Json::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
 }
 
 /// Python's `x.get("dims")` used as a truthy list.
@@ -394,6 +431,23 @@ impl<'a> TreeGen<'a> {
             .and_then(Json::as_str)
             .ok_or("a /tags body without its plc")?
             .to_owned();
+        let s7 = matches!(
+            body.get("protocol").and_then(Json::as_str),
+            Some("s7plus" | "s7")
+        );
+        // a data block's type has no name of its own: name it after the first tag of it
+        let mut names = std::collections::HashMap::new();
+        for tag in body
+            .get("tags")
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let type_ = str_of(tag, "type");
+            if type_.starts_with("0x") && !names.contains_key(type_) {
+                names.insert(type_.to_owned(), format!("DB_{}", str_of(tag, "name")));
+            }
+        }
         Ok(TreeGen {
             body,
             types: body
@@ -406,7 +460,16 @@ impl<'a> TreeGen<'a> {
             plc,
             dims: Map::new(),
             bits: Map::new(),
+            lower: Map::new(),
+            s7,
+            s7plus: body.get("protocol").and_then(Json::as_str) == Some("s7plus"),
+            names,
         })
+    }
+
+    /// The TS identifier of a type: its readable name when the PLC names it by number.
+    fn type_ident(&self, type_: &str) -> String {
+        ident(self.names.get(type_).map_or(type_, String::as_str))
     }
 
     /// The path's effective setting of the field (a JSON null counts as unset).
@@ -424,7 +487,7 @@ impl<'a> TreeGen<'a> {
     /// (TS type, path specific) of an atomic, STRING or unknown leaf.
     fn leaf(&mut self, type_: &str, path: Option<&str>, meta: Option<&str>) -> (String, bool) {
         let w = self.writable(path);
-        let text = if INTS.contains(&type_) {
+        let text = if INTS.contains(&type_) || (self.s7 && BIT_STRINGS.contains(&type_)) {
             format!("IntRef<{}>", ts_bool(w))
         } else if BIT_STRINGS.contains(&type_) {
             format!(
@@ -436,6 +499,8 @@ impl<'a> TreeGen<'a> {
                 "BOOL" => "boolean",
                 "STRING" => "string",
                 "REAL" | "LREAL" => "number",
+                _ if S7_TEXT.contains(&type_) => "string",
+                _ if S7_DURATIONS.contains(&type_) => "number",
                 _ => "unknown",
             };
             return (format!("TagRef<{value}, {}>", ts_bool(w)), w);
@@ -452,9 +517,11 @@ impl<'a> TreeGen<'a> {
         for (name, n) in &bits {
             // a bit's own settings first, else its word's writable
             let bit = path.map(|p| format!("{p}.{}", py_str(n)));
-            let bw = self
-                .rule(bit.as_deref(), "writable")
-                .map_or(w, |v| truthy(Some(&v)));
+            // S7comm-plus has no bit access to a word: its bits are read-only
+            let bw = !self.s7plus
+                && self
+                    .rule(bit.as_deref(), "writable")
+                    .map_or(w, |v| truthy(Some(&v)));
             aliases.push((name.clone(), format!("TagRef<boolean, {}>", ts_bool(bw))));
         }
         (format!("{text} & {}", obj(&aliases, None)), true)
@@ -462,10 +529,12 @@ impl<'a> TreeGen<'a> {
 
     /// (TS type, path specific) of a tag or member. Path specific (a writable path or bit names somewhere below)
     /// means it is typed inline; otherwise a UDT uses its shared interface.
+    #[allow(clippy::too_many_arguments)]
     fn node(
         &mut self,
         type_: &str,
         dims: &[Json],
+        lower: &[Json],
         path: Option<&str>,
         meta: Option<&str>,
         indent: usize,
@@ -474,19 +543,28 @@ impl<'a> TreeGen<'a> {
             if let Some(meta) = meta {
                 self.dims
                     .insert(meta.to_owned(), Json::Array(dims.to_vec()));
+                if !lower.is_empty() {
+                    self.lower
+                        .insert(meta.to_owned(), Json::Array(lower.to_vec()));
+                }
             }
-            let zeros = vec!["0"; dims.len()].join(",");
-            let sub = path.map(|p| format!("{p}[{zeros}]"));
+            // the first element, by its declared index (an S7 `Array[1..3]` starts at 1)
+            let first_index: Vec<String> = (0..dims.len())
+                .map(|i| lower.get(i).map_or_else(|| "0".to_owned(), py_str))
+                .collect();
+            let sub = path.map(|p| format!("{p}[{}]", first_index.join(",")));
             let sub_meta = meta.map(|m| format!("{m}[]"));
             let (mut inner, special) =
-                self.node(type_, &[], sub.as_deref(), sub_meta.as_deref(), indent);
+                self.node(type_, &[], &[], sub.as_deref(), sub_meta.as_deref(), indent);
             for n in rest.iter().rev() {
                 inner = format!("TagArray<{inner}, {}>", py_str(n));
             }
             // not a ref: a bare array name reads and writes its first element only (ciplink and the mock)
             return (format!("TagArray<{inner}, {}>", py_str(first)), special);
         }
-        let Some(udt) = self.types.get(type_).cloned() else {
+        // an S7 date or time is one string, though DTL is a structure in the types
+        let text = S7_TEXT.contains(&type_) || S7_DURATIONS.contains(&type_);
+        let Some(udt) = self.types.get(type_).filter(|_| !text).cloned() else {
             return self.leaf(type_, path, meta);
         };
         let mut fields = Vec::new();
@@ -500,6 +578,7 @@ impl<'a> TreeGen<'a> {
             let (text, s) = self.node(
                 str_of(member, "type"),
                 dims_of(member),
+                lower_of(member),
                 sub.as_deref(),
                 sub_meta.as_deref(),
                 indent + 2,
@@ -509,7 +588,7 @@ impl<'a> TreeGen<'a> {
         }
         let w = self.writable(path);
         if !(special || w) {
-            return (format!("{}_{}", self.prefix, ident(type_)), false);
+            return (format!("{}_{}", self.prefix, self.type_ident(type_)), false);
         }
         // an AOI is never read whole
         let head = if truthy(udt.get("aoi")) {
@@ -524,11 +603,21 @@ impl<'a> TreeGen<'a> {
         let types = self.types.clone();
         let mut out = Vec::with_capacity(types.len());
         for (name, udt) in &types {
+            if S7_TEXT.contains(&name.as_str()) {
+                continue; // read whole as a string, never as its members
+            }
             let mut fields = Vec::new();
             for (m, info) in members_of(udt) {
                 if !RESERVED.contains(&m.as_str()) {
                     let text = self
-                        .node(str_of(info, "type"), dims_of(info), None, None, 0)
+                        .node(
+                            str_of(info, "type"),
+                            dims_of(info),
+                            lower_of(info),
+                            None,
+                            None,
+                            0,
+                        )
                         .0;
                     fields.push((m.clone(), text));
                 }
@@ -541,7 +630,7 @@ impl<'a> TreeGen<'a> {
             out.push(format!(
                 "export interface {}_{}{base} {}\n",
                 self.prefix,
-                ident(name),
+                self.type_ident(name),
                 obj(&fields, Some(0))
             ));
         }
@@ -606,8 +695,15 @@ impl<'a> TreeGen<'a> {
                             obj(&leaves, Some(indent + 2))
                         }
                         _ => {
-                            self.node(type_, dims_of(tag), Some(&path), Some(&path), indent + 2)
-                                .0
+                            self.node(
+                                type_,
+                                dims_of(tag),
+                                lower_of(tag),
+                                Some(&path),
+                                Some(&path),
+                                indent + 2,
+                            )
+                            .0
                         }
                     }
                 }
@@ -617,7 +713,8 @@ impl<'a> TreeGen<'a> {
         obj(&fields, Some(indent))
     }
 
-    /// tagTree meta: dims of every array path, bit names of integer paths. Call after `tags()`.
+    /// tagTree meta: dims of every array path, bit names of integer paths, and the declared lower bounds of the
+    /// arrays that don't start at 0 (S7). Call after `tags()`.
     fn meta(&self) -> String {
         let mut meta = Map::new();
         if !self.dims.is_empty() {
@@ -625,6 +722,9 @@ impl<'a> TreeGen<'a> {
         }
         if !self.bits.is_empty() {
             meta.insert("bits".into(), Json::Object(self.bits.clone()));
+        }
+        if !self.lower.is_empty() {
+            meta.insert("lower".into(), Json::Object(self.lower.clone()));
         }
         py_json(&Json::Object(meta))
     }
@@ -840,13 +940,63 @@ mod tests {
     }
 
     #[test]
+    fn s7_words_are_integers_dates_strings_and_arrays_keep_their_bounds() {
+        let body = json!({
+            "plc": "S7P", "protocol": "s7plus", "version": 3,
+            "tags": [{"name": "TestDB", "type": "0x92000001"}, {"name": "W", "type": "WORD"},
+                     {"name": "Stamp", "type": "DTL"}, {"name": "T", "type": "TIME"}],
+            "types": {
+                "0x92000001": {"members": {"Reals": {"type": "REAL", "dims": [3], "lower": [1]},
+                                           "Grid": {"type": "INT", "dims": [2, 2], "lower": [1, 0]},
+                                           "B": {"type": "BYTE"}}},
+                "DTL": {"members": {"YEAR": {"type": "UINT"}}},
+            },
+            "rules": [{"match": "TestDB.Reals", "writable": true},
+                      {"match": "W", "bits": {"Run": 2}, "writable": true}],
+        });
+        let text = tree_module(std::slice::from_ref(&body), false).unwrap();
+        // numbers with .bit(n), not lists of bools
+        assert!(
+            text.contains(
+                "  W: IntRef<true> & { Run: TagRef<boolean, false>; };
+"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("boolean[]"));
+        assert!(text.contains(
+            "  Stamp: TagRef<string, false>;
+"
+        ));
+        assert!(text.contains(
+            "  T: TagRef<number, false>;
+"
+        ));
+        assert!(!text.contains("YEAR"), "DTL is read whole, as a string");
+        // the data block's type is named after it; the writable array is typed inline from its first element
+        assert!(text.contains("export interface S7P_DB_TestDB "), "{text}");
+        assert!(!text.contains("0x92000001"));
+        assert!(
+            text.contains("Reals: TagArray<TagRef<number, true>, 3>;"),
+            "{text}"
+        );
+        assert!(text.contains(
+            "{\"dims\": {\"TestDB.Reals\": [3], \"TestDB.Grid\": [2, 2]}, \"bits\": {\"W\": {\"Run\": 2}}, \"lower\": {\"TestDB.Reals\": [1], \"TestDB.Grid\": [1, 0]}}"
+        ), "{text}");
+        // a Logix WORD is still a list of bools
+        let mut logix = body;
+        logix["protocol"] = json!("logix");
+        assert!(tree_module(&[logix], false).unwrap().contains("boolean[]"));
+    }
+
+    #[test]
     fn non_ascii_names_are_escaped_like_json_dumps() {
         let body = json!({"plc": "Zürich", "version": null,
                           "tags": [{"name": "Grüße", "type": "REAL", "dims": [2]}]});
         let text = tree_module(&[body], true).unwrap();
         assert!(
             text.starts_with(
-                "// Generated by ciplink-server types (Zürich tag table version None)."
+                "// Generated by ciplink-server types (Zürich, no tag table version)."
             )
         );
         assert!(text.contains("  \"Gr\\u00fc\\u00dfe\": TagArray<TagRef<number, false>, 2>;\n"));

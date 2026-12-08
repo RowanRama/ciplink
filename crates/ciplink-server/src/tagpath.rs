@@ -168,6 +168,22 @@ pub(crate) fn map_indexes(path: &str, f: impl Fn(&str) -> Option<String>) -> Str
     out
 }
 
+/// A TIA Portal name without its quotes (`"TestDB".Ints.Count` as `TestDB.Ints.Count`), as the S7comm-plus driver
+/// reads it, so rules, writability and token patterns see one spelling. Unchanged when a quoted part holds `.`, `[`
+/// or `]` (the quotes are then what keeps it one name) or a quote is unpaired.
+pub fn unquote(path: &str) -> String {
+    let parts: Vec<&str> = path.split('"').collect();
+    let quoted_ok = parts
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .all(|p| !p.contains(['.', '[', ']']));
+    if parts.len().is_multiple_of(2) || !quoted_ok {
+        return path.to_owned();
+    }
+    parts.concat()
+}
+
 /// `[02]` and `[ 2]` address element 2 in ciplink and the mock, so settings must see `[2]`.
 pub fn canonical(path: &str) -> String {
     map_indexes(path, |inside| {
@@ -227,5 +243,14 @@ mod tests {
         assert_eq!(split_count("X{}"), None);
         assert_eq!(canonical("A[02].B[ 3, 4]"), "A[2].B[3,4]");
         assert_eq!(canonical("A[x]"), "A[x]");
+    }
+
+    #[test]
+    fn tia_quotes() {
+        assert_eq!(unquote("\"TestDB\".Ints.Count"), "TestDB.Ints.Count");
+        assert_eq!(unquote("\"DB\".\"Ints\"[2]"), "DB.Ints[2]");
+        assert_eq!(unquote("Plain.Name"), "Plain.Name");
+        assert_eq!(unquote("\"My.DB\".X"), "\"My.DB\".X");
+        assert_eq!(unquote("\"Open.X"), "\"Open.X");
     }
 }

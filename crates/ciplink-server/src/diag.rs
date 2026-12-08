@@ -160,7 +160,7 @@ pub fn metrics(shared: &Shared) -> String {
         &mut out,
         "ciplink_server_clients",
         "gauge",
-        "WebSocket clients connected (past hello).",
+        "Clients of the tag service: WebSocket clients past hello, and the OPC UA server's and the MQTT publisher's own.",
         clients,
     );
     one(

@@ -460,13 +460,29 @@ pub fn parse_config(data: &Json, base_dir: &Path) -> Result<Config, String> {
         if cfg.protocol == "modbus" && cfg.map_file.is_none() {
             return Err(format!("{where_} needs a map_file (protocol = \"modbus\")"));
         }
-        // the driver tables, checked now so a bad value stops the start instead of failing each connect
+        // another driver's key would be silently ignored on the S7 drivers (no cache file written, no tags named)
+        let foreign: &[&str] = match cfg.protocol.as_str() {
+            "s7plus" => &["tag_cache_file", "map_file", "modbus", "s7"],
+            "s7" => &["tag_cache_file", "map_file", "modbus", "tls_fingerprint"],
+            _ => &[],
+        };
+        if let Some(key) = foreign.iter().find(|k| plc.contains_key(**k)) {
+            return Err(format!(
+                "{where_}.{key} is not used with protocol = {:?}",
+                cfg.protocol
+            ));
+        }
+        // the driver tables, path and pin, checked now so a bad value stops the start instead of failing each connect
         match cfg.protocol.as_str() {
             "modbus" => {
                 crate::modbus::check(&cfg.modbus).map_err(|e| format!("{where_}.modbus: {e}"))?
             }
             "s7" => {
                 crate::s7_plc::options(&cfg.s7).map_err(|e| format!("{where_}.s7: {e}"))?;
+                crate::s7_plc::S7Plc::new(&cfg).map_err(|e| format!("{where_}: {e}"))?;
+            }
+            "s7plus" => {
+                crate::s7plus_plc::S7PlusPlc::new(&cfg).map_err(|e| format!("{where_}: {e}"))?;
             }
             _ => {}
         }
@@ -755,17 +771,57 @@ mod tests {
 
     #[test]
     fn protocol_and_tls_pin() {
-        let config = parse(
+        let pin = ["AB"; 32].join(":");
+        let config = parse(&format!(
             "[plc.A]\npath = \"1.2.3.4\"\n[plc.B]\nprotocol = \"s7plus\"\npath = \"1.2.3.5\"\n\
-             tls_fingerprint = \"AB:CD\"\n",
-        )
+             tls_fingerprint = \"{pin}\"\n"
+        ))
         .unwrap();
         assert_eq!(config.plcs["A"].protocol, "logix");
         assert_eq!(config.plcs["A"].tls_fingerprint, None);
         assert_eq!(config.plcs["B"].protocol, "s7plus");
-        assert_eq!(config.plcs["B"].tls_fingerprint.as_deref(), Some("AB:CD"));
+        assert_eq!(
+            config.plcs["B"].tls_fingerprint.as_deref(),
+            Some(pin.as_str())
+        );
         let err = parse("[plc.A]\npath = \"x\"\nprotocol = \"profinet\"\n").unwrap_err();
         assert!(err.contains("plc.A.protocol"), "{err}");
+    }
+
+    #[test]
+    fn s7_paths_pins_and_other_drivers_keys_stop_the_start() {
+        let s7plus = |extra: &str| {
+            parse(&format!(
+                "[plc.A]\nprotocol = \"s7plus\"\npath = \"1.2.3.5\"\n{extra}"
+            ))
+            .err()
+            .unwrap_or_default()
+        };
+        assert_eq!(s7plus(""), "");
+        let err = s7plus("tls_fingerprint = \"zz\"\n");
+        assert!(
+            err.starts_with("plc.A: ") && err.contains("tls_fingerprint"),
+            "{err}"
+        );
+        let err =
+            parse("[plc.A]\nprotocol = \"s7plus\"\npath = \"not a host:99999\"\n").unwrap_err();
+        assert!(err.starts_with("plc.A: ") && err.contains("path"), "{err}");
+        for (extra, key) in [
+            ("tag_cache_file = \"c.json\"\n", "tag_cache_file"),
+            ("map_file = \"m.csv\"\n", "map_file"),
+            ("[plc.A.s7.tags]\nX = \"MW0\"\n", "s7"),
+        ] {
+            assert_eq!(
+                s7plus(extra),
+                format!("plc.A.{key} is not used with protocol = \"s7plus\""),
+                "{extra}"
+            );
+        }
+        let err = parse("[plc.A]\nprotocol = \"s7\"\npath = \"1.2.3.5:99999\"\n").unwrap_err();
+        assert!(err.starts_with("plc.A: "), "{err}");
+        let err = parse("[plc.A]\nprotocol = \"s7\"\npath = \"x\"\ntls_fingerprint = \"AB\"\n")
+            .unwrap_err();
+        assert!(err.contains("plc.A.tls_fingerprint is not used"), "{err}");
     }
 
     #[test]

@@ -416,13 +416,27 @@ impl Resolver {
                 }
             }
         }
-        for rule in &self.rules {
-            if matches(rule, tag) {
-                for key in RULE_KEYS {
-                    if let Some(v) = rule.get(key)
-                        && !result.contains_key(key)
-                    {
-                        result.insert(key.into(), v.clone());
+        // an element takes what its own rules leave unset from its array's, as from its array's decorators: a
+        // writable array has writable elements
+        let mut names = vec![tag.to_owned()];
+        while let Some(array) = names
+            .last()
+            .and_then(|n| n.strip_suffix(']'))
+            .and_then(|n| n.rsplit_once('['))
+            .map(|(array, _)| array.to_owned())
+            .filter(|a| !a.is_empty())
+        {
+            names.push(array);
+        }
+        for name in &names {
+            for rule in &self.rules {
+                if matches(rule, name) {
+                    for key in RULE_KEYS {
+                        if let Some(v) = rule.get(key)
+                            && !result.contains_key(key)
+                        {
+                            result.insert(key.into(), v.clone());
+                        }
                     }
                 }
             }
@@ -978,6 +992,24 @@ mod tests {
         // max never applies to a bit
         assert_eq!(eff("V.0"), json!({"description": "bit", "writable": true}));
         assert_eq!(eff("Z.0"), json!({}));
+    }
+
+    #[test]
+    fn elements_take_their_arrays_rules() {
+        let r = rules(
+            json!([{"match": "Ints[1]", "max": 5}, {"match": "Ints", "writable": true, "max": 9},
+                   {"match": "Grid", "units": "mm"}]),
+            json!([]),
+        );
+        let eff = |tag: &str| Json::Object((*r.effective("P", tag)).clone());
+        // the element's own rule first, then its array's
+        assert_eq!(eff("Ints[1]"), json!({"max": 5, "writable": true}));
+        assert_eq!(eff("Ints[2]"), json!({"writable": true, "max": 9}));
+        assert_eq!(eff("Grid[1,2]"), json!({"units": "mm"}));
+        assert_eq!(eff("Grid[1][2]"), json!({"units": "mm"}));
+        // a bit of an element: writable from its array too
+        assert_eq!(eff("Ints[2].3"), json!({"writable": true}));
+        assert_eq!(eff("Intsx[2]"), json!({}));
     }
 
     #[test]

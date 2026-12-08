@@ -192,21 +192,29 @@ Recipe = "DB2.DBB0:STRING[20]"
 Running = "Q0.0"
 ```
 
-The server serves the named tags (`Press/Speed`) with their types; other names are read as addresses
-(`Press/MW10`) but are not in the tag list. An element of a named array is its name and an index from 0
-(`Press/Counts[2]` for `Counts = "DB1.DBW0:INT{3}"`). The read planner is not used for it.
+The server serves the named tags (`Press/Speed`) with their types; names ignore case, as everywhere in the
+server. Other names are read as addresses (`Press/MW10`) but are not in the tag list. An element of a named array
+is its name and an index from 0 (`Press/Counts[2]` for `Counts = "DB1.DBW0:INT{3}"`; past the end it is `missing`
+with an `index out of range` message), and a bit of a named integer or bit string is its name and the bit
+(`Press/Status.3`, `Press/Counts[2].15`; bit 0 is the least significant). The read planner is not used for it.
 
 An `s7plus` PLC serves its data blocks and I/Q/M tags by their TIA names (`Line2/Line1.Conveyor.Speed`);
 a data block's comment is the description of the data block's own name only (quoted or in any case; members
 have none, and a whole data block is not readable, so a client sees the comment only when it subscribes to that
 name), and the read planner is not used for it (reads
-are batched by the PLC's item limit).
+are batched by the PLC's item limit). A data block's own name reads as `missing` (its members are what is read)
+and is never learned by a page. The arrays keep their declared lower bounds: `Reals[1]` is the first element of
+an `Array[1..3]`, and `/tags` gives the bounds as `lower`. A name the PLC does not have makes the driver browse the
+PLC again, at most once a minute, so members added by a download are served without a restart (the tag list is
+reloaded, as after an online edit on a Logix PLC).
 
 The config is checked at startup, and a mistake stops the server with a message naming it: an unknown key in
 `[server]`, `[plc.X]`, `[token.X]`, `[opcua]` or `[mqtt]`, or an unknown top-level table such as `[plcs.X]` (a typo would otherwise be
 silently ignored), an empty token secret, two tokens with the same secret, a zero `cycle_ms`,
-`momentary_timeout_ms` or limit, a negative `grace_s`, or an `[mqtt]` tag of an unknown PLC or a
-`write_token` that is not a token.
+`momentary_timeout_ms` or limit, a negative `grace_s`, an `[mqtt]` tag of an unknown PLC or a
+`write_token` that is not a token, a bad `path` or `tls_fingerprint` of an `s7plus` or `s7` PLC, a bad
+`[plc.X.s7]` or `[plc.X.modbus]` table, or a key of another driver on an `s7plus` or `s7` PLC (`tag_cache_file`,
+`map_file`, `[plc.X.modbus]`, `[plc.X.s7]` on `s7plus`, `tls_fingerprint` on `s7`).
 
 Relative file paths are relative to the config file. A complete example is
 the Test Bench example of [ciplink-tagserver](https://github.com/RowanRama/ciplink-tagserver/tree/main/examples/bench).
@@ -310,10 +318,16 @@ together = true        # members of this struct are always read in one read: no 
 
 - Several rules can match a tag. For each field, the first rule in the file that sets it wins, so put
   specific rules first. A decorator setting wins over any rule.
+- An array element takes what its own rules leave unset from its array's rules (`Ints[2]` from `Ints`), as it
+  does from its array's decorators: a writable array has writable elements.
+- On an S7comm-plus PLC a TIA-quoted name (`"TestDB".Ints.Count`) is the same tag as its plain name: the same
+  rules, writability and token write patterns apply.
 - A bit `X.<n>` takes only `writable` from `X`'s rules; `min`, `max`, `units`, `deadband`, `bits` never
   apply to a bit.
 - Bit names (`X.EStop`) work wherever a tag name does (sub, write, momentary). Values and acks are keyed by
-  the name exactly as the client sent it. An unknown name reads as `missing`.
+  the name exactly as the client sent it. An unknown name reads as `missing`. On the S7 drivers a bit is a bit of
+  an integer or bit string (BYTE, WORD, DWORD, LWORD, INT, ...): the server reads the word and takes the bit
+  (bit 0 is the least significant). Writing one works on classic S7 only (see [Writes](#writes)).
 - Unknown keys are ignored.
 
 ## Poll groups
@@ -345,11 +359,20 @@ Checked in this order, before anything is sent to the PLC; a rejected write's ac
 
 | check | kind |
 |---|---|
-| the name qualifies (no `{n}` element count, not a whole array: write `X[0]`) and the message is well formed (a `value`) | `bad_request` |
+| the name qualifies (no `{n}` element count, not a whole array: write `X[0]`; on an S7 PLC a list may be written to a whole array) and the message is well formed (a `value`) | `bad_request` |
 | a token write pattern matches (as sent, or after bit-name resolution) | `not_allowed` |
 | the tag's settings (decorators, else rules) say `writable = true` | `not_writable` |
 | numbers (also inside lists and dicts) are within the written path's own `min`/`max` | `out_of_range` |
 | no null anywhere in the value (`[null]`, `{"x": null}`); type and size, checked by ciplink per tag, nothing sent | `bad_value` |
+
+On an S7 PLC (`s7plus` or `s7`) a list written to a whole array goes to the driver, which writes the array in
+one go (a multi-dimensional one in row-major order) or refuses the arrays it can't write whole (arrays of
+structures, of strings, BOOL arrays on S7comm-plus); the list is checked against the array's own settings, not its
+elements'. A REAL or LREAL takes `"NaN"`, `"Infinity"` and `"-Infinity"`, the text a read sends for them, so a
+client can write back what it read (a `min` or `max` refuses the infinity beyond it, and NaN). A bit of a word (`Status.3`, or a bit name) is written alone on a classic S7 PLC (the CPU's own bit
+write) but refused with `bad_request` on S7comm-plus, which has no bit access to a word: writing the whole word
+back would race the PLC's own writes to its other bits. Write the whole word, or use a BOOL; the same goes for a
+momentary button on a bit.
 
 A connection with `max_writes_per_session` writes still waiting for the PLC gets `busy` for the next one (the
 release of a button the connection pressed is never refused; a release of one it did not press counts as a write). The PLC thread runs queued writes between the packets of a cycle, at
@@ -365,7 +388,8 @@ written is lost and counted in `/stats` `audit_errors`.
 
 ## Momentary buttons
 
-`{"op":"momentary","id":N,"tag":"Bench.StartPB","action":"press"|"hold"|"release"}`, for BOOL tags and bits,
+`{"op":"momentary","id":N,"tag":"Bench.StartPB","action":"press"|"hold"|"release"}`, for BOOL tags and bits
+(not bits of a word on S7comm-plus: they can't be written),
 with the same checks as a write. `press` writes true and `release` false, each acked like a write. While the
 button is held the client sends `hold` every 300 ms (no ack). With no `press` or `hold` for
 `momentary_timeout_ms`, the server writes false itself (`/stats` `momentary_timeouts`), and a closed
@@ -407,7 +431,10 @@ Leaves are `TagRef<number|boolean|string, W>`, with `W` true where the settings 
 server's own resolution of decorators and rules, from `/tags`), so
 `useWriteTag`, `NumericInput` and `MomentaryButton` reject read-only tags at compile time. Arrays are
 `TagArray<T, N>` with a literal `length`, not refs: a bare array name reads and writes only its first
-element, so use `Trend[0]`. The header gives the tag table version: run it again after a
+element, so use `Trend[0]`. On an S7 PLC (`s7plus`, `s7`) BYTE, WORD, DWORD and LWORD are numbers with `.bit(n)`
+(not lists of bools), dates, times of day and DTL are strings, TIME / S5TIME / LTIME numbers, and an array indexes
+from its declared lower bound (`Reals[1]` for an `Array[1..3]`; the tagTree meta lists those bounds as `lower`). A
+data block's type, which the PLC names by number, is named after the data block (`S7P_DB_TestDB`). The header gives the tag table version: run it again after a
 download and let `tsc` show what changed. With one `--plc` (or none) names are unqualified; with several,
 one tree per PLC with qualified names. `--format names` writes the 0.2 union `type TagName = "..." | ...`.
 
@@ -568,7 +595,8 @@ lists of bools the WebSocket clients get from a Logix PLC; an array of them is a
 Values come from the same polling as the WebSocket clients get, and only for what OPC UA clients use: a tag is
 polled while a client monitors it, or for 10 s after a client read it (a client polling with Read keeps it
 polled). A monitored item in the `Disabled` monitoring mode polls nothing. A Read of a tag that is not polled yet
-waits up to 5 s for its first value. Browsing polls nothing.
+waits up to 5 s for its first value; a Read of a tag the polling has no room for (see OPC UA limits) is
+`BadResourceUnavailable` at once. Browsing polls nothing.
 
 | tag state | StatusCode |
 |---|---|
@@ -576,6 +604,7 @@ waits up to 5 s for its first value. Browsing polls nothing.
 | connection lost, last value kept | `UncertainLastUsableValue` (value and source timestamp of the last read) |
 | connection lost, no value yet, or the PLC is not connected | `BadNotConnected` |
 | first value not read yet | `BadWaitingForInitialData` |
+| no room left in the polling (a Read) | `BadResourceUnavailable` |
 | the tag is not in the controller | `BadNotFound` |
 | the tag is not readable (external access) | `BadNotReadable` |
 | a read error (communication / other) | `BadCommunicationError` / `BadDeviceFailure` |
@@ -590,9 +619,15 @@ without a filter are reported on value changes only.
 A variable's `AccessLevel` is writable when the tag settings make the tag writable (rules, decorators,
 `[plc.P.tags]`); its `UserAccessLevel` also needs the session's token to have a matching write pattern. Writes go
 through the same checks as WebSocket writes (min/max, element counts, queued writes) and are audited with the
-token's name. A whole tag is written, or one element of a one-dimensional array with an index range. OPC UA
-counts elements from 0; the server writes the PLC's own element, so on an S7comm-plus `Array[1..3]` index 1 is
-element 2. An index past the end is `BadIndexRangeNoData`.
+token's name. A tag that is not an array is written whole. An array is written one element at a time, with an
+index range of one index per dimension (`2`, or `1,2` for a two-dimensional array); a range of elements (`0:3`)
+is `BadWriteNotSupported`. A whole array is written only on an S7 PLC (`s7plus` or `s7`), whose drivers write a
+whole array of numbers (a multi-dimensional one in row-major order) and refuse the arrays they can't write
+whole (see [Writes](#writes)); on a Logix PLC it is `BadWriteNotSupported`. OPC UA counts elements from 0 in each dimension; the server
+writes the PLC's own element, so on an S7comm-plus `Array[1..3]` index 1 is element 2, and on an
+`Array[1..2, 0..2]` index `1,2` is element `[2,2]`. An index past the end is `BadIndexRangeNoData`, a wrong
+number of indexes `BadIndexRangeInvalid`. A Read straight after a good write already has the value the write
+read back (in its array, for an element).
 
 | write result | StatusCode |
 |---|---|
@@ -607,14 +642,18 @@ element 2. An index past the end is `BadIndexRangeNoData`.
 ### OPC UA limits
 
 - OPC UA sessions at once: `max_sessions` (counted apart from the WebSockets).
-- Monitored items per subscription: `max_tags_per_sub`. The tags polled for all OPC UA clients together:
-  `max_subs_per_session` x `max_tags_per_sub`; a monitored item of one more tag is refused with
+- Monitored items of the server's tag nodes per subscription: `max_tags_per_sub`. The tags polled for all OPC UA
+  clients together: `max_subs_per_session` x `max_tags_per_sub`; a monitored item of one more tag is refused with
   `BadTooManyMonitoredItems` (items of a tag already polled are not limited), and served once room is freed.
+  Each item over a limit gets that status on its own; the other items of the request are created.
+- Publishing intervals from 100 ms. A PublishRequest without a timeout hint waits for the next notification or
+  keep-alive, however long the subscription's keep-alive interval.
 - Writes waiting for the PLC, per token: `max_writes_per_session`.
 - At most 100,000 nodes per PLC and 32 levels of structure nesting; tags past that are left out (and logged).
 - No history, events, alarms or methods; writes of other attributes than Value are refused.
 - The `sessions` count of `/stats`, `/metrics` and `/status` includes the OPC UA server's own clients of the tag
   service: one that holds the polling, and one per token (and one for anonymous sessions) that wrote over OPC UA.
+  The MQTT publisher adds one more.
 
 ## MQTT and Sparkplug B
 
@@ -676,9 +715,10 @@ DDATA.
 | BOOL, a bit (`Word.3`) | Boolean (11) |
 | SINT, INT, DINT, LINT | Int8 (1), Int16 (2), Int32 (3), Int64 (4) |
 | USINT, UINT, UDINT, ULINT | UInt8 (5), UInt16 (6), UInt32 (7), UInt64 (8) |
+| BYTE, WORD, DWORD, LWORD of an S7 PLC (`s7plus`, `s7`: integers) | UInt8 (5), UInt16 (6), UInt32 (7), UInt64 (8) |
 | REAL, LREAL | Float (9), Double (10) |
 | STRING | String (12) |
-| structures, arrays, BYTE/WORD/DWORD/LWORD (lists of bools), anything else | String (12) holding the value as JSON text |
+| structures, arrays, BYTE/WORD/DWORD/LWORD of a Logix PLC (lists of bools), anything else | String (12) holding the value as JSON text |
 
 Int8 to Int32 values are sent in `int_value` as 32-bit two's complement and Int64 in `long_value`. A tag whose
 type is not known at its birth (no such tag) is a String; if its type becomes known later, the PLC's DBIRTH is
@@ -744,14 +784,14 @@ The server is meant to face a plant network, so one client cannot take it over:
 - **The stats token.** With `stats_token` set in `[server]`, `/stats`, `/metrics` and `/status` need it, as
   `Authorization: Bearer <stats_token>` or as `?token=<stats_token>` in the URL (for a browser), else they answer
   401. Without it they are open. A client token is not the stats token.
-- `GET /tags?plc=NAME` with `Authorization: Bearer <secret>`: `{plc, state, version, tags: [{name, type,
-  dims?, aoi_readable?}], types: {UDT: {members: {m: {type, dims?}}}}, rules, groups, decorators, udt,
-  tag_settings}` (`tag_settings` is the PLC's `[plc.P.tags]` table). Strings show as type
-  `STRING`. `plc` may be left out with one PLC. CORS allows GET from any origin (the TagBrowser fetches it).
+- `GET /tags?plc=NAME` with `Authorization: Bearer <secret>`: `{plc, protocol, state, version, tags: [{name,
+  type, dims?, lower?, aoi_readable?}], types: {UDT: {members: {m: {type, dims?, lower?}}}}, rules, groups,
+  decorators, udt, tag_settings}` (`tag_settings` is the PLC's `[plc.P.tags]` table; `lower` the declared lower
+  bound of each dimension of an S7 array, when one is not 0). Strings (WSTRING too) show as type `STRING`. `plc` may be left out with one PLC. CORS allows GET from any origin (the TagBrowser fetches it).
 
 ## Diagnostics
 
-`GET /stats` gives the server's counters: `version`, `uptime_s`, `now_ms` (the server's clock, ms since 1970), `sessions` (WebSocket clients past `hello`),
+`GET /stats` gives the server's counters: `version`, `uptime_s`, `now_ms` (the server's clock, ms since 1970), `sessions` (clients of the tag service: WebSocket clients past `hello`, and the OPC UA server's and the MQTT publisher's own),
 `writes`, `write_rejects`, `momentary_timeouts`, `audit_errors`, and `mqtt`: the [MQTT publisher](#mqtt-and-sparkplug-b)'s
 broker link, null without `[mqtt]` (`connected`, `connects`, `disconnects`, `publish_errors` for messages not sent,
 `last_error` for why the link last failed or could not be made). Per PLC:
@@ -836,4 +876,7 @@ Types are `NAME` or `NAME[n]`. Reads support members, elements, ranges, bits and
 runs as on a PLC. Values are shaped by the name: `temp` 20-90, `level` 0-100, `position` ramps, `count`
 counts, words carry a few toggling bits, `speed` follows its `SpeedSP` while a sibling `Running` is true,
 `StartPB`/`StopPB` set `Running`, and written values hold. Writes are type-checked like ciplink's. Unknown
-names are `missing`. `dump-tags` writes a flat file from a real PLC's tag list.
+names are `missing`. `dump-tags` writes a flat file from a real PLC's tag list; for an `s7plus` PLC it writes
+the structured form, each data block a type of its members (named `DB_<name>`). The mock is Logix-like: it indexes
+arrays from 0 (a multi-dimensional array becomes one dimension of all its elements) and serves BYTE to LWORD as
+lists of bools.

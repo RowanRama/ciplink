@@ -260,6 +260,8 @@ pub struct FakeState {
     pub tags: IndexMap<String, Node>,
     /// Structure types by name.
     pub types: IndexMap<String, TypeDef>,
+    /// Lowercase names of the tags that are containers (S7 data blocks).
+    pub containers: std::collections::HashSet<String>,
     /// Calls of open.
     pub opens: usize,
     /// ("read", names) and ("write", [tag]) in order (tests add their own entries too).
@@ -293,6 +295,7 @@ impl Default for FakeState {
             write_error: None,
             tags: IndexMap::new(),
             types: IndexMap::new(),
+            containers: std::collections::HashSet::new(),
             opens: 0,
             events: Vec::new(),
             on_read: None,
@@ -388,7 +391,9 @@ impl FakeState {
 
     /// The controller structure the fake serves.
     pub fn catalog(&self) -> Catalog {
-        Catalog::new(json!(self.version), self.tags.clone(), self.types.clone())
+        let mut catalog = Catalog::new(json!(self.version), self.tags.clone(), self.types.clone());
+        catalog.containers.clone_from(&self.containers);
+        catalog
     }
 }
 

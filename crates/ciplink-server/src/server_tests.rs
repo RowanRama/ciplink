@@ -1608,6 +1608,7 @@ async fn tags_payload_and_codegen_from_the_server() {
         json!({"units": "C", "rate_ms": 30})
     );
     assert_eq!(body["tag_settings"], json!({}));
+    assert_eq!(body["protocol"], "logix");
     let out = server.dir.path().join("plc.ts");
     let args: Vec<std::ffi::OsString> = [
         "ciplink-server",

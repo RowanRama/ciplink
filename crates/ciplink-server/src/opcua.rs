@@ -58,6 +58,11 @@ pub const APPLICATION_URI: &str = "urn:ciplink-server";
 pub const READ_HOLD: Duration = Duration::from_secs(10);
 /// How long a read of a tag that is not polled yet waits for its first value.
 pub const READ_WAIT: Duration = Duration::from_secs(5);
+/// How long a PublishRequest without a timeout hint stays queued: "no timeout", as async-opcua treats other requests.
+pub const PUBLISH_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often the subscriptions are checked for an elapsed publishing interval: a publishing interval is served
+/// late by up to this much (plus the timer's jitter).
+pub const SUBSCRIPTION_TICK: Duration = Duration::from_millis(10);
 /// Most nodes per PLC; tags past it are left out (and logged).
 pub const MAX_NODES: usize = 100_000;
 /// Deepest structure nesting shown.
@@ -165,9 +170,18 @@ pub struct TagVar {
     /// The bits of a bit string (BYTE, WORD, DWORD, LWORD) whose driver reads and writes it as a list of BOOLs
     /// (Logix; an array as one flat list); 0 for any other tag.
     pub bits: u32,
-    /// The PLC index of the first element of a one-dimensional array (its declared lower bound, S7comm-plus
-    /// `Array[1..3]`: 1): OPC UA index i is tag element `lower + i`.
-    pub lower: i64,
+    /// The PLC index of the first element in each dimension of an array (its declared lower bound, S7comm-plus
+    /// `Array[1..3]`: 1; none: 0): OPC UA index i is tag element `lower + i`.
+    pub lower: Vec<i64>,
+}
+
+/// What a write writes: the tag (or element) and its value, and for one element its place in the array variable's
+/// flat (row-major) list of elements.
+#[derive(Debug, PartialEq)]
+struct Prepared {
+    name: String,
+    value: Json,
+    element: Option<usize>,
 }
 
 fn non_finite(s: &str) -> Option<f64> {
@@ -420,6 +434,8 @@ fn no_value(status: StatusCode) -> DataValue {
 struct Demand {
     /// monitored item -> its tag, and whether it samples (its monitoring mode is not Disabled)
     monitored: HashMap<MonitoredItemHandle, (String, bool)>,
+    /// every monitored item of the tag nodes (tags, structures, folders), for the limit per subscription
+    items: HashSet<MonitoredItemHandle>,
     /// tag -> sampling monitored items of it
     counts: HashMap<String, usize>,
     /// tag -> until when a read keeps it polled
@@ -540,12 +556,13 @@ impl State {
     }
 
     /// Makes sure these tags are polled (with `lease`, for [`READ_HOLD`] from now) and waits up to [`READ_WAIT`]
-    /// for their values; returns the status of each that has none.
+    /// for their values; returns the status of each that has none. A tag the polling has no room for is
+    /// `BadResourceUnavailable` at once: waiting would not bring its value.
     async fn want(&self, names: &[&str], lease: bool) -> HashMap<String, StatusCode> {
         if names.is_empty() {
             return HashMap::new();
         }
-        {
+        let (names, mut full) = {
             let mut demand = lock(&self.demand);
             if lease {
                 let until = Instant::now() + READ_HOLD;
@@ -554,6 +571,16 @@ impl State {
                 }
             }
             self.sync(&mut demand);
+            let (polled, full): (Vec<&str>, Vec<&str>) =
+                names.iter().partition(|n| demand.subscribed.contains(**n));
+            let full: HashMap<String, StatusCode> = full
+                .into_iter()
+                .map(|n| (n.to_owned(), StatusCode::BadResourceUnavailable))
+                .collect();
+            (polled, full)
+        };
+        if names.is_empty() {
+            return full;
         }
         let deadline = tokio::time::Instant::now() + READ_WAIT;
         loop {
@@ -570,17 +597,15 @@ impl State {
                 (missing.iter().any(|n| self.connected(n)), missing)
             };
             if !waiting || tokio::time::timeout_at(deadline, arrived).await.is_err() {
-                return missing
-                    .into_iter()
-                    .map(|n| {
-                        let status = if self.connected(n) {
-                            StatusCode::BadWaitingForInitialData
-                        } else {
-                            StatusCode::BadNotConnected
-                        };
-                        (n.to_owned(), status)
-                    })
-                    .collect();
+                full.extend(missing.into_iter().map(|n| {
+                    let status = if self.connected(n) {
+                        StatusCode::BadWaitingForInitialData
+                    } else {
+                        StatusCode::BadNotConnected
+                    };
+                    (n.to_owned(), status)
+                }));
+                return full;
             }
         }
     }
@@ -628,40 +653,13 @@ impl State {
         result
     }
 
-    /// The tag and value a write writes, or why it is refused before it reaches the service.
-    fn prepare(&self, write: &ParsedWriteValue) -> Result<(String, Json), StatusCode> {
+    /// What a write writes, or why it is refused before it reaches the service.
+    fn prepare(&self, write: &ParsedWriteValue) -> Result<Prepared, StatusCode> {
         if write.attribute_id != AttributeId::Value {
             return Err(StatusCode::BadNotWritable);
         }
         let var = self.var(&write.node_id).ok_or(StatusCode::BadNotWritable)?;
-        let mut value = write
-            .value
-            .value
-            .as_ref()
-            .ok_or(StatusCode::BadTypeMismatch)?;
-        let name = match (&write.index_range, &var.dims) {
-            (NumericRange::None, _) => var.name.clone(),
-            // one element of a one-dimensional array: written as that element, by the PLC's own index (OPC UA counts
-            // from 0, the PLC from the declared lower bound)
-            (NumericRange::Index(i), Some(dims)) if dims.len() == 1 => {
-                if *i >= dims[0] {
-                    return Err(StatusCode::BadIndexRangeNoData);
-                }
-                if let Variant::Array(a) = value {
-                    match a.values.as_slice() {
-                        [one] => value = one,
-                        _ => return Err(StatusCode::BadIndexRangeInvalid),
-                    }
-                }
-                format!("{}[{}]", var.name, var.lower + i64::from(*i))
-            }
-            _ => return Err(StatusCode::BadWriteNotSupported),
-        };
-        let mut json = json_of(value).ok_or(StatusCode::BadTypeMismatch)?;
-        if var.bits > 0 {
-            json = bit_list(&json, var.bits).ok_or(StatusCode::BadTypeMismatch)?;
-        }
-        Ok((name, json))
+        prepare(&var, &write.index_range, write.value.value.as_ref())
     }
 
     /// The session's token may write the tag: the tag settings make it writable and a write pattern matches.
@@ -671,6 +669,117 @@ impl State {
             _ => false,
         }
     }
+
+    /// After a good write, puts the value read back into the variable (an element into its array) before the
+    /// write's response goes out, so a Read straight after it sees the new value; the next poll confirms it.
+    async fn written(&self, var: String, element: Option<usize>, value: Json) {
+        if value.is_null() {
+            return;
+        }
+        let (done, applied) = oneshot::channel();
+        let event = Event::Written {
+            var,
+            element,
+            value,
+            done,
+        };
+        if self.sink.events.send(event).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), applied).await;
+        }
+    }
+}
+
+/// The tag and value of a write of `var` with this index range: the whole variable, or one element of an array
+/// by the PLC's own index (OPC UA counts from 0 in each dimension, the PLC from the declared lower bound).
+fn prepare(
+    var: &TagVar,
+    range: &NumericRange,
+    value: Option<&Variant>,
+) -> Result<Prepared, StatusCode> {
+    let mut value = value.ok_or(StatusCode::BadTypeMismatch)?;
+    let (name, element) = match (range, &var.dims) {
+        (NumericRange::None, _) => (var.name.clone(), None),
+        (NumericRange::Index(_) | NumericRange::MultipleRanges(_), Some(dims)) => {
+            let indexes: Vec<u32> = match range {
+                NumericRange::Index(i) => vec![*i],
+                NumericRange::MultipleRanges(ranges) => ranges
+                    .iter()
+                    .map(|r| match r {
+                        NumericRange::Index(i) => Some(*i),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()
+                    .ok_or(StatusCode::BadWriteNotSupported)?, // a range of elements
+                _ => Vec::new(),
+            };
+            if indexes.len() != dims.len() {
+                return Err(StatusCode::BadIndexRangeInvalid);
+            }
+            if indexes.iter().zip(dims).any(|(i, d)| i >= d) {
+                return Err(StatusCode::BadIndexRangeNoData);
+            }
+            if let Variant::Array(a) = value {
+                match a.values.as_slice() {
+                    [one] => value = one,
+                    _ => return Err(StatusCode::BadIndexRangeInvalid),
+                }
+            }
+            let plc: Vec<String> = indexes
+                .iter()
+                .enumerate()
+                .map(|(n, i)| (var.lower.get(n).copied().unwrap_or(0) + i64::from(*i)).to_string())
+                .collect();
+            let flat = indexes
+                .iter()
+                .zip(dims)
+                .fold(0usize, |flat, (i, d)| flat * *d as usize + *i as usize);
+            (format!("{}[{}]", var.name, plc.join(",")), Some(flat))
+        }
+        _ => return Err(StatusCode::BadWriteNotSupported),
+    };
+    let mut json = json_of(value).ok_or(StatusCode::BadTypeMismatch)?;
+    if var.bits > 0 {
+        json = bit_list(&json, var.bits).ok_or(StatusCode::BadTypeMismatch)?;
+    }
+    Ok(Prepared {
+        name,
+        value: json,
+        element,
+    })
+}
+
+/// The entry of a variable after a good write: `value` read back, or for one element the latest entry of the array
+/// with that element replaced (None when the array has no good value to patch).
+fn written_entry(
+    latest: Option<&Entry>,
+    var: &TagVar,
+    element: Option<usize>,
+    value: Json,
+) -> Option<Entry> {
+    let value = match element {
+        None => value,
+        Some(i) => {
+            let entry = latest.filter(|e| e.quality == Quality::Good)?;
+            let mut items = Vec::new();
+            flatten(&entry.value, &mut items);
+            let mut items: Vec<Json> = items.into_iter().cloned().collect();
+            // a Logix bit string array is one flat list of BOOLs: the element is `bits` of them
+            let (start, new) = match (var.bits as usize, value) {
+                (0, v) => (i, vec![v]),
+                (n, Json::Array(bits)) if bits.len() == n => (i * n, bits),
+                _ => return None,
+            };
+            let place = items.get_mut(start..start + new.len())?;
+            place.clone_from_slice(&new);
+            Json::Array(items)
+        }
+    };
+    Some(Entry {
+        value,
+        quality: Quality::Good,
+        t: crate::values::now_ms(),
+        error: None,
+    })
 }
 
 // ------------------------------------------------------------------------------------------------ sink
@@ -678,6 +787,13 @@ impl State {
 /// What the OPC UA side gets from the service.
 enum Event {
     Values(Vec<(String, Entry)>),
+    /// A good write of a variable (`element`: one element of its flat list) read back `value`; `done` once applied.
+    Written {
+        var: String,
+        element: Option<usize>,
+        value: Json,
+        done: oneshot::Sender<()>,
+    },
     /// A PLC connected or reloaded: rebuild the folders whose tag tables changed.
     Rebuild,
 }
@@ -896,7 +1012,7 @@ impl Build<'_> {
                 scalar,
                 dims,
                 bits,
-                lower: node.lower.first().copied().unwrap_or(0),
+                lower: node.lower.clone(),
             },
         );
     }
@@ -999,21 +1115,33 @@ impl InMemoryNodeManagerImpl for TagNodes {
             .map(|i| self.state.var(&i.item_to_monitor().node_id).map(|v| v.name))
             .collect();
         let mut wanted: Vec<&str> = Vec::new();
-        // items of a new tag past what the polling client can hold: refused, so a client never waits for nothing
+        // items of a new tag past what the polling client can hold: refused, so a client never waits for nothing;
+        // and items past max_tags_per_sub in their subscription, each with its own status (async-opcua's own
+        // limit would fault the whole request)
         let mut refused = vec![false; items.len()];
         {
             let mut demand = lock(&self.state.demand);
             let capacity = self.state.capacity();
+            let per_sub = self.state.shared.config.max_tags_per_sub;
+            let mut counts: HashMap<u32, usize> = HashMap::new();
+            for handle in &demand.items {
+                *counts.entry(handle.subscription_id).or_default() += 1;
+            }
             for ((item, name), refused) in items.iter().zip(&names).zip(&mut refused) {
+                let count = counts.entry(item.handle().subscription_id).or_default();
+                let sampling = item.monitoring_mode() != MonitoringMode::Disabled;
+                let polled = |name: &String| demand.counts.contains_key(name);
+                if *count >= per_sub
+                    || name
+                        .as_ref()
+                        .is_some_and(|n| sampling && !polled(n) && demand.counts.len() >= capacity)
+                {
+                    *refused = true;
+                    continue;
+                }
+                *count += 1;
+                demand.items.insert(item.handle());
                 if let Some(name) = name {
-                    let sampling = item.monitoring_mode() != MonitoringMode::Disabled;
-                    if sampling
-                        && !demand.counts.contains_key(name)
-                        && demand.counts.len() >= capacity
-                    {
-                        *refused = true;
-                        continue;
-                    }
                     demand
                         .monitored
                         .insert(item.handle(), (name.clone(), sampling));
@@ -1072,6 +1200,7 @@ impl InMemoryNodeManagerImpl for TagNodes {
     async fn delete_monitored_items(&self, _context: &RequestContext, items: &[&MonitoredItemRef]) {
         let mut demand = lock(&self.state.demand);
         for item in items {
+            demand.items.remove(&item.handle());
             if let Some((name, true)) = demand.monitored.remove(&item.handle()) {
                 demand.count(&name, false);
             }
@@ -1089,9 +1218,11 @@ impl InMemoryNodeManagerImpl for TagNodes {
         let mut waits = Vec::new();
         for (i, node) in nodes_to_write.iter_mut().enumerate() {
             match self.state.prepare(node.value()) {
-                Ok((name, value)) => {
+                Ok(write) => {
                     let client = self.state.writer(token);
-                    waits.push((i, self.state.submit(client, name, value)));
+                    let var = self.state.var(&node.value().node_id).map(|v| v.name);
+                    let wait = self.state.submit(client, write.name, write.value);
+                    waits.push((i, var, write.element, wait));
                 }
                 Err(StatusCode::BadNotWritable)
                     if !address_space.read().node_exists(&node.value().node_id) =>
@@ -1101,9 +1232,14 @@ impl InMemoryNodeManagerImpl for TagNodes {
                 Err(status) => node.set_status(status),
             }
         }
-        for (i, result) in waits {
+        for (i, var, element, result) in waits {
             let status = match result.await {
-                Ok(result) => write_status(&result),
+                Ok(result) => {
+                    if let (true, Some(var)) = (result.ok, var) {
+                        self.state.written(var, element, result.value.clone()).await;
+                    }
+                    write_status(&result)
+                }
                 Err(_) => StatusCode::BadShutdown,
             };
             nodes_to_write[i].set_status(status);
@@ -1254,6 +1390,39 @@ fn endpoints(builder: ServerBuilder, cfg: &OpcuaConfig) -> ServerBuilder {
     builder
 }
 
+/// The server's settings, before its node manager and authenticator.
+fn settings(cfg: &OpcuaConfig, max_sessions: usize, port: u16) -> ServerBuilder {
+    let mut builder = ServerBuilder::new()
+        .application_name("ciplink-server")
+        .application_uri(APPLICATION_URI)
+        .product_uri(APPLICATION_URI)
+        .host(cfg.host.clone())
+        .port(port)
+        .discovery_urls(vec!["/".to_owned()])
+        .pki_dir(&cfg.pki_dir)
+        .certificate_path(&cfg.cert)
+        .private_key_path(&cfg.key)
+        .create_sample_keypair(true)
+        .trust_client_certs(cfg.trust_client_certs)
+        .max_sessions(max_sessions)
+        // a PublishRequest without a timeout hint has no timeout (Part 4, RequestHeader): it waits for the next
+        // notification or keep-alive, however long the client's keep-alive interval (async-opcua's default
+        // answers it with BadTimeout after 30 s, before a keep-alive interval longer than that ends)
+        .publish_timeout_default_ms(PUBLISH_TIMEOUT.as_millis() as u64)
+        // a subscription's publishing interval elapses on the first tick at or after it: at async-opcua's default
+        // 100 ms tick a 100 ms interval takes 100 or 200 ms (timer jitter), about 150 ms on average, so keep-alives
+        // came about 1.5 times later than the revised keep-alive count promises, and clients that watch for them
+        // (asyncua) saw their subscriptions as stale
+        .subscription_poll_interval_ms(SUBSCRIPTION_TICK.as_millis() as u64);
+    // max_tags_per_sub is checked item by item in create_value_monitored_items: async-opcua's own check faults the
+    // whole CreateMonitoredItems request, where OPC UA gives each item its status
+    builder
+        .limits_mut()
+        .subscriptions
+        .max_monitored_items_per_sub = 0;
+    builder
+}
+
 /// Starts the OPC UA server of the config on `listener`, next to the tag service whose task `tx` sends to.
 pub(crate) fn start(
     shared: Arc<Shared>,
@@ -1297,28 +1466,12 @@ pub(crate) fn start(
             nodes_state.ns.store(ns, Ordering::Relaxed);
             TagNodes { state: nodes_state }
         });
-    let mut builder = ServerBuilder::new()
-        .application_name("ciplink-server")
-        .application_uri(APPLICATION_URI)
-        .product_uri(APPLICATION_URI)
-        .host(cfg.host.clone())
-        .port(port)
-        .discovery_urls(vec!["/".to_owned()])
-        .pki_dir(&cfg.pki_dir)
-        .certificate_path(&cfg.cert)
-        .private_key_path(&cfg.key)
-        .create_sample_keypair(true)
-        .trust_client_certs(cfg.trust_client_certs)
-        .max_sessions(shared.config.max_sessions)
+    let builder = settings(&cfg, shared.config.max_sessions, port)
         .with_node_manager(nodes)
         .with_authenticator(Arc::new(Auth {
             state: Arc::clone(&state),
             anonymous: cfg.anonymous,
         }));
-    builder
-        .limits_mut()
-        .subscriptions
-        .max_monitored_items_per_sub = shared.config.max_tags_per_sub;
     let (server, handle) = endpoints(builder, &cfg).build()?;
     let manager: Arc<Manager> = handle
         .node_managers()
@@ -1400,6 +1553,27 @@ async fn apply(
                     }
                 }
                 state.arrived.notify_waiters();
+            }
+            Event::Written {
+                var,
+                element,
+                value,
+                done,
+            } => {
+                // only a polled tag: another's variable is not read from the address space
+                let id = NodeId::new(state.ns(), var.clone());
+                let found = lock(&state.demand).subscribed.contains(&var);
+                let tag = found.then(|| state.var(&id)).flatten();
+                if let Some(tag) = tag
+                    && let Some(entry) = written_entry(latest.get(&var), &tag, element, value)
+                {
+                    let _ = manager.set_values(
+                        &subscriptions,
+                        [(&id, None, data_value(&entry, &tag))].into_iter(),
+                    );
+                    latest.insert(var, entry);
+                }
+                let _ = done.send(());
             }
             Event::Rebuild => rebuild(&state, &manager, &mut built, &latest),
         }

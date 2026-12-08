@@ -124,6 +124,21 @@ pub fn from_json(value: &Json) -> Option<Value> {
     })
 }
 
+/// `"NaN"`, `"Infinity"` and `"-Infinity"` (also in a list) as the numbers they stand for: what a read of a REAL or
+/// LREAL sends (JSON has no such numbers), so a client can write back a value it read.
+pub fn special_floats(value: Value) -> Value {
+    match value {
+        Value::String(s) => match s.as_str() {
+            "NaN" => Value::LReal(f64::NAN),
+            "Infinity" => Value::LReal(f64::INFINITY),
+            "-Infinity" => Value::LReal(f64::NEG_INFINITY),
+            _ => Value::String(s),
+        },
+        Value::Array(items) => Value::Array(items.into_iter().map(special_floats).collect()),
+        other => other,
+    }
+}
+
 /// (value, quality, error) of a driver result; the value is null unless the read succeeded.
 pub fn to_value(result: &TagResult) -> (Json, Quality, Option<ReadError>) {
     let q = Quality::of(result.error.as_ref().map(|e| e.kind));

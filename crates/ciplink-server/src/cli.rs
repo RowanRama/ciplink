@@ -4,6 +4,11 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+use std::collections::HashMap;
+
+use serde_json::{Map, Value as Json, json};
+
+use crate::plc::{Catalog, Kind, Node};
 use crate::{codegen, config, logging, service};
 
 #[derive(Parser)]
@@ -198,28 +203,146 @@ fn dump_tags(config_path: &Path, plc: &str, out: &Path) -> Result<(), String> {
     driver.open()?;
     let catalog = driver.catalog();
     driver.close();
-    let tags: serde_json::Map<String, serde_json::Value> = catalog
-        .tags
+    let file = if cfg.protocol == "s7plus" {
+        // its tags are data blocks: their structure is the point, so the structured form
+        structured(&catalog)
+    } else {
+        let tags: Map<String, Json> = catalog
+            .tags
+            .iter()
+            .map(|(name, node)| {
+                let dims = node.client_dims();
+                let type_ = match dims.as_slice() {
+                    [n] => format!("{}[{n}]", node.client_type()),
+                    _ => node.client_type().to_owned(),
+                };
+                (name.clone(), Json::String(type_))
+            })
+            .collect();
+        Json::Object(tags)
+    };
+    let count = file
+        .get("tags")
+        .unwrap_or(&file)
+        .as_object()
+        .map_or(0, Map::len);
+    let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+    std::fs::write(out, text).map_err(|e| format!("{}: {e}", out.display()))?;
+    println!("wrote {count} tags to {}", out.display());
+    Ok(())
+}
+
+/// The structured mock_tags form of a catalog: `{"types": {T: {member: type}}, "tags": {tag: type}}`. Type names
+/// become identifiers the mock reads (a data block's type, `0x92000001`, is `DB_<name>`), a multi-dimensional array
+/// one dimension of all its elements, and every string type `STRING`. The mock indexes arrays from 0.
+fn structured(catalog: &Catalog) -> Json {
+    let mut names: HashMap<&str, String> = HashMap::new();
+    for (tag, node) in &catalog.tags {
+        if node.kind == Kind::Struct && node.type_name.starts_with("0x") {
+            names
+                .entry(node.type_name.as_str())
+                .or_insert_with(|| identifier(&format!("DB_{tag}")));
+        }
+    }
+    let type_of = |node: &Node| {
+        let name = match node.kind {
+            Kind::String => "STRING".to_owned(),
+            Kind::Struct => names
+                .get(node.type_name.as_str())
+                .cloned()
+                .unwrap_or_else(|| identifier(&node.type_name)),
+            Kind::Atomic => identifier(&node.type_name),
+        };
+        match node.dims.iter().product::<u64>() {
+            _ if node.dims.is_empty() => Json::String(name),
+            n => Json::String(format!("{name}[{n}]")),
+        }
+    };
+    let types: Map<String, Json> = catalog
+        .types
         .iter()
-        .map(|(name, node)| {
-            let dims = node.client_dims();
-            let type_ = match dims.as_slice() {
-                [n] => format!("{}[{n}]", node.client_type()),
-                _ => node.client_type().to_owned(),
-            };
-            (name.clone(), serde_json::Value::String(type_))
+        .map(|(name, t)| {
+            let members: Map<String, Json> = t
+                .members
+                .iter()
+                .map(|(m, node)| (m.clone(), type_of(node)))
+                .collect();
+            let name = names
+                .get(name.as_str())
+                .cloned()
+                .unwrap_or_else(|| identifier(name));
+            (name, Json::Object(members))
         })
         .collect();
-    let text = serde_json::to_string_pretty(&tags).map_err(|e| e.to_string())?;
-    std::fs::write(out, text).map_err(|e| format!("{}: {e}", out.display()))?;
-    println!("wrote {} tags to {}", tags.len(), out.display());
-    Ok(())
+    let tags: Map<String, Json> = catalog
+        .tags
+        .iter()
+        .map(|(name, node)| (name.clone(), type_of(node)))
+        .collect();
+    json!({"types": types, "tags": tags})
+}
+
+/// A type name as the mock reads it: letters, digits and `_`, not starting with a digit.
+fn identifier(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if name.starts_with(|c: char| c.is_ascii_digit()) || name.is_empty() {
+        format!("_{name}")
+    } else {
+        name
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A dump of an S7comm-plus PLC is a file `--mock` serves: its data blocks with their members.
+    #[test]
+    fn s7plus_dumps_load_in_the_mock() {
+        use ciplink_sim::s7plus::S7PlusSimulator;
+        let sim = S7PlusSimulator::from_json(
+            r#"{"s7plus": {
+              "types": {"Recipe": {"members": {"Speed": "REAL", "Name": "STRING[10]"}}},
+              "dbs": [{"name": "Line1", "number": 5, "members": {
+                "Speed": "REAL", "Grid": "ARRAY[1..2, 0..2] OF INT", "Recipe": "Recipe", "W": "WSTRING"}}]
+            }}"#,
+        )
+        .unwrap();
+        let server = sim.serve("127.0.0.1:0").unwrap();
+        let cfg = config::PlcConfig {
+            name: "S7".into(),
+            path: format!("127.0.0.1:{}", server.port()),
+            protocol: "s7plus".into(),
+            ..config::PlcConfig::default()
+        };
+        let mut plc = crate::real_plc(&cfg).unwrap();
+        plc.open().unwrap();
+        let file = structured(&plc.catalog());
+        plc.close();
+        assert_eq!(file["tags"], json!({"Line1": "DB_Line1"}));
+        assert_eq!(
+            file["types"]["DB_Line1"],
+            json!({"Speed": "REAL", "Grid": "INT[6]", "Recipe": "Recipe", "W": "STRING"})
+        );
+        let dir = crate::testing::TempDir::new();
+        let path = dir.path().join("S7_tags.json");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let mock_cfg = config::PlcConfig {
+            mock_tags: Some(path),
+            ..cfg
+        };
+        let (factory, _) = crate::mock::factory();
+        let mut mock = factory(&mock_cfg).unwrap();
+        mock.open().unwrap();
+        let r = mock
+            .read(&["Line1.Speed", "Line1.Grid[5]", "Line1.Recipe.Name"])
+            .unwrap();
+        assert!(r.iter().all(|r| r.error.is_none()), "{r:?}");
+    }
 
     /// test_service.py's `service run` test: the task's command line resolves to absolute paths, the log next to
     /// the config.

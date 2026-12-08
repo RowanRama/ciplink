@@ -21,6 +21,8 @@ use super::*;
 use crate::testing::{Make, TempDir, TestServer, atomic, audit_lines};
 
 const WRITABLE: &str = "[[plc.PLC1.rule]]\nmatch = \"Speed*\"\nwritable = true\n";
+/// The Speed tags polled every 2 s only: a Read straight after a write comes long before the next poll.
+const SLOW: &str = "[[plc.PLC1.group]]\nname = \"slow\"\nrate_ms = 2000\nmatch = [\"Speed*\"]\n";
 
 fn server(opcua: &str) -> TestServer {
     // ops may write every tag by its pattern, so only the tag settings refuse its writes
@@ -741,6 +743,300 @@ async fn an_indexed_write_selects_the_plc_element_s7plus() {
     assert_eq!(sim.value("SpeedLine.Items").unwrap(), json!([10, 77, 30]));
 }
 
+/// The values of an array variable as i16s, and its dimensions.
+fn int16s(value: &DataValue) -> (Vec<i16>, Option<Vec<u32>>) {
+    let Some(Variant::Array(a)) = &value.value else {
+        panic!("{value:?}");
+    };
+    let values = a
+        .values
+        .iter()
+        .map(|v| match v {
+            Variant::Int16(i) => *i,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    (values, a.dimensions.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn element_writes_of_multi_dimensional_arrays_read_back_at_once() {
+    // ARRAY[1..2, 0..2]: OPC UA index "1,2" is PLC element [2,2]; a Read straight after an element write (the next
+    // poll is 2 s away) already has the new array
+    use ciplink_sim::s7plus::S7PlusSimulator;
+    let sim = S7PlusSimulator::from_json(
+        r#"{"s7plus": {"dbs": [{"name": "SpeedLine", "number": 5, "members": {
+            "Items": "ARRAY[1..3] OF INT", "Grid": "ARRAY[1..2, 0..2] OF INT"}}]}}"#,
+    )
+    .unwrap();
+    sim.set_value("SpeedLine.Items", &json!([10, 20, 30]))
+        .unwrap();
+    let plc = sim.serve("127.0.0.1:0").unwrap();
+    let path = format!("127.0.0.1:{}", plc.port());
+    let server = Make {
+        server: "grace_s = 0\n\n[opcua]\nport = 0\nsecurity = [\"None\"]\n",
+        extra: &format!("protocol = \"s7plus\"\n{WRITABLE}{SLOW}"),
+        real: Some(&path),
+        ..Make::default()
+    }
+    .start(|_| {});
+    server.connected("PLC1").await;
+    let ua = connect(&server, SecurityPolicy::None, user("hmi1", "s3cret")).await;
+    let (items, grid) = ("PLC1/SpeedLine.Items", "PLC1/SpeedLine.Grid");
+    eventually(async || ua.read(items).await.value.map(|_| ())).await;
+    eventually(async || ua.read(grid).await.value.map(|_| ())).await;
+
+    assert_eq!(
+        ua.write_range(items, NumericRange::Index(2), 99i16).await,
+        StatusCode::Good
+    );
+    assert_eq!(int16s(&ua.read(items).await).0, [10, 20, 99]);
+
+    let at =
+        |i, j| NumericRange::MultipleRanges(vec![NumericRange::Index(i), NumericRange::Index(j)]);
+    assert_eq!(ua.write_range(grid, at(1, 2), 7i16).await, StatusCode::Good);
+    assert_eq!(sim.value("SpeedLine.Grid[2,2]").unwrap(), json!(7));
+    assert_eq!(sim.value("SpeedLine.Grid[1,2]").unwrap(), json!(0));
+    let (values, dims) = int16s(&ua.read(grid).await);
+    assert_eq!((values, dims), (vec![0, 0, 0, 0, 0, 7], Some(vec![2, 3])));
+    // past the end, one index for two dimensions, a range of elements
+    assert_eq!(
+        ua.write_range(grid, at(2, 0), 1i16).await,
+        StatusCode::BadIndexRangeNoData
+    );
+    assert_eq!(
+        ua.write_range(grid, NumericRange::Index(1), 1i16).await,
+        StatusCode::BadIndexRangeInvalid
+    );
+    let rows =
+        NumericRange::MultipleRanges(vec![NumericRange::Range(0, 1), NumericRange::Index(0)]);
+    assert_eq!(
+        ua.write_range(grid, rows, 1i16).await,
+        StatusCode::BadWriteNotSupported
+    );
+    // a whole elementary array is written as the driver writes it, a multi-dimensional one in row-major order
+    assert_eq!(ua.write(items, vec![1i16, 2, 3]).await, StatusCode::Good);
+    assert_eq!(sim.value("SpeedLine.Items").unwrap(), json!([1, 2, 3]));
+    assert_eq!(int16s(&ua.read(items).await).0, [1, 2, 3]);
+    assert_eq!(
+        ua.write(grid, vec![1i16, 2, 3, 4, 5, 6]).await,
+        StatusCode::Good
+    );
+    assert_eq!(sim.value("SpeedLine.Grid[2,0]").unwrap(), json!(4));
+    assert_eq!(sim.value("SpeedLine.Grid[1,2]").unwrap(), json!(3));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scalar_reads_back_at_once() {
+    // the next poll is 2 s away: the Read straight after the write gets the value the write read back
+    let server = Make {
+        server: "grace_s = 0\n\n[opcua]\nport = 0\nsecurity = [\"None\"]\n",
+        extra: &format!("{WRITABLE}{SLOW}"),
+        ..Make::default()
+    }
+    .start(|f| crate::testing::plant(&mut f["PLC1"].lock()));
+    server.connected("PLC1").await;
+    let ua = connect(&server, SecurityPolicy::None, user("hmi1", "s3cret")).await;
+    browsable(&ua).await;
+    eventually(async || ua.read("PLC1/Speed").await.value.map(|_| ())).await;
+    for speed in [3.5f32, 4.5, 5.5] {
+        assert_eq!(ua.write("PLC1/Speed", speed).await, StatusCode::Good);
+        assert_eq!(
+            ua.read("PLC1/Speed").await.value,
+            Some(Variant::Float(speed))
+        );
+    }
+}
+
+/// A server whose polling holds one subscription of `tags` tags.
+fn small(tags: usize, subs: usize) -> TestServer {
+    Make {
+        server: &format!(
+            "grace_s = 0\nmax_subs_per_session = {subs}\nmax_tags_per_sub = {tags}\n\n[opcua]\nport = 0\n\
+             security = [\"None\"]\nanonymous = true\n"
+        ),
+        extra: WRITABLE,
+        ..Make::default()
+    }
+    .start(|f| crate::testing::plant(&mut f["PLC1"].lock()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_past_the_polling_capacity_answers_at_once() {
+    let server = small(1, 1);
+    server.connected("PLC1").await;
+    let ua = connect(&server, SecurityPolicy::None, IdentityToken::Anonymous).await;
+    browsable(&ua).await;
+    let (_, _, mut count) = ua.monitor("PLC1/Count").await;
+    until(&mut count, |v| v.value.is_some()).await;
+    let start = Instant::now();
+    let speed = ua.read("PLC1/Speed").await;
+    assert_eq!(speed.status, Some(StatusCode::BadResourceUnavailable));
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    // the polled tag still reads
+    assert_eq!(ua.read("PLC1/Count").await.value, Some(Variant::Int32(9)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn items_past_max_tags_per_sub_get_their_own_status() {
+    // room for two tags in all, one per subscription: of two items in one request, the second is refused alone
+    let server = small(1, 2);
+    server.connected("PLC1").await;
+    let ua = connect(&server, SecurityPolicy::None, IdentityToken::Anonymous).await;
+    browsable(&ua).await;
+    let subscription = ua
+        .session
+        .create_subscription(
+            Duration::from_millis(20),
+            100,
+            10,
+            0,
+            0,
+            true,
+            DataChangeCallback::new(|_, _| {}),
+        )
+        .await
+        .unwrap();
+    let item = |name: &str| MonitoredItemCreateRequest {
+        item_to_monitor: ReadValueId {
+            node_id: ua.id(name),
+            attribute_id: AttributeId::Value as u32,
+            ..Default::default()
+        },
+        monitoring_mode: MonitoringMode::Reporting,
+        requested_parameters: MonitoringParameters {
+            sampling_interval: 0.0,
+            queue_size: 1,
+            discard_oldest: true,
+            ..Default::default()
+        },
+    };
+    let create = |names: &[&str]| {
+        ua.session.create_monitored_items(
+            subscription,
+            TimestampsToReturn::Both,
+            names.iter().map(|n| item(n)).collect(),
+        )
+    };
+    let results = create(&["PLC1/Count", "PLC1/Speed"]).await.unwrap();
+    let statuses: Vec<StatusCode> = results.iter().map(|r| r.result.status_code).collect();
+    assert_eq!(
+        statuses,
+        [StatusCode::Good, StatusCode::BadTooManyMonitoredItems]
+    );
+    // the subscription is full until its item goes
+    let again = create(&["PLC1/Speed"]).await.unwrap();
+    assert_eq!(
+        again[0].result.status_code,
+        StatusCode::BadTooManyMonitoredItems
+    );
+    let id = results[0].result.monitored_item_id;
+    ua.session
+        .delete_monitored_items(subscription, &[id])
+        .await
+        .unwrap();
+    let after = create(&["PLC1/Speed"]).await.unwrap();
+    assert_eq!(after[0].result.status_code, StatusCode::Good);
+}
+
+#[test]
+fn subscriptions_keep_their_intervals() {
+    // a client's keep-alive interval may be longer than async-opcua's 30 s default: its PublishRequests (timeout
+    // hint 0, "no timeout") must wait for the keep-alive, not end in BadTimeout; a 100 ms publishing interval is
+    // served within 10 ms (asyncua checked live: keep-alives every 45 s, not 68 s); max_tags_per_sub is ours
+    let text = "[opcua]\nport = 0\n";
+    let config =
+        crate::config::parse_config(&toml::from_str(text).unwrap(), std::path::Path::new("base"))
+            .unwrap();
+    let builder = settings(config.opcua.as_ref().unwrap(), 10, 0);
+    let config = builder.config();
+    assert_eq!(
+        config.publish_timeout_default_ms,
+        PUBLISH_TIMEOUT.as_millis() as u64
+    );
+    assert!(PUBLISH_TIMEOUT >= Duration::from_secs(3600));
+    assert_eq!(config.subscription_poll_interval_ms, 10);
+    assert_eq!(config.limits.subscriptions.max_monitored_items_per_sub, 0);
+}
+
+#[test]
+fn writes_and_their_read_back() {
+    let var = |dims: Option<Vec<u32>>, lower: Vec<i64>, bits| TagVar {
+        name: "P/A".into(),
+        scalar: Scalar::Int16,
+        dims,
+        bits,
+        lower,
+    };
+    let at = |v: &TagVar, range: NumericRange, value: Variant| prepare(v, &range, Some(&value));
+    let grid = var(Some(vec![2, 3]), vec![1, 0], 0);
+    let range = NumericRange::MultipleRanges(vec![NumericRange::Index(1), NumericRange::Index(2)]);
+    let write = at(&grid, range, Variant::Int16(7)).unwrap();
+    assert_eq!(
+        (write.name.as_str(), write.value, write.element),
+        ("P/A[2,2]", json!(7), Some(5))
+    );
+    let items = var(Some(vec![3]), vec![1], 0);
+    let write = at(&items, NumericRange::Index(0), Variant::Int16(4)).unwrap();
+    assert_eq!((write.name.as_str(), write.element), ("P/A[1]", Some(0)));
+    let whole = at(&items, NumericRange::None, Variant::from(vec![1i16, 2, 3])).unwrap();
+    assert_eq!((whole.value, whole.element), (json!([1, 2, 3]), None));
+    assert_eq!(
+        at(&items, NumericRange::Index(3), Variant::Int16(1)),
+        Err(StatusCode::BadIndexRangeNoData)
+    );
+    assert_eq!(
+        at(
+            &var(None, vec![], 0),
+            NumericRange::Index(0),
+            Variant::Int16(1)
+        ),
+        Err(StatusCode::BadWriteNotSupported)
+    );
+
+    // the read-back into the latest entry of the array: nested lists come back flat
+    let entry = |value, quality| Entry {
+        value,
+        quality,
+        t: 0,
+        error: None,
+    };
+    let latest = entry(json!([[1, 2, 3], [4, 5, 6]]), Quality::Good);
+    let patched = written_entry(Some(&latest), &grid, Some(5), json!(7)).unwrap();
+    assert_eq!(
+        (patched.value, patched.quality),
+        (json!([1, 2, 3, 4, 5, 7]), Quality::Good)
+    );
+    // no good array to patch: left to the next poll
+    assert_eq!(written_entry(None, &grid, Some(5), json!(7)), None);
+    let stale = entry(json!([1, 2, 3, 4, 5, 6]), Quality::Stale);
+    assert_eq!(written_entry(Some(&stale), &grid, Some(5), json!(7)), None);
+    assert_eq!(written_entry(Some(&latest), &grid, Some(6), json!(7)), None);
+    // a scalar takes the value read back
+    let scalar = written_entry(None, &var(None, vec![], 0), None, json!(3)).unwrap();
+    assert_eq!(scalar.value, json!(3));
+    // a Logix WORD[2]: one flat list of BOOLs, the element is 16 of them
+    let words = TagVar {
+        scalar: Scalar::UInt16,
+        ..var(Some(vec![2]), vec![], 16)
+    };
+    let bools = |w: u16| json!((0..16).map(|i| (w >> i) & 1 == 1).collect::<Vec<_>>());
+    let flat: Vec<Json> = [bools(1), bools(2)]
+        .iter()
+        .flat_map(|b| b.as_array().unwrap().clone())
+        .collect();
+    let latest = entry(Json::Array(flat), Quality::Good);
+    let patched = written_entry(Some(&latest), &words, Some(1), bools(5)).unwrap();
+    let Some(Variant::Array(a)) = variant(&patched.value, &words) else {
+        panic!("{patched:?}");
+    };
+    assert_eq!(a.values, [Variant::UInt16(1), Variant::UInt16(5)]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_indexed_write_selects_the_element_of_an_s7_alias() {
     // a configured array alias: OPC UA index 1 is the alias's second INT, DB1.DBW2
@@ -833,7 +1129,7 @@ fn values_as_variants() {
         scalar,
         dims,
         bits: 0,
-        lower: 0,
+        lower: Vec::new(),
     };
     assert_eq!(
         variant(&json!(5), &var(Scalar::Int16, None)),
@@ -861,7 +1157,7 @@ fn values_as_variants() {
     // a Logix WORD[2]: one flat list of BOOLs, a word per 16
     let words = TagVar {
         bits: 16,
-        lower: 0,
+        lower: Vec::new(),
         ..var(Scalar::UInt16, Some(vec![2]))
     };
     let mut flat = vec![json!(false); 32];

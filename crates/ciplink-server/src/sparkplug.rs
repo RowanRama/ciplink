@@ -245,6 +245,8 @@ struct MetricState {
     alias: u64,
     type_name: Option<String>,
     array: bool,
+    /// BYTE, WORD, DWORD and LWORD values are integers (S7), not lists of bools (Logix)
+    integer_words: bool,
     /// the value when good, else null
     value: Json,
     t: i64,
@@ -252,7 +254,22 @@ struct MetricState {
 
 impl MetricState {
     fn datatype(&self) -> DataType {
-        DataType::of(self.type_name.as_deref(), self.array)
+        let word = match self
+            .type_name
+            .as_deref()
+            .map(str::to_ascii_uppercase)
+            .as_deref()
+        {
+            Some("BYTE") => Some(DataType::UInt8),
+            Some("WORD") => Some(DataType::UInt16),
+            Some("DWORD") => Some(DataType::UInt32),
+            Some("LWORD") => Some(DataType::UInt64),
+            _ => None,
+        };
+        match word {
+            Some(datatype) if self.integer_words && !self.array => datatype,
+            _ => DataType::of(self.type_name.as_deref(), self.array),
+        }
     }
 
     /// The metric of the value; one never read has the time of the message.
@@ -336,6 +353,7 @@ impl Edge {
                 alias,
                 type_name: None,
                 array: false,
+                integer_words: false,
                 value: Json::Null,
                 t: 0,
             });
@@ -349,6 +367,17 @@ impl Edge {
             seq: 0,
             bd_seq: 0,
             online: false,
+        }
+    }
+
+    /// The PLCs whose BYTE, WORD, DWORD and LWORD values are integers (the S7 drivers'): their metrics are UInt8 to
+    /// UInt64 instead of the JSON text of a list of bools.
+    pub fn integer_words(&mut self, plcs: &[&str]) {
+        for device in &mut self.devices {
+            let words = plcs.contains(&device.id.as_str());
+            for metric in &mut device.metrics {
+                metric.integer_words = words;
+            }
         }
     }
 
@@ -578,7 +607,12 @@ impl Edge {
                 m.alias.is_some_and(|a| a == s.alias) || m.name.as_deref() == Some(&s.name)
             });
             let Some(metric) = metric else {
-                log::warn!("mqtt: DCMD for unknown metric {:?} of {device}", m.name);
+                let what = match (&m.name, m.alias) {
+                    (Some(name), _) => name.clone(),
+                    (None, Some(alias)) => format!("alias {alias}"),
+                    (None, None) => "without a name or alias".to_owned(),
+                };
+                log::warn!("mqtt: DCMD for unknown metric {what} of {device}");
                 continue;
             };
             // as published: a string value is plain text, anything else JSON text
@@ -891,6 +925,44 @@ mod tests {
             (Some(true), &None)
         );
         assert_eq!(dbirth.metrics[1].timestamp, Some(5));
+    }
+
+    #[test]
+    fn s7_bit_strings_are_unsigned_integers() {
+        let tags = [("S7", "W"), ("S7", "B"), ("L", "W"), ("S7", "Ws")]
+            .map(|(p, t)| (p.to_owned(), t.to_owned()));
+        let mut e = Edge::new("G", "N", 1, &tags);
+        e.integer_words(&["S7"]);
+        let mut words = info("WORD");
+        words.dims = Some(vec![2]);
+        e.info(
+            &[
+                ("S7/W".to_owned(), info("WORD")),
+                ("S7/B".to_owned(), info("BYTE")),
+                ("L/W".to_owned(), info("WORD")),
+                ("S7/Ws".to_owned(), words),
+            ],
+            1,
+        );
+        let types: Vec<DataType> = e
+            .devices
+            .iter()
+            .flat_map(|d| d.metrics.iter().map(MetricState::datatype))
+            .collect();
+        // a Logix WORD is still a list of bools; an array is JSON text
+        assert_eq!(
+            types,
+            [
+                DataType::UInt16,
+                DataType::UInt8,
+                DataType::String,
+                DataType::String
+            ]
+        );
+        assert_eq!(
+            DataType::UInt16.value(&json!(13398)),
+            Some(Value::IntValue(13398))
+        );
     }
 
     #[test]

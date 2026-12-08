@@ -421,6 +421,17 @@ pub(crate) async fn run(state: AppState, options: MqttOptions) {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let sink: Arc<dyn Sink> = Arc::new(MqttSink(ev_tx));
     let mut mode = Mode::new(&cfg);
+    if let Mode::Sparkplug(edge) = &mut mode {
+        let s7: Vec<&str> = state
+            .shared
+            .config
+            .plcs
+            .values()
+            .filter(|p| matches!(p.protocol.as_str(), "s7plus" | "s7"))
+            .map(|p| p.name.as_str())
+            .collect();
+        edge.integer_words(&s7);
+    }
     let names = mode.names();
     let token = cfg
         .write_token

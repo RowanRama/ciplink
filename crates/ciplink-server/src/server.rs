@@ -578,6 +578,7 @@ async fn tags(
     };
     axum::Json(json!({
         "plc": plc,
+        "protocol": cfg.protocol,
         "state": worker.state(),
         "version": worker.version(),
         "tags": structure.tag_list,

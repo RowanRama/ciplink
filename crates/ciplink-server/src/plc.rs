@@ -2,7 +2,7 @@
 //! controller structure it serves ([`Catalog`]).
 
 use ciplink::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ciplink::Value;
 use ciplink::cip::TagResult;
@@ -146,6 +146,8 @@ pub struct Catalog {
     pub tags: IndexMap<String, Node>,
     /// Structure types by name.
     pub types: IndexMap<String, TypeDef>,
+    /// Lowercase names of tags that only hold others (S7 data blocks): browsed, never read whole.
+    pub containers: HashSet<String>,
     index: HashMap<String, String>,
 }
 
@@ -180,8 +182,14 @@ impl Catalog {
             version,
             tags,
             types,
+            containers: HashSet::new(),
             index,
         }
+    }
+
+    /// The tag only holds others (an S7 data block): it is read through its members.
+    pub fn is_container(&self, name: &str) -> bool {
+        self.containers.contains(&name.to_lowercase())
     }
 
     /// A tag by name, ignoring case.
@@ -237,7 +245,8 @@ impl Catalog {
         t.whole_readable.then_some(t.structure_size)
     }
 
-    /// `GET /tags` `tags`: name, type, dims of arrays and, for AOIs, the readable members.
+    /// `GET /tags` `tags`: name, type, dims of arrays, their declared lower bounds unless all 0 (`lower`, S7) and,
+    /// for AOIs, the readable members.
     pub fn tag_list(&self) -> Vec<Json> {
         self.tags
             .iter()
@@ -247,6 +256,9 @@ impl Catalog {
                 entry.insert("type".into(), json!(node.client_type()));
                 if !node.dims.is_empty() {
                     entry.insert("dims".into(), json!(node.client_dims()));
+                }
+                if node.lower.iter().any(|&l| l != 0) {
+                    entry.insert("lower".into(), json!(node.lower));
                 }
                 if node.kind == Kind::Struct
                     && let Some(aoi) = self.types.get(&node.type_name).and_then(|t| t.aoi.as_ref())
@@ -258,8 +270,8 @@ impl Catalog {
             .collect()
     }
 
-    /// `GET /tags` `types`: UDT and AOI name -> `{"members": {m: {type, dims?}}, "aoi"?: true}`; private members
-    /// hidden.
+    /// `GET /tags` `types`: UDT and AOI name -> `{"members": {m: {type, dims?, lower?}}, "aoi"?: true}`; private
+    /// members hidden.
     pub fn type_map(&self) -> Map<String, Json> {
         self.types
             .iter()
@@ -274,6 +286,9 @@ impl Catalog {
                                 member.insert("type".into(), json!(node.client_type()));
                                 if !node.dims.is_empty() {
                                     member.insert("dims".into(), json!(node.client_dims()));
+                                }
+                                if node.lower.iter().any(|&l| l != 0) {
+                                    member.insert("lower".into(), json!(node.lower));
                                 }
                             }
                             None => {

@@ -1273,3 +1273,71 @@ fn a_request_queued_before_its_client_closed_is_dropped() {
     assert!(control(&outbox).is_empty());
     assert!(h.refs("P/Speed").is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn s7plus_quoted_names_and_data_blocks() {
+    let config = json!({"server": {"pages_file": ""},
+        "plc": {"P": {"path": "x", "protocol": "s7plus",
+                      "rule": [{"match": "DB.Count", "writable": true, "max": 9}]}},
+        "token": {"op": {"secret": "s", "write": ["P/DB.Count"]}}});
+    let mut h = service_with(config, TempDir::new());
+    {
+        let mut f = h.fake.lock();
+        f.tags
+            .insert("DB".into(), crate::testing::strct("DBT", 2, &[]));
+        f.types.insert(
+            "DBT".into(),
+            crate::testing::udt(2, vec![("Count", atomic("INT", &[]))], None),
+        );
+        f.containers.insert("db".into());
+    }
+    h.worker().load(&mut h.fake.plc());
+    // a TIA-quoted name is the same tag as its plain name: same rules, writability and token patterns
+    let q = h.svc.qualify("\"DB\".Count").unwrap();
+    assert_eq!(
+        (q.qname.tag.as_str(), q.sent.as_str()),
+        ("DB.Count", "DB.Count")
+    );
+    let op = h.svc.shared.config.tokens["op"].clone();
+    let info = h.svc.describe(&op, &q.qname, &q.sent).to_json();
+    assert_eq!(
+        (&info["type"], &info["writable"], &info["max"]),
+        (&json!("INT"), &json!(true), &json!(9))
+    );
+    // a bit of a word is never writable on S7comm-plus
+    let q = h.svc.qualify("DB.Count.3").unwrap();
+    assert!(!h.svc.describe(&op, &q.qname, &q.sent).writable);
+    // a data block is browsed, not learned by a page (only its members are)
+    let (id, _outbox) = h.session("op");
+    let names = vec!["DB".to_owned(), "DB.Count".to_owned()];
+    h.svc
+        .subscribe(id, "1", Some(&names), 1, Some("/p"))
+        .unwrap();
+    assert_eq!(h.svc.pages.of("/p"), vec![QName::new("P", "DB.Count")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reals_take_back_the_nan_and_infinity_they_read() {
+    let mut h = service();
+    h.types(&[("SpeedSP", "REAL", &[]), ("Mode", "DINT", &[])]);
+    let (id, outbox) = h.session("op");
+    let s = (id, &*outbox);
+    // SpeedSP is 0..1800: none of them is in range
+    for text in ["NaN", "-Infinity", "Infinity"] {
+        let got = h.write(s, json!("SpeedSP"), json!(text)).await;
+        assert_eq!(got[2], json!("out_of_range"), "{text}");
+    }
+    // without a range: the number it stands for goes to the driver; a non-REAL keeps the text
+    let unbounded = json!({"server": {"pages_file": ""},
+        "plc": {"P": {"path": "x", "rule": [{"match": "*", "writable": true}]}},
+        "token": {"op": {"secret": "s", "write": ["P/*"]}}});
+    let mut h = service_with(unbounded, TempDir::new());
+    h.types(&[("R", "REAL", &[]), ("Mode", "DINT", &[])]);
+    let (id, outbox) = h.session("op");
+    let s = (id, &*outbox);
+    h.write(s, json!("R"), json!("-Infinity")).await;
+    h.write(s, json!("Mode"), json!("NaN")).await;
+    let writes = h.fake.lock().attempts.clone();
+    assert_eq!(writes[0], ("R".to_owned(), Value::LReal(f64::NEG_INFINITY)));
+    assert_eq!(writes[1], ("Mode".to_owned(), Value::String("NaN".into())));
+}
