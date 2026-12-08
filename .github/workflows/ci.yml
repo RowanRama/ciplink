@@ -1,10 +1,13 @@
 name: ci
 
-# Every suite on every push and pull request.  All tests run against ciplink-sim, never a real controller.
+# Every suite on pull requests and on main.  All tests run against ciplink-sim, never a real controller.
+# A branch with an open PR runs once (as the PR), not once for the push and again for the PR; run it by hand
+# (workflow_dispatch) on a branch without one.
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
