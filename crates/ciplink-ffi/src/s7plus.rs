@@ -35,9 +35,9 @@ fn options(o: &Map<String, Json>) -> FfiResult<S7PlusOptions> {
         .with_tls_fingerprint(tls_fingerprint))
 }
 
-/// Creates an S7comm-plus driver for a Siemens S7-1500 / S7-1200 CPU with secure PG/HMI communication (TLS,
-/// firmware 2.9 and later) at `path` (`host` or `host:port`, default port 102). Not connected until
-/// [`ciplink_open`]; a refused COTP connection is a [`CiplinkStatus::Comm`] error there.
+/// Creates an S7comm-plus driver for a Siemens S7-1500 / S7-1200 CPU with secure PG/HMI communication (TLS, S7-1500
+/// firmware 2.9 and later, S7-1200 4.5 and later) at `path` (`host` or `host:port`, default port 102). Not connected
+/// until [`ciplink_open`]; a refused COTP connection is a [`CiplinkStatus::Comm`] error there.
 ///
 /// `options_json` may be NULL or `{}`; keys (all optional): `socket_timeout` (seconds, null to block forever,
 /// default 10), `init_tags` (browse on open, true), `tls_fingerprint` (SHA-256 of the PLC certificate to require,
@@ -61,6 +61,14 @@ pub unsafe extern "C" fn ciplink_s7plus_new(
     out: *mut *mut CiplinkDriver,
 ) -> CiplinkStatus {
     create(path, options_json, out, |path, o| {
+        check_keys(
+            o,
+            "S7comm-plus",
+            &[
+                &["socket_timeout", "init_tags", "tls_fingerprint"],
+                SESSION_KEYS,
+            ],
+        )?;
         let mut session = session::session_options(o)?;
         if !o.contains_key("keep_alive") {
             session.keep_alive = S7PlusOptions::default_session().keep_alive;

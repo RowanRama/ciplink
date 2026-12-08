@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Text.Json.Nodes;
 
 namespace Ciplink.Tests;
@@ -365,6 +366,18 @@ public sealed class ValuesTests
         Assert.Equal("1E+20", Values.ToJson(1e20));
         Assert.Equal("0.1", Values.ToJson(0.1f));
         Assert.Equal("\"é\"", Values.ToJson("é").Replace("\\u00E9", "é"));
+    }
+
+    [Fact]
+    public void Big_integers_dates_and_times_are_written()
+    {
+        Assert.Equal("99999999999999999999", Values.ToJson(BigInteger.Parse("99999999999999999999")));
+        Assert.Equal("-5", Values.ToJson(new BigInteger(-5)));
+        Assert.Equal("\"2031-02-03T04:05:06.0070000\"", Values.ToJson(new DateTime(2031, 2, 3, 4, 5, 6, 7, DateTimeKind.Utc)));
+        Assert.Equal("\"2031-02-03T04:05:06.0000000\"", Values.ToJson(new DateTimeOffset(2031, 2, 3, 4, 5, 6, TimeSpan.FromHours(-5))));
+        Assert.Equal("\"2031-02-03\"", Values.ToJson(new DateOnly(2031, 2, 3)));
+        Assert.Equal("\"04:05:06.0070000\"", Values.ToJson(new TimeOnly(4, 5, 6, 7)));
+        Assert.Equal("\"04:05:06.0070000\"", Values.ToJson(new TimeSpan(0, 4, 5, 6, 7)));
     }
 
     [Fact]

@@ -5,6 +5,18 @@
 use super::*;
 use ciplink_core::opcua::{OpcUaDriver, OpcUaOptions};
 
+pub(crate) const OPCUA_KEYS: &[&str] = &[
+    "security_policy",
+    "security_mode",
+    "username",
+    "password",
+    "certificate_path",
+    "private_key_path",
+    "pki_dir",
+    "trust_server_certs",
+    "timeout",
+];
+
 /// Creates an OPC UA client for the endpoint `url` (`opc.tcp://host:port/path`, default port 4840). Not connected
 /// until [`ciplink_open`]; a refused connection, certificate or identity is a [`CiplinkStatus::Comm`] error there.
 ///
@@ -31,6 +43,7 @@ pub unsafe extern "C" fn ciplink_opcua_new(
     out: *mut *mut CiplinkDriver,
 ) -> CiplinkStatus {
     create(url, options_json, out, |url, o| {
+        check_keys(o, "OPC UA", &[OPCUA_KEYS, SESSION_KEYS])?;
         let options: OpcUaOptions = serde_json::from_value(Json::Object(o.clone()))
             .map_err(|e| FfiError::Invalid(format!("options: {e}")))?;
         Ok(Driver::OpcUa(Box::new(OpcUaDriver::with_session(

@@ -36,10 +36,10 @@ public sealed class S7PlusOptions : DriverOptions
 }
 
 /// <summary>
-/// A Siemens S7-1500 / S7-1200 driver over S7comm-plus with TLS (secure PG/HMI communication, firmware 2.9 and
-/// later). Tag names are TIA style: "Line1.Conveyor.Speed", "Line1.Items[3]", PLC tags of the I, Q and M areas by
-/// their bare name. Reads queued together are merged, at most the PLC's limit (usually 100) items per request.
-/// Data block comments are the description of the blocks in <see cref="Tags"/>; member comments are not read.
+/// A Siemens S7-1500 / S7-1200 driver over S7comm-plus with TLS (secure PG/HMI communication, S7-1500 firmware 2.9 and
+/// later, S7-1200 4.5 and later). Tag names are TIA style: "Line1.Conveyor.Speed", "Line1.Items[3]", PLC tags of the I,
+/// Q and M areas by their bare name. Reads queued together are merged, at most the PLC's limit (usually 100) items per
+/// request. Data block comments are the description of the blocks in <see cref="Tags"/>; member comments are not read.
 /// The CIP calls inherited from <see cref="Driver"/>
 /// (<see cref="Driver.GenericMessage"/>, <see cref="Driver.GetIdentity"/>, <see cref="Driver.ConnectionSize"/>, ...)
 /// throw <see cref="CiplinkException"/> (<see cref="CiplinkStatus.Unsupported"/>).

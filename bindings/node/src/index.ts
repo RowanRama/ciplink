@@ -19,6 +19,7 @@ export {
   type Tag,
   type TagError,
   type TagValue,
+  type WriteValue,
 } from './driver'
 export {
   CipCommon,

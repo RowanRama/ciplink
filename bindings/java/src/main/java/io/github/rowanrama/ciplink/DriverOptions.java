@@ -34,7 +34,8 @@ public abstract class DriverOptions<T extends DriverOptions<T>> {
 
     /**
      * The socket timeout: how long a reply may take. Null blocks forever (Logix, SLC, CIP and S7comm-plus).
-     * Defaults: 5 s, Modbus 1 s, S7comm-plus 10 s. OPC UA uses {@link OpcUaOptions#timeout} instead.
+     * Defaults: 5 s, Modbus 1 s, S7comm-plus 10 s. OPC UA uses {@link OpcUaOptions#timeout} instead, and refuses
+     * this one (an {@link InvalidArgumentException}).
      */
     public T socketTimeout(Duration timeout) {
         return put("socket_timeout", seconds(timeout));
@@ -68,7 +69,7 @@ public abstract class DriverOptions<T extends DriverOptions<T>> {
 
     /**
      * Most requests that may wait in the driver's queue: one more fails at once with a {@link CommException}
-     * "request queue full: N requests waiting". Null (the default) has no limit.
+     * "request queue full: N requests waiting". 1 or more; null (the default) has no limit.
      */
     public T maxQueue(Integer requests) {
         return put("max_queue", requests);
@@ -90,7 +91,10 @@ public abstract class DriverOptions<T extends DriverOptions<T>> {
         return put("hex_dump", hexDump);
     }
 
-    /** Sets any key of the native options object by name (see ciplink.h), for options this class has no setter for. */
+    /**
+     * Sets any key of the native options object by name (see ciplink.h), for options this class has no setter for.
+     * A key the driver does not take makes its constructor throw an {@link InvalidArgumentException} naming it.
+     */
     public T option(String key, Object value) {
         return put(key, value);
     }

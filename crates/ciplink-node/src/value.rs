@@ -8,8 +8,11 @@
 //! any other number a float (the driver range checks it against the tag's type, and accepts integers for REAL). A
 //! whole number beyond the safe range may already have lost precision, so as a float it writes to a REAL or LREAL
 //! tag but not to an integer one, whose error says to pass a `bigint`; `bigint` (64-bit signed or unsigned) is
-//! exact. `string`; `Buffer` or `Uint8Array` raw bytes; arrays; plain objects for structures. `null` and
-//! `undefined` are refused.
+//! exact. `string`; a `Date` as its UTC time in the ISO form the S7 drivers take (`toISOString()` without the `Z`);
+//! `Buffer` or `Uint8Array` raw bytes; arrays; plain objects for structures. `null` and `undefined` are refused.
+//!
+//! A write's result echoes the value in the form it was given: an integer passed as a `number` comes back a
+//! `number`, so a `bigint` appears only where the caller passed one or a read of the tag would give one.
 
 use ciplink::cip::TagResult;
 use ciplink::session::Changes;
@@ -60,8 +63,8 @@ impl ToNapiValue for Out {
     }
 }
 
-/// A value to write, converted from JavaScript.
-pub struct In(pub Value);
+/// A value to write, converted from JavaScript, and whether a `bigint` was in it (at any depth).
+pub struct In(pub Value, pub bool);
 
 impl TypeName for In {
     fn type_name() -> &'static str {
@@ -100,11 +103,68 @@ pub(crate) fn hint_bigint(results: &mut [TagResult], unsafe_input: &[bool]) {
     }
 }
 
+/// Gives the values of write results back in the form they were written: the core echoes the value written, and an
+/// integer given as a `number` is a `Value::LInt` there, which [`Out`] would make a `bigint`. `from_numbers[i]` is
+/// true when the value of `results[i]` held no `bigint`; its integers go back as `number`s (they are safe
+/// integers, so exact).
+pub(crate) fn echo_numbers(results: &mut [TagResult], from_numbers: &[bool]) {
+    fn numbers(v: &mut Value) {
+        match v {
+            Value::LInt(n) => *v = Value::LReal(*n as f64),
+            Value::ULInt(n) => *v = Value::LReal(*n as f64),
+            Value::Array(items) => items.iter_mut().for_each(numbers),
+            Value::Struct(members) => members.values_mut().for_each(numbers),
+            _ => {}
+        }
+    }
+    for (r, _) in results.iter_mut().zip(from_numbers).filter(|(_, n)| **n) {
+        if let Some(v) = r.value.as_mut() {
+            numbers(v);
+        }
+    }
+}
+
+/// A `Date` as the ISO text the S7 drivers take for their date and time types: its UTC time, `toISOString()`
+/// without the `Z` (they have no time zone).
+///
+/// # Safety
+/// `env` is a live env and `v` a `Date` of it.
+unsafe fn iso_date(env: sys::napi_env, v: sys::napi_value) -> Result<String> {
+    // SAFETY (whole block): the caller passes a live env and a Date of it.
+    unsafe {
+        let mut ms = 0.0;
+        napi::check_status!(sys::napi_get_date_value(env, v, &mut ms))?;
+        if ms.is_nan() {
+            return Err(invalid("cannot write an invalid Date"));
+        }
+        let mut f = std::ptr::null_mut();
+        napi::check_status!(sys::napi_get_named_property(
+            env,
+            v,
+            c"toISOString".as_ptr(),
+            &mut f
+        ))?;
+        let mut iso = std::ptr::null_mut();
+        napi::check_status!(sys::napi_call_function(
+            env,
+            v,
+            f,
+            0,
+            std::ptr::null(),
+            &mut iso
+        ))?;
+        Ok(String::from_napi_value(env, iso)?
+            .trim_end_matches('Z')
+            .to_owned())
+    }
+}
+
 impl FromNapiValue for In {
     unsafe fn from_napi_value(env: sys::napi_env, v: sys::napi_value) -> Result<Self> {
         // SAFETY (whole block): napi passes a live env and a value of it; each cast follows the type checked first.
         unsafe {
             let unknown = Unknown::from_napi_value(env, v)?;
+            let mut bigint = false;
             let value = match unknown.get_type()? {
                 ValueType::Boolean => Value::Bool(bool::from_napi_value(env, v)?),
                 ValueType::Number => {
@@ -116,6 +176,7 @@ impl FromNapiValue for In {
                     }
                 }
                 ValueType::BigInt => {
+                    bigint = true;
                     let (n, lossless) = BigInt::from_napi_value(env, v)?.get_i128();
                     let out_of_range = || invalid("a bigint value must fit in 64 bits");
                     if !lossless {
@@ -129,13 +190,18 @@ impl FromNapiValue for In {
                 ValueType::String => Value::String(String::from_napi_value(env, v)?),
                 ValueType::Object => {
                     let mut flag = false;
+                    let mut date = false;
                     sys::napi_is_typedarray(env, v, &mut flag);
+                    sys::napi_is_date(env, v, &mut date);
                     if flag {
                         Value::Bytes(Uint8Array::from_napi_value(env, v)?.to_vec())
+                    } else if date {
+                        Value::String(iso_date(env, v)?)
                     } else {
                         sys::napi_is_array(env, v, &mut flag);
                         if flag {
                             let items = Vec::<In>::from_napi_value(env, v)?;
+                            bigint = items.iter().any(|i| i.1);
                             Value::Array(items.into_iter().map(|i| i.0).collect())
                         } else {
                             let o = Object::from_napi_value(env, v)?;
@@ -146,6 +212,7 @@ impl FromNapiValue for In {
                                 let member = member.ok_or_else(|| {
                                     invalid(format!("structure member {k} has no value"))
                                 })?;
+                                bigint |= member.1;
                                 members.insert(k, member.0);
                             }
                             Value::Struct(members)
@@ -158,7 +225,7 @@ impl FromNapiValue for In {
                     )));
                 }
             };
-            Ok(In(value))
+            Ok(In(value, bigint))
         }
     }
 }

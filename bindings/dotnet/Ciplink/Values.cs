@@ -4,6 +4,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Numerics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -13,7 +14,10 @@ namespace Ciplink;
 /// <summary>Converts between .NET values and the value JSON of the C ABI.</summary>
 /// <remarks>
 /// Integers are plain numbers (full i64/u64 range); REAL/LREAL always contain '.' or 'e'; non-finite floats are
-/// <c>{"$float":"NaN"}</c>; bytes are <c>{"$bytes":"hex"}</c>; structures are objects in member order.
+/// <c>{"$float":"NaN"}</c>; bytes are <c>{"$bytes":"hex"}</c>; structures are objects in member order. Writes also take
+/// a <see cref="BigInteger"/> as an integer, and <see cref="DateTime"/>, <see cref="DateTimeOffset"/>,
+/// <see cref="DateOnly"/>, <see cref="TimeOnly"/> and <see cref="TimeSpan"/> (a time of day) as the ISO strings the
+/// S7 drivers take for their date and time types.
 /// </remarks>
 public static class Values
 {
@@ -124,6 +128,10 @@ public static class Values
             case ulong ul:
                 w.WriteNumberValue(ul);
                 break;
+            case BigInteger bi:
+                // the digits as they are: the driver range checks them against the tag's type
+                w.WriteRawValue(bi.ToString(CultureInfo.InvariantCulture), skipInputValidation: true);
+                break;
             case float f:
                 WriteFloat(w, f, f.ToString("R", CultureInfo.InvariantCulture));
                 break;
@@ -139,6 +147,24 @@ public static class Values
                 break;
             case char c:
                 w.WriteStringValue(c.ToString());
+                break;
+            // dates and times as the ISO text the S7 drivers take, in the PLC's clock (no time zone: a
+            // DateTimeOffset writes its own clock time, a DateTime its value whatever its Kind)
+            case DateTime dt:
+                w.WriteStringValue(dt.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff", CultureInfo.InvariantCulture));
+                break;
+            case DateTimeOffset dto:
+                w.WriteStringValue(dto.DateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff", CultureInfo.InvariantCulture));
+                break;
+            case DateOnly date:
+                w.WriteStringValue(date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+                break;
+            case TimeOnly time:
+                w.WriteStringValue(time.ToString("HH:mm:ss.fffffff", CultureInfo.InvariantCulture));
+                break;
+            case TimeSpan span:
+                // a time of day (TIME_OF_DAY, LTOD); a TIME tag takes milliseconds, so it refuses this one
+                w.WriteStringValue(span.ToString("c", CultureInfo.InvariantCulture));
                 break;
             case byte[] bytes:
                 w.WriteStartObject();

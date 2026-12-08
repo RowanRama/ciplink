@@ -395,7 +395,7 @@ export interface S7Options extends SessionOptions {
   localTsap?: number
   /** The remote TSAP instead of the one made of connection type, rack and slot. */
   remoteTsap?: number | null
-  /** The PDU size asked for; the CPU answers with what it supports. Default 960. */
+  /** The PDU size asked for, 64 to 65535; the CPU answers with what it supports. Default 960. */
   pduSize?: number
   /** Most items in one request. Default 20. */
   maxItems?: number
@@ -440,9 +440,9 @@ export interface S7PlusOptions extends SessionOptions {
 }
 
 /**
- * A Siemens S7-1500 / S7-1200 driver over S7comm-plus with TLS (secure PG/HMI communication, firmware 2.9 and
- * later). Tags are TIA style: "Line1.Conveyor.Speed", "Line1.Items[3]", I/Q/M PLC tags by their bare name. Keep-alive
- * defaults to 15 s.
+ * A Siemens S7-1500 / S7-1200 driver over S7comm-plus with TLS (secure PG/HMI communication, S7-1500 firmware 2.9 and
+ * later, S7-1200 4.5 and later). Tags are TIA style: "Line1.Conveyor.Speed", "Line1.Items[3]", I/Q/M PLC tags by their
+ * bare name. Keep-alive defaults to 15 s.
  */
 export class S7PlusDriver extends Driver {
   /** Makes the driver for `path` ("host" or "host:port", port 102 by default); it connects on {@link open}. */

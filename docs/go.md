@@ -168,11 +168,17 @@ reply, _ := mb.SendPDU(-1, []byte{3, 0, 0, 0, 1}) // a raw PDU
 ### Siemens S7-1500 and S7-1200 (S7comm-plus)
 
 ```go
-plc, _ := ciplink.NewS7Plus("192.0.2.30", ciplink.S7PlusOptions{TLSFingerprint: "ab:cd:..."})
+// the PLC certificate's SHA-256 (its Fingerprint() after a first open); a malformed one is a StatusRequest error
+plc, err := ciplink.NewS7Plus("192.0.2.30", ciplink.S7PlusOptions{TLSFingerprint: "ab:cd:..."})
+if err != nil {
+	log.Fatal(err)
+}
 defer plc.Close()
-_ = plc.Open()
+if err := plc.Open(); err != nil {
+	log.Fatal(err) // a certificate other than the pinned one is a StatusComm error naming both fingerprints
+}
 tags, _ := plc.Read(ctx, "Line1.Conveyor.Speed", "Line1.Items[3]", "StartButton")
-symbols, _ := plc.TagList()
+symbols, _ := plc.TagList() // numbers as int64
 fingerprint, _ := plc.Fingerprint()
 ```
 

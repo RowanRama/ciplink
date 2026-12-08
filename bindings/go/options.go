@@ -31,7 +31,7 @@ func (o options) json() string {
 // OPC UA) shares. The zero value keeps every default.
 type SessionOptions struct {
 	// SocketTimeout bounds each reply; 0 for the driver's default (5 s, Modbus 1 s, S7comm-plus 10 s), Forever to
-	// wait forever. OPC UA uses OPCUAOptions.Timeout instead.
+	// wait forever. OPC UA uses OPCUAOptions.Timeout instead: NewOPCUA refuses this one (StatusInvalidArgument).
 	SocketTimeout time.Duration
 	// NoReconnect turns off reconnecting in the background after an open link is lost.
 	NoReconnect bool

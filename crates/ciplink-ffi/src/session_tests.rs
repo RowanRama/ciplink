@@ -204,6 +204,21 @@ fn async_write_then_read_complete_through_callback_and_wait() {
 }
 
 #[test]
+fn an_async_write_shows_an_integer_too_big_for_64_bits_as_written() {
+    let (_sim, server) = serve("example_controller.json");
+    let d = open(ciplink_logix_new, &server, "{}");
+    let (st, json) = wait(
+        write_async(&d, r#"[["dint1", 99999999999999999999]]"#, None),
+        -1,
+    );
+    assert_eq!(st, CiplinkStatus::Ok, "{json}");
+    assert!(
+        json.contains("packing 99999999999999999999 as DINT"),
+        "{json}"
+    );
+}
+
+#[test]
 fn a_request_can_be_freed_before_it_completes_and_done_still_fires() {
     let (sim, server) = serve("example_controller.json");
     let d = open(ciplink_logix_new, &server, "{}");
@@ -334,6 +349,7 @@ fn session_options_are_checked() {
         r#"{"reconnect_max": "x"}"#,
         r#"{"keep_alive": -1}"#,
         r#"{"max_queue": -1}"#,
+        r#"{"max_queue": 0}"#, // it would refuse every request, open() included
         r#"{"request_deadline": 0}"#,
         r#"{"hex_dump": 1}"#,
     ] {
@@ -345,19 +361,6 @@ fn session_options_are_checked() {
         assert_eq!(st, CiplinkStatus::InvalidArgument, "{bad}");
         assert!(h.is_null());
     }
-}
-
-#[test]
-fn a_full_queue_fails_a_request_at_once() {
-    let (_sim, server) = serve("example_controller.json");
-    // no room at all: the read is refused before it is queued
-    let d = driver(ciplink_logix_new, &server, r#"{"max_queue": 0}"#);
-    let (st, r) = read_async(&d, &["dint1"], None);
-    assert_eq!(st, CiplinkStatus::Ok);
-    let (st, message) = wait(r, -1);
-    free(r);
-    assert_eq!(st, CiplinkStatus::Comm);
-    assert_eq!(message, "request queue full: 0 requests waiting");
 }
 
 // ------------------------------------------------------------------------------------------------ subscriptions

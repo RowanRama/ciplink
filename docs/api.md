@@ -49,6 +49,9 @@ and the CIP drivers' connection settings, generic messages and browsing (`connec
 | `next_event(timeout)` | `next_event(Some(timeout))` | `NextEvent(timeout)` | `nextEvent(timeout)` | `next_event(timeout)` | `ciplink_adapter_next_event` |
 
 Go names are in [Go](go.md#names-across-languages).
+An options JSON key (C, C++, Java's `option(key, value)`, Node.js, Node-RED) that the driver does not take is refused
+with an `InvalidArgument` error naming it, as Python refuses an unknown keyword, so a misspelt option is never
+ignored.
 Node.js uses the C# names in camelCase on promises (`await plc.read('Counter')`, `plc.write({...})`, `getPlcInfo()`, `tagList()`,
 `browsePort()`, `TagServer.start()`, `new Adapter({...})`), with events and async iterators for subscriptions; see
 [Node.js](node.md).
@@ -371,12 +374,13 @@ foreach (JsonNode? row in mb.Tags)
 
 ## S7comm-plus (C, C++ and C#)
 
-Siemens S7-1500 and S7-1200 CPUs with secure PG/HMI communication (TLS, firmware 2.9 and later) have a driver of
-their own: `ciplink_s7plus_new` in C, `ciplink::S7Plus` in C++ and `S7PlusDriver` in C#. It runs on the same
-session core as the Logix driver, so everything above applies: one handle shared by threads, merged reads (at most
-the PLC's limit, usually 100 items, per request), async calls, subscriptions, connection events, reconnect and
-keep-alive (every 15 s by default). Tag names are TIA style: `Line1.Conveyor.Speed`, `Line1.Items[3]`, and PLC
-tags of the I, Q and M areas by their bare name (`StartButton`). Only data block comments are read (the `description` of a data block in `tags`); member comments are not. The CIP-only calls
+Siemens S7-1500 and S7-1200 CPUs with secure PG/HMI communication (TLS, S7-1500 firmware 2.9 and later, S7-1200 4.5 and
+later) have a driver of their own: `ciplink_s7plus_new` in C, `ciplink::S7Plus` in C++ and `S7PlusDriver` in C#. It runs
+on the same session core as the Logix driver, so everything above applies: one handle shared by threads, merged reads
+(at most the PLC's limit, usually 100 items, per request), async calls, subscriptions, connection events, reconnect and
+keep-alive (every 15 s by default). Tag names are TIA style: `Line1.Conveyor.Speed`, `Line1.Items[3]`, and PLC tags of
+the I, Q and M areas by their bare name (`StartButton`). Only data block comments are read (the `description` of a data
+block in `tags`); member comments are not. The CIP-only calls
 (generic messages, device browsing, trends, PLC time, connection size) return `CIPLINK_STATUS_UNSUPPORTED`.
 
 Options (C keys; C# properties of `S7PlusOptions` in brackets):

@@ -54,6 +54,7 @@ A result is `{ ok, tag, value, type, error }`; `error` is `null` or `{ message, 
 | LINT, ULINT (any 64-bit integer) | `bigint`, always | `bigint`, or a safe-integer `number` (within ±`Number.MAX_SAFE_INTEGER`) |
 | REAL, LREAL | `number` (NaN and infinities included) | `number` (a whole number works too) |
 | strings | `string` | `string` |
+| S7 date and time types (DATE, TIME_OF_DAY, DTL, ...) | ISO 8601 `string` | `string`, or a `Date` (its UTC time) |
 | raw bytes (a generic message's reply data) | `Buffer` | `Buffer` or `Uint8Array` |
 | arrays | `Array` | `Array` |
 | UDTs, structures | plain object, members in order | plain object |
@@ -63,7 +64,10 @@ integer when it is a safe integer (`2`, `2.0`, up to ±`Number.MAX_SAFE_INTEGER`
 checks the range against the tag's type. A whole `number` beyond the safe range may already be a different integer
 than the one written, so it is a float: an integer tag refuses it (`bad_value`, saying to pass a `bigint`), a REAL or
 LREAL tag takes it. Write such integers as `bigint` (`2n ** 53n + 1n`), which is exact. `null` and `undefined` are
-refused (`invalid_argument`).
+refused (`invalid_argument`). A `Date` writes as `toISOString()` without the `Z`, the form the S7 drivers take.
+
+A write's result echoes the value in the form it was given: a `number` written comes back a `number`, even to a
+64-bit tag, so a write result (a Node-RED message, say) goes through `JSON.stringify` unless a `bigint` was written.
 
 ## Per driver
 
@@ -142,7 +146,9 @@ refused (`invalid_argument`).
     ```
 
 Option names are the [guides'](sessions.md) options in camelCase (`socketTimeout`, `reconnectMin`, `maxQueue`,
-`hexDump`, ...); every duration is in **milliseconds**, and `null` turns a timeout off. The [trends](trends.md),
+`hexDump`, ...); every duration is in **milliseconds**, and `null` turns a timeout off. An option the driver does
+not take is an `invalid_argument` error naming it (`unknown option tlsFingerprnt (the S7comm-plus options are
+...)`), so a misspelt one is never ignored. The [trends](trends.md),
 [tag server](server.md) and [adapter](adapter.md) are `plc.trend(tags, { period: 5 })`, `TagServer.start(config)`
 and `new Adapter({ inputs: { 100: 8 }, ... })`. A running tag server or adapter keeps the process alive: stop it
 when done.

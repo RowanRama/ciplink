@@ -24,7 +24,7 @@ public sealed class S7Options : DriverOptions
     /// <summary>The remote TSAP instead of the one made of connection type, rack and slot; null (default) for that one.</summary>
     public int? RemoteTsap { get; init; }
 
-    /// <summary>The PDU size asked for; the CPU answers with what it supports (see <see cref="S7Driver.PduSize"/>). Default 960.</summary>
+    /// <summary>The PDU size asked for; 64 to 65535; the CPU answers with what it supports (see <see cref="S7Driver.PduSize"/>). Default 960.</summary>
     public int PduSize { get; init; } = 960;
 
     /// <summary>Most items in one request. Default 20.</summary>

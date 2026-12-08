@@ -4,7 +4,8 @@
 /**
  * A tag value. Reads: BOOL boolean; SINT..UDINT number; LINT and ULINT bigint; REAL and LREAL number; strings
  * string; raw bytes Buffer; arrays Array; structures plain objects in member order. Writes take the same, any
- * whole number for an integer type, and Uint8Array for bytes.
+ * whole number for an integer type, Uint8Array for bytes, and a Date (as its UTC time in ISO form). A write's result
+ * echoes the value in the form given: a number written comes back a number, even for a 64-bit tag.
  */
 export type TagValue = null | boolean | number | bigint | string | Buffer | Uint8Array | TagValue[] | { [member: string]: TagValue }
 /** The failure of one tag (the core's TagError shape). */

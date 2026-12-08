@@ -34,6 +34,8 @@ void run_s7_tests() {
         CHECK(arr.size() == 2 && arr[1].as_int() == 2);
         CHECK(plc.write_tag("DB1.DBB140:STRING[8]", "hey"));
         CHECK(plc.read_tag("DB1.DBB140:STRING[8]").value.as_string() == "hey");
+        CHECK(plc.write_tag("DB1.DBB150:CHAR", 'q'));
+        CHECK(plc.read_tag("DB1.DBB150:CHAR").value.as_string() == "q");
         auto cpu = plc.plc_info();
         CHECK(cpu["order_number"].as_string() == "6ES7 000-0SIM0-0AB0");
         CHECK(cpu["firmware"].as_string() == "V3.2.6");

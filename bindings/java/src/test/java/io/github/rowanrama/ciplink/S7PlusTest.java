@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.math.BigInteger;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -54,6 +55,10 @@ class S7PlusTest {
             assertEquals(ErrorKind.BAD_VALUE, w.get(1).error().kind());
             assertEquals(42L, plc.read("Line1.Count").longValue());
             assertEquals(42L, sim.command("{\"cmd\": \"value\", \"path\": \"Line1.Count\"}"));
+            // an integer too big for 64 bits is refused with the integer in the message, not "1e+20"
+            Tag big = plc.write("Line1.Count", new BigInteger("99999999999999999999"));
+            assertEquals(ErrorKind.BAD_VALUE, big.error().kind());
+            assertTrue(big.error().message().contains("99999999999999999999"), big.error().message());
         }
     }
 
@@ -115,6 +120,10 @@ class S7PlusTest {
         }
         assertThrows(RequestException.class,
             () -> new S7PlusDriver(sim.address, new S7PlusOptions().tlsFingerprint("zz")));
+        // a misspelt key is refused, naming it, instead of opening without the pin
+        InvalidArgumentException e = assertThrows(InvalidArgumentException.class,
+            () -> new S7PlusDriver(sim.address, new S7PlusOptions().option("tls_fingerprnt", fingerprint)));
+        assertTrue(e.getMessage().contains("unknown option \"tls_fingerprnt\""), e.getMessage());
     }
 
     @Test

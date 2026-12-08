@@ -101,6 +101,94 @@ impl Kind {
 
 // ------------------------------------------------------------------------------------------------ options
 
+/// The keys of each kind's options object (as the core's JSON shape: snake_case).
+const SESSION_KEYS: &[&str] = &[
+    "reconnect",
+    "reconnect_min",
+    "reconnect_max",
+    "keep_alive",
+    "max_queue",
+    "request_deadline",
+    "hex_dump",
+];
+const CIP_KEYS: &[&str] = &["socket_timeout", "connection_size"];
+const LOGIX_KEYS: &[&str] = &[
+    "init_tags",
+    "init_program_tags",
+    "tag_namespace_filter",
+    "lazy_tags",
+    "tag_cache_file",
+];
+const MODBUS_KEYS: &[&str] = &[
+    "map_file",
+    "map_csv",
+    "socket_timeout",
+    "max_registers",
+    "max_bits",
+    "max_gap",
+    "word_order",
+    "write_multiple",
+    "keep_alive_address",
+];
+const S7PLUS_KEYS: &[&str] = &["socket_timeout", "init_tags", "tls_fingerprint"];
+const S7_KEYS: &[&str] = &[
+    "socket_timeout",
+    "rack",
+    "slot",
+    "connection_type",
+    "local_tsap",
+    "remote_tsap",
+    "pdu_size",
+    "max_items",
+];
+const OPCUA_KEYS: &[&str] = &[
+    "security_policy",
+    "security_mode",
+    "username",
+    "password",
+    "certificate_path",
+    "private_key_path",
+    "pki_dir",
+    "trust_server_certs",
+    "timeout",
+];
+
+/// A snake_case key as the JavaScript caller wrote it (the package turns `tlsFingerprint` into `tls_fingerprint`).
+fn camel(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut upper = false;
+    for c in key.chars() {
+        match c {
+            '_' => upper = true,
+            c if upper => {
+                out.extend(c.to_uppercase());
+                upper = false;
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Refuses a key of `o` that is in none of `known`: serde ignores unknown keys, so a misspelt option (a certificate
+/// pin, say) would otherwise be dropped without a word. The message names the key and the ones the kind takes.
+fn check_keys(o: &Map<String, Json>, driver: &str, known: &[&[&str]]) -> Result<()> {
+    match o
+        .keys()
+        .find(|k| !known.iter().any(|list| list.contains(&k.as_str())))
+    {
+        None => Ok(()),
+        Some(key) => {
+            let all: Vec<String> = known.concat().into_iter().map(camel).collect();
+            Err(invalid(format!(
+                "unknown option {} (the {driver} options are {})",
+                camel(key),
+                all.join(", ")
+            )))
+        }
+    }
+}
+
 fn parse<T: DeserializeOwned>(o: &Map<String, Json>) -> Result<T> {
     serde_json::from_value(Json::Object(o.clone())).map_err(|e| invalid(format!("options: {e}")))
 }
@@ -120,7 +208,12 @@ fn overlay<T: Serialize + DeserializeOwned>(base: &T, o: &Map<String, Json>) -> 
 }
 
 fn session(o: &Map<String, Json>, base: &SessionOptions) -> Result<SessionOptions> {
-    overlay(base, o)
+    let s: SessionOptions = overlay(base, o)?;
+    // 0 would refuse every request, open() included
+    if s.max_queue == Some(0) {
+        return Err(invalid("option maxQueue must be 1 or more, or null"));
+    }
+    Ok(s)
 }
 
 fn modbus_options(o: &Map<String, Json>) -> Result<ModbusOptions> {
@@ -146,6 +239,17 @@ fn modbus_options(o: &Map<String, Json>) -> Result<ModbusOptions> {
 
 fn make(kind: &str, path: &str, o: &Map<String, Json>) -> Result<Kind> {
     let defaults = SessionOptions::default();
+    let known: (&str, &[&[&str]]) = match kind {
+        "logix" => ("Logix", &[CIP_KEYS, LOGIX_KEYS, SESSION_KEYS]),
+        "slc" => ("SLC", &[CIP_KEYS, SESSION_KEYS]),
+        "cip" => ("CIP", &[CIP_KEYS]),
+        "modbus" => ("Modbus", &[MODBUS_KEYS, SESSION_KEYS]),
+        "s7plus" => ("S7comm-plus", &[S7PLUS_KEYS, SESSION_KEYS]),
+        "s7" => ("S7", &[S7_KEYS, SESSION_KEYS]),
+        "opcua" => ("OPC UA", &[OPCUA_KEYS, SESSION_KEYS]),
+        other => return Err(invalid(format!("unknown driver kind {other:?}"))),
+    };
+    check_keys(o, known.0, known.1)?;
     let made = match kind {
         "logix" => Kind::Logix(Box::new(
             LogixDriver::with_session(
@@ -188,10 +292,15 @@ fn make(kind: &str, path: &str, o: &Map<String, Json>) -> Result<Kind> {
             )
             .map_err(core_err)?,
         )),
-        "s7" => Kind::S7(Box::new(
-            S7Driver::with_session(path, parse::<S7Options>(o)?, session(o, &defaults)?)
-                .map_err(core_err)?,
-        )),
+        "s7" => {
+            let options = parse::<S7Options>(o)?;
+            if options.pdu_size < 64 {
+                return Err(invalid("option pduSize must be 64 to 65535"));
+            }
+            Kind::S7(Box::new(
+                S7Driver::with_session(path, options, session(o, &defaults)?).map_err(core_err)?,
+            ))
+        }
         "opcua" => Kind::OpcUa(Box::new(
             OpcUaDriver::with_session(path, parse::<OpcUaOptions>(o)?, session(o, &defaults)?)
                 .map_err(core_err)?,
@@ -436,6 +545,7 @@ impl NativeDriver {
             .iter()
             .map(|v| crate::value::has_unsafe_integer(&v.0))
             .collect();
+        let from_numbers: Vec<bool> = values.iter().map(|v| !v.1).collect();
         let items: Vec<(&str, Value)> = tags
             .iter()
             .map(String::as_str)
@@ -448,6 +558,7 @@ impl NativeDriver {
         env.spawn_future(async move {
             let mut results = handle.await.map_err(core_err)?;
             crate::value::hint_bigint(&mut results, &unsafe_input);
+            crate::value::echo_numbers(&mut results, &from_numbers);
             Ok(crate::value::tags(results))
         })
     }

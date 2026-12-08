@@ -98,7 +98,7 @@ public class DriverOptions
 
     /// <summary>
     /// Most requests that may wait in the driver's queue: one more fails at once with a <see cref="CiplinkStatus.Comm"/>
-    /// error "request queue full: N requests waiting". Null (the default) has no limit.
+    /// error "request queue full: N requests waiting". 1 or more; null (the default) has no limit.
     /// </summary>
     public int? MaxQueue { get; init; }
 

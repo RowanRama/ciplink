@@ -147,6 +147,9 @@ int main(int argc, char** argv) {
         CHECK(ciplink::parse_json("\"\\u00e9\\ud83d\\ude00\"").as_string() == "\xc3\xa9\xf0\x9f\x98\x80");
         CHECK(ciplink::parse_json("2.0").is<double>());
         CHECK(ciplink::parse_json("2").is<int64_t>());
+        // a char is a one-character string; the 8-bit integer types stay integers
+        CHECK(ciplink::to_json(Value('q')) == "\"q\"");
+        CHECK(ciplink::to_json(Value(int8_t(-3))) == "-3" && ciplink::to_json(Value(uint8_t(200))) == "200");
     });
 
     run("read_atomic", [] {
@@ -736,14 +739,11 @@ int main(int argc, char** argv) {
     });
 
     run("queue_limit_option", [] {
-        ciplink::Logix plc(logix_path, "{\"max_queue\": 0, \"request_deadline\": 5}");
-        try {
-            plc.read_async({"dint1"}).get();
-            CHECK(false);
-        } catch (const ciplink::Error& err) {
-            CHECK(err.status() == CIPLINK_STATUS_COMM);
-            CHECK(std::string(err.what()) == "request queue full: 0 requests waiting");
-        }
+        ciplink::Logix plc(logix_path, "{\"max_queue\": 1, \"request_deadline\": 5}");
+        plc.open();
+        CHECK(plc.read_async({"dint1"}).get().at(0));
+        // 0 would refuse every request, open() included
+        expect_error(CIPLINK_STATUS_INVALID_ARGUMENT, [] { ciplink::Logix bad(logix_path, "{\"max_queue\": 0}"); });
         expect_error(CIPLINK_STATUS_INVALID_ARGUMENT, [] { ciplink::Logix bad(logix_path, "{\"request_deadline\": 0}"); });
     });
 

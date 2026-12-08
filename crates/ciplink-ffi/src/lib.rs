@@ -63,7 +63,7 @@ use ciplink_core::s7::S7Driver;
 use ciplink_core::s7plus::S7PlusDriver;
 use ciplink_core::slc::driver::SlcDriver;
 use ciplink_core::transport::tcp_connector;
-use ciplink_core::{CommKind, Error, Value};
+use ciplink_core::{CommKind, Error, ErrorKind, Value};
 use serde_json::{Map, Value as Json};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -353,6 +353,40 @@ fn parse_hex(hex: &str) -> FfiResult<Vec<u8>> {
 
 // ------------------------------------------------------------------------------------------------ options
 
+/// The session option keys every session driver takes (see [`session::session_options`]).
+pub(crate) const SESSION_KEYS: &[&str] = &[
+    "reconnect",
+    "reconnect_min",
+    "reconnect_max",
+    "keep_alive",
+    "max_queue",
+    "request_deadline",
+    "hex_dump",
+];
+const CIP_KEYS: &[&str] = &["socket_timeout", "connection_size"];
+const LOGIX_KEYS: &[&str] = &[
+    "init_tags",
+    "init_program_tags",
+    "tag_namespace_filter",
+    "lazy_tags",
+    "tag_cache_file",
+];
+
+/// Refuses a key of `o` that is in none of `known`: a misspelt option, such as a certificate pin, would otherwise
+/// be ignored without a word. `driver` names the driver in the message, which lists the keys it takes.
+pub(crate) fn check_keys(o: &Map<String, Json>, driver: &str, known: &[&[&str]]) -> FfiResult<()> {
+    match o
+        .keys()
+        .find(|k| !known.iter().any(|list| list.contains(&k.as_str())))
+    {
+        None => Ok(()),
+        Some(key) => Err(FfiError::Invalid(format!(
+            "unknown option {key:?} (the {driver} options are {})",
+            known.concat().join(", ")
+        ))),
+    }
+}
+
 fn get_bool(o: &Map<String, Json>, key: &str, default: bool) -> FfiResult<bool> {
     match o.get(key) {
         None => Ok(default),
@@ -451,15 +485,17 @@ fn create(
 /// Creates a Logix driver (ControlLogix, CompactLogix, Micro800) for `path` (`ip`, `ip/slot` or a
 /// CIP route, `ip:port` for a non-standard port). Not connected until [`ciplink_open`].
 ///
-/// `options_json` may be NULL or `{}`; keys (all optional): `socket_timeout` (seconds, null to block forever,
-/// default 5), `connection_size` (default 4000), `init_tags` (true), `init_program_tags` (true),
-/// `tag_namespace_filter` (""), `lazy_tags` (false), `tag_cache_file` (null), `reconnect` (reconnect in the
-/// background after an open link is lost, true), `reconnect_min` (seconds before the first attempt, doubled after
-/// each failed one, 0.1), `reconnect_max` (longest wait between attempts, 10), `keep_alive` (seconds without
-/// traffic before a keep-alive request, null for never, 30), `max_queue` (most requests waiting in the queue: one
-/// more fails at once with a Comm error, null for no limit, the default), `request_deadline` (seconds a request may
-/// wait in the queue: one taken later fails with a Comm error without being sent, null for no limit, the default),
-/// `hex_dump` (log every request and reply frame as hex at debug level through the Rust `log` facade, false).
+/// `options_json` may be NULL or `{}`; keys (all optional): `socket_timeout` (seconds, null to block forever, default
+/// 5), `connection_size` (default 4000), `init_tags` (true), `init_program_tags` (true), `tag_namespace_filter` (""),
+/// `lazy_tags` (false), `tag_cache_file` (null), `reconnect` (reconnect in the background after an open link is lost,
+/// true), `reconnect_min` (seconds before the first attempt, doubled after each failed one, 0.1), `reconnect_max`
+/// (longest wait between attempts, 10), `keep_alive` (seconds without traffic before a keep-alive request, null for
+/// never, 30), `max_queue` (most requests waiting in the queue, 1 or more: one more fails at once with a Comm error,
+/// null for no limit, the default), `request_deadline` (seconds a request may wait in the queue: one taken later fails
+/// with a Comm error without being sent, null for no limit, the default), `hex_dump` (log every request and reply frame
+/// as hex at debug level through the Rust `log` facade, false). A key the driver does not take is a
+/// [`CiplinkStatus::InvalidArgument`] error naming it, here and in every `ciplink_*_new`, so a misspelt option is never
+/// ignored.
 ///
 /// # Safety
 /// `path` and `options_json` are NULL or NUL-terminated strings; `out` is NULL or writable.
@@ -470,6 +506,7 @@ pub unsafe extern "C" fn ciplink_logix_new(
     out: *mut *mut CiplinkDriver,
 ) -> CiplinkStatus {
     create(path, options_json, out, |path, o| {
+        check_keys(o, "Logix", &[CIP_KEYS, LOGIX_KEYS, SESSION_KEYS])?;
         Ok(Driver::Logix(Box::new(LogixDriver::with_session(
             path,
             logix_options(o)?,
@@ -492,6 +529,7 @@ pub unsafe extern "C" fn ciplink_slc_new(
     out: *mut *mut CiplinkDriver,
 ) -> CiplinkStatus {
     create(path, options_json, out, |path, o| {
+        check_keys(o, "SLC", &[CIP_KEYS, SESSION_KEYS])?;
         let opts = cip_options(o, SlcDriver::default_options())?;
         let session = session::session_options(o)?;
         Ok(Driver::Slc(SlcDriver::with_session(
@@ -504,7 +542,7 @@ pub unsafe extern "C" fn ciplink_slc_new(
 }
 
 /// Creates a plain CIP driver (generic messages only). Options: `socket_timeout` (default 5),
-/// `connection_size` (4000).
+/// `connection_size` (4000); the session keys of [`ciplink_logix_new`] are accepted and have no effect.
 ///
 /// # Safety
 /// As [`ciplink_logix_new`].
@@ -515,6 +553,8 @@ pub unsafe extern "C" fn ciplink_cip_new(
     out: *mut *mut CiplinkDriver,
 ) -> CiplinkStatus {
     create(path, options_json, out, |path, o| {
+        // the session keys too: the .NET and Java option classes share them, and this driver ignores them
+        check_keys(o, "CIP", &[CIP_KEYS, SESSION_KEYS])?;
         let opts = cip_options(o, CipOptions::default())?;
         Ok(Driver::Cip(CipDriver::new(path, opts)?))
     })
@@ -780,16 +820,35 @@ pub unsafe extern "C" fn ciplink_write(
 ) -> CiplinkStatus {
     with_handle(handle, |h| {
         check_out(out_json)?;
-        let (names, values) = write_items(items_json)?;
+        let (names, values, big) = write_items(items_json)?;
         let pairs: Vec<(&str, Value)> = names.iter().map(String::as_str).zip(values).collect();
-        let results = h.driver.session("write")?.write(&pairs)?;
+        let mut results = h.driver.session("write")?.write(&pairs)?;
+        show_big_integers(&mut results, &big);
         put_string(out_json, to_json(&results))
     })
 }
 
-/// The tags and values of an `items_json` argument: a JSON array of `[tag, value]` pairs.
-fn write_items(items_json: *const c_char) -> FfiResult<(Vec<String>, Vec<Value>)> {
-    let items = match parse_json(arg_str(items_json, "items")?, "items")? {
+/// Per write item, an integer too big for 64 bits as `(the float it was parsed to, as an error message shows it, the
+/// integer as written)`: JSON parsing makes it a float, so its `BadValue` message would show `1e+20` for
+/// `99999999999999999999`.
+type BigIntegers = Vec<Option<(String, String)>>;
+
+/// The integers of `big` back in the messages of their `BadValue` results.
+fn show_big_integers(results: &mut [TagResult], big: &BigIntegers) {
+    for (r, b) in results.iter_mut().zip(big) {
+        if let (Some(e), Some((float, digits))) = (r.error.as_mut(), b)
+            && e.kind == ErrorKind::BadValue
+        {
+            e.message = e.message.replacen(float.as_str(), digits, 1);
+        }
+    }
+}
+
+/// The tags and values of an `items_json` argument (a JSON array of `[tag, value]` pairs), and their
+/// [`BigIntegers`].
+fn write_items(items_json: *const c_char) -> FfiResult<(Vec<String>, Vec<Value>, BigIntegers)> {
+    let text = arg_str(items_json, "items")?;
+    let items = match parse_json(text, "items")? {
         Json::Array(items) => items,
         _ => {
             return Err(FfiError::Invalid(
@@ -808,7 +867,28 @@ fn write_items(items_json: *const c_char) -> FfiResult<(Vec<String>, Vec<Value>)
             _ => return Err(FfiError::Invalid("each item must be [tag, value]".into())),
         }
     }
-    Ok((names, values))
+    let mut big = vec![None; values.len()];
+    if values
+        .iter()
+        .any(|v| matches!(v, Value::LReal(f) if f.fract() == 0.0 && f.abs() >= 9.2e18))
+    {
+        // the text of each value, to find the integers parsed as floats (the shape was checked above)
+        let raw: Vec<(String, &serde_json::value::RawValue)> =
+            serde_json::from_str(text).map_err(|e| FfiError::Invalid(e.to_string()))?;
+        for ((b, (_, raw)), value) in big.iter_mut().zip(&raw).zip(&values) {
+            let digits = raw.get().trim();
+            let integer = !digits.is_empty()
+                && digits
+                    .strip_prefix('-')
+                    .unwrap_or(digits)
+                    .bytes()
+                    .all(|c| c.is_ascii_digit());
+            if integer && matches!(value, Value::LReal(_)) {
+                *b = Some((value.py_repr(), digits.to_owned()));
+            }
+        }
+    }
+    Ok((names, values, big))
 }
 
 // ------------------------------------------------------------------------------------------------ tags and info

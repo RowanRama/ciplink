@@ -18,7 +18,7 @@ ciplink-server = { path = "../ciplink-server" }
 log = "0.4"
 serde = "1"
 indexmap = "2"
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 
 [dev-dependencies]
 ciplink-sim = { path = "../ciplink-sim" }

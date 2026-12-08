@@ -15,8 +15,8 @@
     <PackageId>Ciplink</PackageId>
     <Version>0.3.7</Version>
     <Authors>Rowan Rama</Authors>
-    <Description>.NET binding for ciplink, an EtherNet/IP (CIP) driver for Allen-Bradley ControlLogix, CompactLogix, Micro800 and SLC/MicroLogix PLCs.</Description>
-    <PackageTags>ethernetip;cip;plc;logix;allen-bradley</PackageTags>
+    <Description>.NET binding for ciplink, a PLC driver for Allen-Bradley ControlLogix, CompactLogix, Micro800 and SLC/MicroLogix (EtherNet/IP), Siemens S7-1500, S7-1200, S7-300 and S7-400 (S7comm-plus and classic S7), Modbus TCP/RTU and OPC UA.</Description>
+    <PackageTags>ethernetip;cip;plc;logix;allen-bradley;siemens;s7;s7comm;s7-1500;s7-1200;modbus;opc-ua</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageProjectUrl>https://rowanrama.github.io/ciplink/</PackageProjectUrl>

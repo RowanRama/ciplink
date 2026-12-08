@@ -114,6 +114,8 @@ struct Value {
     Value(unsigned long long i) : v(unsigned_(i)) {}
     Value(double d) : v(d) {}
     Value(float d) : v(double(d)) {}
+    /// A char is a one-character string (for a CHAR tag), not its code; int8_t / uint8_t stay integers.
+    Value(char c) : v(std::string(1, c)) {}
     Value(const char* s) : v(std::string(s)) {}
     Value(std::string s) : v(std::move(s)) {}
     Value(Bytes b) : v(std::move(b)) {}
@@ -1282,10 +1284,10 @@ public:
     }
 };
 
-/// A Siemens S7-1500 / S7-1200 driver over S7comm-plus with TLS (secure PG/HMI communication, firmware 2.9 and
-/// later). Tag names are TIA style ("Line1.Conveyor.Speed", "Line1.Items[3]", PLC tags by their bare name). The
-/// CIP calls inherited from Driver (generic_message, get_identity, connection_size, ...) throw ciplink::Error
-/// (Unsupported).
+/// A Siemens S7-1500 / S7-1200 driver over S7comm-plus with TLS (secure PG/HMI communication, S7-1500 firmware 2.9 and
+/// later, S7-1200 4.5 and later). Tag names are TIA style ("Line1.Conveyor.Speed", "Line1.Items[3]", PLC tags by their
+/// bare name). The CIP calls inherited from Driver (generic_message, get_identity, connection_size, ...) throw
+/// ciplink::Error (Unsupported).
 class S7Plus : public Driver {
 public:
     /// `path` like "192.168.0.10" or "192.168.0.10:102"; `options_json` see ciplink_s7plus_new, e.g.

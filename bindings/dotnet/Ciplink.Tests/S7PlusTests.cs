@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Numerics;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -122,6 +123,20 @@ public sealed class S7PlusTests
         Assert.Equal("bad_value", w[1].ErrorKind);
         Assert.Equal(42L, Convert.ToInt64(plc.Read("Line1.Count").Value));
         Assert.Equal(42L, (long)_sim.Command("{\"cmd\": \"value\", \"path\": \"Line1.Count\"}")!);
+
+
+        // dates and times write as the ISO text of the PLC's clock; a BigInteger is an integer; a TimeSpan (a time of
+        // day) is a per-tag error on a DINT, not an exception for the whole call
+        Assert.Null(plc.Write("Line1.Stamp", new DateTime(2031, 2, 3, 4, 5, 6, 7)).Error);
+        Assert.Equal("2031-02-03T04:05:06.007000000", plc.Read("Line1.Stamp").Value);
+        Assert.Null(plc.Write("Line1.Stamp", new DateTimeOffset(2032, 1, 2, 3, 4, 5, TimeSpan.FromHours(5))).Error);
+        Assert.Equal("2032-01-02T03:04:05.000000000", plc.Read("Line1.Stamp").Value);
+        w = plc.Write(("Line1.Count", new BigInteger(43)), ("Line1.Count", BigInteger.Pow(10, 20)), ("Line1.Count", TimeSpan.FromSeconds(5)));
+        Assert.Null(w[0].Error);
+        Assert.Equal("bad_value", w[1].ErrorKind);
+        Assert.Equal("bad_value", w[2].ErrorKind);
+        Assert.Equal(43L, Convert.ToInt64(plc.Read("Line1.Count").Value));
+        Assert.Null(plc.Write("Line1.Count", 42).Error);
     }
 
     [Fact]

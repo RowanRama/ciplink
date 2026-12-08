@@ -251,6 +251,11 @@ func TestS7PlusBrowseAndCPUInfo(t *testing.T) {
 	found := false
 	for _, s := range must(plc.TagList()) {
 		found = found || s["name"] == "Line1.Conveyor.Speed"
+		for k, v := range s {
+			if _, isFloat := v.(float64); isFloat {
+				t.Fatalf("%s %s is a float64, not an integer: %v", s["name"], k, v)
+			}
+		}
 	}
 	if !found {
 		t.Fatal("Line1.Conveyor.Speed not in the tag list")

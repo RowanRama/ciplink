@@ -11,12 +11,17 @@
 | STRING and custom strings | `str` | `String` | `string` | `std::string` | string |
 | array, BOOL array | `list` | `Array` | `object?[]` | `ciplink::Array` | array |
 | UDT, AOI, built-in structure | `dict` | `Struct` (an `IndexMap`, members in order) | `Dictionary<string, object?>` | `ciplink::Struct` | object, members in order |
-| BYTE, WORD, DWORD, LWORD | `list` of `bool`, least significant bit first | `Array` of `Bool` | `object?[]` of `bool` | `ciplink::Array` of `bool` | array of booleans |
+| BYTE, WORD, DWORD, LWORD (Logix) | `list` of `bool`, least significant bit first | `Array` of `Bool` | `object?[]` of `bool` | `ciplink::Array` of `bool` | array of booleans |
+| BYTE, WORD, DWORD, LWORD (Siemens S7) | `int`, unsigned | `USInt`, `UInt`, `UDInt`, `ULInt` | `long` (`ulong` above `long.MaxValue`) | `int64_t` (`uint64_t` above `INT64_MAX`) | number |
+| S7 DATE, TIME_OF_DAY, LTOD, DATE_AND_TIME, LDT, DTL | `str`, ISO 8601 (`"2026-11-18T16:34:46.100000000"`) | `String` | `string` | `std::string` | string |
 | raw bytes (generic message replies) | `bytes` | `Bytes` | `byte[]` | `ciplink::Bytes` | `{"$bytes": "<hex>"}` |
 
 Writes accept the same forms. Any number is accepted for a REAL and any integer for an integer type; the driver
 checks the range against the tag's type before sending. In C#, any `IEnumerable` works for an array and any
-`IDictionary` for a structure.
+`IDictionary` for a structure, a `BigInteger` is an integer, and `DateTime`, `DateTimeOffset` (its clock time, the
+offset dropped), `DateOnly`, `TimeOnly` and `TimeSpan` (a time of day) write as the ISO strings of the S7 date and
+time types. In C++ a `char` is a one-character string (a CHAR tag); `int8_t` and `uint8_t` stay integers. See
+[Siemens S7-1500 and S7-1200](s7plus.md#values) and [Siemens S7](s7.md) for the S7 types.
 
 ## Results
 

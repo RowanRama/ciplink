@@ -96,6 +96,9 @@ fn options_are_checked() {
     assert_eq!(st, CiplinkStatus::Request, "{msg}");
     let (st, _) = Handle::new(&server, r#"{"rack": "one"}"#).err().unwrap();
     assert_eq!(st, CiplinkStatus::InvalidArgument);
+    let (st, msg) = Handle::new(&server, r#"{"pdu_size": 0}"#).err().unwrap();
+    assert_eq!(st, CiplinkStatus::InvalidArgument);
+    assert!(msg.contains("pdu_size"), "{msg}");
     let h = Handle::new(&server, r#"{"socket_timeout": 2.5, "slot": 2}"#).unwrap();
     let mut t = 0.0;
     let mut pdu = 7u16;

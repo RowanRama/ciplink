@@ -544,11 +544,11 @@ class SessionTest {
     }
 
     @Test
-    void maxQueueFailsARequestBeyondItAtOnce() {
-        try (LogixDriver plc = new LogixDriver(sim.address, new LogixOptions().maxQueue(0))) {
-            CommException e = assertThrows(CommException.class, () -> plc.read("uint1"));
-            assertEquals("request queue full: 0 requests waiting", e.getMessage());
-        }
+    void maxQueueOfZeroIsRefused() {
+        // it would refuse every request, open() included
+        InvalidArgumentException e = assertThrows(InvalidArgumentException.class,
+            () -> new LogixDriver(sim.address, new LogixOptions().maxQueue(0)));
+        assertTrue(e.getMessage().contains("max_queue"), e.getMessage());
     }
 
     @Test

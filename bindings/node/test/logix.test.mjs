@@ -474,8 +474,18 @@ describe('session', () => {
   })
 
   test('maxQueue and requestDeadline fail requests unsent', async () => {
-    const full = new LogixDriver(logix.address, { maxQueue: 0 })
-    await assert.rejects(full.read('uint1'), (e) => e.kind === 'comm' && e.commKind === 'queue_full')
+    // 0 would refuse every request, open() included
+    assert.throws(() => new LogixDriver(logix.address, { maxQueue: 0 }), (e) => e.kind === 'invalid_argument')
+    const full = await openPlc({ maxQueue: 1 })
+    await withDelay(1000, async () => {
+      const before = await logix.command({ cmd: 'requests' })
+      const inFlight = full.read('uint1')
+      await waitFor(async () => (await logix.command({ cmd: 'requests' })) > before, 'the read to reach the simulator')
+      const queued = full.write('uint1', 1)
+      await assert.rejects(full.read('uint1'), (e) => e.kind === 'comm' && e.commKind === 'queue_full')
+      assert.ok((await inFlight).ok && (await queued).ok)
+    })
+    await full.close()
 
     const plc = await openPlc({ requestDeadline: 200 })
     await withDelay(1000, async () => {

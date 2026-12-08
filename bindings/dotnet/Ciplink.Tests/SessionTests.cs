@@ -412,12 +412,12 @@ public sealed class SessionTests
     }
 
     [Fact]
-    public void MaxQueue_fails_a_request_beyond_it_at_once()
+    public void MaxQueue_of_zero_is_refused()
     {
-        using var plc = new LogixDriver(_sim.LogixPath, new LogixOptions { MaxQueue = 0 });
-        var e = Assert.Throws<CiplinkException>(() => plc.Read("uint1"));
-        Assert.Equal(CiplinkStatus.Comm, e.Status);
-        Assert.Equal("request queue full: 0 requests waiting", e.Message);
+        // it would refuse every request, open() included
+        var e = Assert.Throws<CiplinkException>(() => new LogixDriver(_sim.LogixPath, new LogixOptions { MaxQueue = 0 }));
+        Assert.Equal(CiplinkStatus.InvalidArgument, e.Status);
+        Assert.Contains("max_queue", e.Message);
     }
 
     [Fact]

@@ -73,7 +73,8 @@ module.exports = function (RED) {
 
     try {
       const options = config.options ? JSON.parse(config.options) : {}
-      if (node.credentials?.username) {
+      // OPC UA only: a username left over from another driver kind would be an unknown option there
+      if (config.driver === 'opcua' && node.credentials?.username) {
         options.username = node.credentials.username
         options.password = node.credentials.password ?? ''
       }

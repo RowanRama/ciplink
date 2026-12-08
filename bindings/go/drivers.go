@@ -131,8 +131,9 @@ func (d *S7Driver) PDUSize() (int, error) {
 	return int(size), err
 }
 
-// S7PlusDriver is an S7comm-plus driver for an S7-1500 / S7-1200 with secure PG/HMI communication (TLS, firmware
-// 2.9 and later). Tags are TIA names: "Line1.Conveyor.Speed", "Line1.Items[3]", PLC tags by their bare name.
+// S7PlusDriver is an S7comm-plus driver for an S7-1500 / S7-1200 with secure PG/HMI communication (TLS, S7-1500
+// firmware 2.9 and later, S7-1200 4.5 and later). Tags are TIA names: "Line1.Conveyor.Speed", "Line1.Items[3]", PLC
+// tags by their bare name.
 type S7PlusDriver struct {
 	*Driver
 }
@@ -159,18 +160,27 @@ func (d *S7PlusDriver) DataTypes() (Object, error) {
 	return jsonCall[Object](d.Driver, func(h *C.CiplinkDriver, out **C.char) C.enum_CiplinkStatus { return C.ciplink_data_types(h, out) })
 }
 
-// TagList is the flat symbol list: every readable leaf, with "name", "type" and more.
+// TagList is the flat symbol list: every readable leaf, with "name", "type" and more. Its numbers are int64 (an
+// offset, a 32-bit CRC), not float64.
 func (d *S7PlusDriver) TagList() ([]Object, error) {
-	return jsonCall[[]Object](d.Driver, func(h *C.CiplinkDriver, out **C.char) C.enum_CiplinkStatus {
+	text, err := d.callJSON(func(h *C.CiplinkDriver, out **C.char) C.enum_CiplinkStatus {
 		return C.ciplink_tag_list(h, nil, false, nil, out)
 	})
+	if err != nil {
+		return nil, err
+	}
+	return parseIntegers[[]Object](text)
 }
 
-// TagInfo is the definition of a tag or member; an unknown name is a StatusRequest error.
+// TagInfo is the definition of a tag or member, numbers as in TagList; an unknown name is a StatusRequest error.
 func (d *S7PlusDriver) TagInfo(name string) (Object, error) {
 	n := cString(name)
 	defer free(n)
-	return jsonCall[Object](d.Driver, func(h *C.CiplinkDriver, out **C.char) C.enum_CiplinkStatus { return C.ciplink_tag_info(h, n, out) })
+	text, err := d.callJSON(func(h *C.CiplinkDriver, out **C.char) C.enum_CiplinkStatus { return C.ciplink_tag_info(h, n, out) })
+	if err != nil {
+		return nil, err
+	}
+	return parseIntegers[Object](text)
 }
 
 // PLCName reads the CPU's name.

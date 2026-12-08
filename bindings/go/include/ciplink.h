@@ -159,15 +159,17 @@ extern "C" {
 // Creates a Logix driver (ControlLogix, CompactLogix, Micro800) for `path` (`ip`, `ip/slot` or a
 // CIP route, `ip:port` for a non-standard port). Not connected until [`ciplink_open`].
 //
-// `options_json` may be NULL or `{}`; keys (all optional): `socket_timeout` (seconds, null to block forever,
-// default 5), `connection_size` (default 4000), `init_tags` (true), `init_program_tags` (true),
-// `tag_namespace_filter` (""), `lazy_tags` (false), `tag_cache_file` (null), `reconnect` (reconnect in the
-// background after an open link is lost, true), `reconnect_min` (seconds before the first attempt, doubled after
-// each failed one, 0.1), `reconnect_max` (longest wait between attempts, 10), `keep_alive` (seconds without
-// traffic before a keep-alive request, null for never, 30), `max_queue` (most requests waiting in the queue: one
-// more fails at once with a Comm error, null for no limit, the default), `request_deadline` (seconds a request may
-// wait in the queue: one taken later fails with a Comm error without being sent, null for no limit, the default),
-// `hex_dump` (log every request and reply frame as hex at debug level through the Rust `log` facade, false).
+// `options_json` may be NULL or `{}`; keys (all optional): `socket_timeout` (seconds, null to block forever, default
+// 5), `connection_size` (default 4000), `init_tags` (true), `init_program_tags` (true), `tag_namespace_filter` (""),
+// `lazy_tags` (false), `tag_cache_file` (null), `reconnect` (reconnect in the background after an open link is lost,
+// true), `reconnect_min` (seconds before the first attempt, doubled after each failed one, 0.1), `reconnect_max`
+// (longest wait between attempts, 10), `keep_alive` (seconds without traffic before a keep-alive request, null for
+// never, 30), `max_queue` (most requests waiting in the queue, 1 or more: one more fails at once with a Comm error,
+// null for no limit, the default), `request_deadline` (seconds a request may wait in the queue: one taken later fails
+// with a Comm error without being sent, null for no limit, the default), `hex_dump` (log every request and reply frame
+// as hex at debug level through the Rust `log` facade, false). A key the driver does not take is a
+// [`CiplinkStatus::InvalidArgument`] error naming it, here and in every `ciplink_*_new`, so a misspelt option is never
+// ignored.
 //
 // # Safety
 // `path` and `options_json` are NULL or NUL-terminated strings; `out` is NULL or writable.
@@ -186,7 +188,7 @@ enum CiplinkStatus ciplink_slc_new(const char *path,
                                    struct CiplinkDriver **out);
 
 // Creates a plain CIP driver (generic messages only). Options: `socket_timeout` (default 5),
-// `connection_size` (4000).
+// `connection_size` (4000); the session keys of [`ciplink_logix_new`] are accepted and have no effect.
 //
 // # Safety
 // As [`ciplink_logix_new`].
@@ -844,7 +846,7 @@ enum CiplinkStatus ciplink_opcua_browse(const struct CiplinkDriver *handle,
 // `options_json` may be NULL or `{}`; keys (all optional): `socket_timeout` (seconds, default 5), `rack` (0),
 // `slot` (1; 2 on an S7-300), `connection_type` (1 PG, 2 OP, 3 S7 basic; default 1), `local_tsap` (0x0100 =
 // 256), `remote_tsap` (instead of the one made of connection type, rack and slot; default null), `pdu_size`
-// (asked for in setup communication, default 960), `max_items` (most items per request, default 20), and
+// (asked for in setup communication, 64 to 65535, default 960), `max_items` (most items per request, default 20), and
 // `reconnect`, `reconnect_min`, `reconnect_max`, `keep_alive` (default 30), `max_queue`, `request_deadline`,
 // `hex_dump` as [`ciplink_logix_new`].
 //
@@ -866,9 +868,9 @@ enum CiplinkStatus ciplink_s7_new(const char *path,
 // `handle` is NULL or a live handle; `out_size` is writable.
 enum CiplinkStatus ciplink_s7_pdu_size(const struct CiplinkDriver *handle, uint16_t *out_size);
 
-// Creates an S7comm-plus driver for a Siemens S7-1500 / S7-1200 CPU with secure PG/HMI communication (TLS,
-// firmware 2.9 and later) at `path` (`host` or `host:port`, default port 102). Not connected until
-// [`ciplink_open`]; a refused COTP connection is a [`CiplinkStatus::Comm`] error there.
+// Creates an S7comm-plus driver for a Siemens S7-1500 / S7-1200 CPU with secure PG/HMI communication (TLS, S7-1500
+// firmware 2.9 and later, S7-1200 4.5 and later) at `path` (`host` or `host:port`, default port 102). Not connected
+// until [`ciplink_open`]; a refused COTP connection is a [`CiplinkStatus::Comm`] error there.
 //
 // `options_json` may be NULL or `{}`; keys (all optional): `socket_timeout` (seconds, null to block forever,
 // default 10), `init_tags` (browse on open, true), `tls_fingerprint` (SHA-256 of the PLC certificate to require,

@@ -111,6 +111,9 @@ describe('ciplink nodes', function () {
     await waitFor(() => out.length === 1, 'the write')
     assert.equal(out[0].payload, 1234)
     assert.equal(out[0].errors, undefined)
+    // the result echoes the number as a number, not a bigint, so the message still goes through JSON
+    assert.equal(out[0].results[0].value, 1234)
+    assert.equal(JSON.parse(JSON.stringify(out[0])).results[0].value, 1234)
     assert.equal(await logix.command({ cmd: 'value', path: 'dint1' }), 1234)
 
     helper.getNode('w2').receive({ topic: 'real1', payload: 0.5 })
@@ -288,5 +291,37 @@ describe('every driver', function () {
     ])
     assert.equal(helper.getNode('plc').state, 'error')
     assert.equal(helper.getNode('plc').driver, null)
+  })
+
+  it('a misspelt option is an error on the node, not ignored', async function () {
+    await helper.load(ciplinkNodes, [
+      {
+        id: 'plc',
+        type: 'ciplink-plc',
+        driver: 's7plus',
+        address: sims.s7plus.address,
+        options: '{"tlsFingerprnt": "ab:cd"}',
+      },
+      { id: 'r', type: 'ciplink read', plc: 'plc', tags: 'Line1.Count', wires: [] },
+    ])
+    assert.equal(helper.getNode('plc').state, 'error')
+    assert.equal(helper.getNode('plc').driver, null)
+    const logged = helper.log().args.map(([m]) => String(m.msg))
+    assert.ok(
+      logged.some((m) => m.includes('unknown option tlsFingerprnt')),
+      logged.join('\n'),
+    )
+  })
+
+  it('a username is only an OPC UA option', async function () {
+    await helper.load(
+      ciplinkNodes,
+      [
+        plcNode(sims.s7.address, {}, 's7'),
+        { id: 'r', type: 'ciplink read', plc: 'plc', tags: 'MW20', wires: [] },
+      ],
+      { plc: { username: 'left over', password: 'x' } },
+    )
+    await connected()
   })
 })

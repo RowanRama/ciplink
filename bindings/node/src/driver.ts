@@ -5,6 +5,12 @@ import native, { type CancelToken, type Changes as NativeChanges, type NativeDri
 export type { Tag, TagError, TagValue } from './native'
 
 /**
+ * A value to write: a {@link TagValue}, or a `Date`, which writes as its UTC time in the ISO form the S7 drivers take
+ * for their date and time types (`toISOString()` without the `Z`).
+ */
+export type WriteValue = TagValue | Date
+
+/**
  * Options every driver on a session takes. Durations are milliseconds; `null` turns a timeout off.
  */
 export interface SessionOptions {
@@ -19,7 +25,10 @@ export interface SessionOptions {
   reconnectMax?: number
   /** Send a small keep-alive request after this long without traffic; null never sends one. Default 30000. */
   keepAlive?: number | null
-  /** Most requests that may wait in the queue: one more fails at once (comm kind `queue_full`). Default no limit. */
+  /**
+   * Most requests that may wait in the queue, 1 or more: one more fails at once (comm kind `queue_full`). Default no
+   * limit.
+   */
   maxQueue?: number | null
   /** Longest a request may wait in the queue: one taken later fails unsent (comm kind `deadline`). Default no limit. */
   requestDeadline?: number | null
@@ -281,12 +290,12 @@ export abstract class Driver extends EventEmitter {
   }
 
   /** Writes one tag; the result's value is the value written. Writes are never sent twice. */
-  write(tag: string, value: TagValue, options?: CallOptions): Promise<Tag>
+  write(tag: string, value: WriteValue, options?: CallOptions): Promise<Tag>
   /** Writes several tags, in order: `[[tag, value], ...]` or `{tag: value, ...}`; one result per tag. */
-  write(items: Array<[string, TagValue]> | Record<string, TagValue>, options?: CallOptions): Promise<Tag[]>
+  write(items: Array<[string, WriteValue]> | Record<string, WriteValue>, options?: CallOptions): Promise<Tag[]>
   write(
-    tagOrItems: string | Array<[string, TagValue]> | Record<string, TagValue>,
-    valueOrOptions?: TagValue | CallOptions,
+    tagOrItems: string | Array<[string, WriteValue]> | Record<string, WriteValue>,
+    valueOrOptions?: WriteValue | CallOptions,
     maybeOptions?: CallOptions,
   ): Promise<Tag | Tag[]> {
     if (typeof tagOrItems === 'string') {
@@ -300,7 +309,7 @@ export abstract class Driver extends EventEmitter {
     return withSignal(options?.signal, (token) =>
       this.native.write(
         items.map((i) => i[0]),
-        items.map((i) => i[1]),
+        items.map((i) => i[1] as TagValue),
         token,
       ),
     )

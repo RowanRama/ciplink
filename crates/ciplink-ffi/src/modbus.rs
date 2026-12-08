@@ -5,6 +5,18 @@
 use super::*;
 use ciplink_core::modbus::{ModbusOptions, TagMap, WordOrder, modbus_connector};
 
+pub(crate) const MODBUS_KEYS: &[&str] = &[
+    "map_file",
+    "map_csv",
+    "socket_timeout",
+    "max_registers",
+    "max_bits",
+    "max_gap",
+    "word_order",
+    "write_multiple",
+    "keep_alive_address",
+];
+
 fn get_u16(o: &Map<String, Json>, key: &str, default: u16) -> FfiResult<u16> {
     match o.get(key) {
         None => Ok(default),
@@ -107,6 +119,7 @@ pub unsafe extern "C" fn ciplink_modbus_new(
     out: *mut *mut CiplinkDriver,
 ) -> CiplinkStatus {
     create(path, options_json, out, |path, o| {
+        check_keys(o, "Modbus", &[MODBUS_KEYS, SESSION_KEYS])?;
         let session = session::session_options_with(o, ModbusDriver::default_session(path)?)?;
         Ok(Driver::Modbus(Box::new(ModbusDriver::with_session(
             path,

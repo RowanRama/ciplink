@@ -6,9 +6,10 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * A Siemens S7-1500 / S7-1200 driver over S7comm-plus with TLS (secure PG/HMI communication, firmware 2.9 and
- * later). Tag names are TIA style: "Line1.Conveyor.Speed", "Line1.Items[3]", PLC tags of the I, Q and M areas by
- * their bare name. Reads queued together are merged, at most the PLC's limit (usually 100) items per request.
+ * A Siemens S7-1500 / S7-1200 driver over S7comm-plus with TLS (secure PG/HMI communication, S7-1500 firmware 2.9 and
+ * later, S7-1200 4.5 and later). Tag names are TIA style: "Line1.Conveyor.Speed", "Line1.Items[3]", PLC tags of the I,
+ * Q and M areas by their bare name. Reads queued together are merged, at most the PLC's limit (usually 100) items per
+ * request.
  */
 public final class S7PlusDriver extends Driver {
     /**

@@ -55,6 +55,8 @@ describe('classic S7', () => {
     assert.deepEqual([cpu.order_number, cpu.firmware, cpu.pdu_size], ['6ES7 000-0SIM0-0AB0', 'V3.2.6', 480])
     assert.equal(plc.socketTimeout, 5000)
     assert.equal(kindOf(() => new S7Driver(s7.address, { slot: 40 })), 'request')
+    assert.throws(() => new S7Driver(s7.address, { pduSize: 0 }), /option pduSize must be 64 to 65535/)
+    assert.throws(() => new S7Driver(s7.address, { maxQueue: 0 }), /option maxQueue must be 1 or more/)
     await plc.close()
   })
 
@@ -109,6 +111,16 @@ describe('S7comm-plus', () => {
     assert.equal(w[0].error, null)
     assert.equal(w[1].error.kind, 'bad_value')
     assert.equal(await s7plus.command({ cmd: 'value', path: 'Line1.Count' }), 42)
+    // a write echoes the value in the form given: a number as a number (so JSON.stringify works), a bigint as one
+    assert.equal(w[0].value, 42)
+    assert.equal((await plc.write('Line1.Count', 7n)).value, 7n)
+    assert.deepEqual((await plc.write('Line1.Recipe.Count', 3)).value, 3)
+    // a Date writes as its UTC time
+    const stamp = await plc.write('Line1.Stamp', new Date(Date.UTC(2031, 1, 3, 4, 5, 6, 7)))
+    assert.equal(stamp.error, null)
+    assert.equal(stamp.value, '2031-02-03T04:05:06.007')
+    assert.equal((await plc.read('Line1.Stamp')).value, '2031-02-03T04:05:06.007000000')
+    await assert.rejects(plc.write('Line1.Stamp', new Date(NaN)), /invalid Date/)
     await plc.close()
   })
 
@@ -161,6 +173,11 @@ describe('S7comm-plus', () => {
     await assert.rejects(wrong.open(), (e) => e.kind === 'comm')
     assert.equal(wrong.certificateFingerprint, fingerprint)
     assert.equal(kindOf(() => new S7PlusDriver(s7plus.address, { tlsFingerprint: 'zz' })), 'request')
+    // a misspelt option is refused, naming it, instead of opening without the pin
+    assert.throws(
+      () => new S7PlusDriver(s7plus.address, { tlsFingerprnt: fingerprint }),
+      (e) => e.kind === 'invalid_argument' && /unknown option tlsFingerprnt \(the S7comm-plus options are /.test(e.message),
+    )
   })
 
   test('promises, subscriptions and reconnect events', async () => {

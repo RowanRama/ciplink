@@ -327,6 +327,124 @@ fn logix_per_tag_errors_are_data() {
 }
 
 #[test]
+fn an_integer_too_big_for_64_bits_is_shown_as_written() {
+    let (_sim, server) = serve("example_controller.json");
+    let h = open(ciplink_logix_new, &server);
+    let w = h.write(
+        r#"[["dint1", 99999999999999999999], ["dint1", 1e20], ["dint1", -99999999999999999999]]"#,
+    );
+    let message = |i: usize| w[i]["error"]["message"].as_str().unwrap().to_owned();
+    assert_eq!(w[0]["error"]["kind"], "bad_value", "{w}");
+    assert!(
+        message(0).contains("99999999999999999999") && !message(0).contains("e+"),
+        "{w}"
+    );
+    assert!(message(1).contains("1e+20"), "{w}"); // a float written as one stays one
+    assert!(message(2).contains("-99999999999999999999"), "{w}");
+}
+
+#[test]
+fn unknown_option_keys_are_refused() {
+    type New = unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *mut *mut CiplinkDriver,
+    ) -> CiplinkStatus;
+    let drivers: [(New, &str); 7] = [
+        (ciplink_logix_new, "127.0.0.1"),
+        (ciplink_slc_new, "127.0.0.1"),
+        (ciplink_cip_new, "127.0.0.1"),
+        (modbus::ciplink_modbus_new, "tcp://127.0.0.1"),
+        (ciplink_s7plus_new, "127.0.0.1"),
+        (ciplink_s7_new, "127.0.0.1"),
+        (ciplink_opcua_new, "opc.tcp://127.0.0.1:4840"),
+    ];
+    for (new, path) in drivers {
+        let path = cstr(path);
+        for (options, ok) in [
+            (r#"{"reconnect": false}"#, true),
+            (r#"{"tls_fingerprnt": "ab"}"#, false),
+        ] {
+            let options = cstr(options);
+            let mut h = ptr::null_mut();
+            // SAFETY: valid pointers.
+            let st = unsafe { new(path.as_ptr(), options.as_ptr(), &mut h) };
+            if ok {
+                assert_eq!(st, CiplinkStatus::Ok, "{}", last_error(ptr::null()));
+                // SAFETY: made above, freed once.
+                unsafe { ciplink_driver_free(h) };
+            } else {
+                assert_eq!(st, CiplinkStatus::InvalidArgument);
+                assert!(h.is_null());
+                let e = last_error(ptr::null());
+                assert!(
+                    e.contains(r#"unknown option "tls_fingerprnt" (the "#),
+                    "{e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn option_key_lists_match_the_core_options() {
+    fn keys(v: impl serde::Serialize) -> Vec<String> {
+        let mut k: Vec<String> = serde_json::to_value(v)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        k.sort();
+        k
+    }
+    fn list(lists: &[&[&str]], extra: &[&str], skip: &[&str]) -> Vec<String> {
+        let mut k: Vec<String> = lists
+            .concat()
+            .iter()
+            .chain(extra)
+            .filter(|k| !skip.contains(k))
+            .map(|k| k.to_string())
+            .collect();
+        k.sort();
+        k
+    }
+    use ciplink_core::modbus::ModbusOptions;
+    use ciplink_core::opcua::OpcUaOptions;
+    use ciplink_core::s7::S7Options;
+    use ciplink_core::s7plus::S7PlusOptions;
+    use ciplink_core::session::SessionOptions;
+    assert_eq!(
+        list(&[SESSION_KEYS], &[], &[]),
+        keys(SessionOptions::default())
+    );
+    assert_eq!(list(&[CIP_KEYS], &[], &[]), keys(CipOptions::default()));
+    assert_eq!(
+        list(&[CIP_KEYS, LOGIX_KEYS], &[], &[]),
+        keys(LogixOptions::default())
+    );
+    assert_eq!(list(&[s7::S7_KEYS], &[], &[]), keys(S7Options::default()));
+    assert_eq!(
+        list(
+            &[&["socket_timeout", "init_tags", "tls_fingerprint"]],
+            &[],
+            &[]
+        ),
+        keys(S7PlusOptions::default())
+    );
+    // the map is read from map_file or map_csv; the password is never serialized
+    assert_eq!(
+        list(&[modbus::MODBUS_KEYS], &[], &["map_file", "map_csv"]),
+        keys(ModbusOptions::default())
+    );
+    assert_eq!(
+        list(&[opcua::OPCUA_KEYS], &[], &["password"]),
+        keys(OpcUaOptions::default())
+    );
+}
+
+#[test]
 fn bad_write_items_are_invalid_arguments() {
     let (_sim, server) = serve("example_controller.json");
     let h = open(ciplink_logix_new, &server);

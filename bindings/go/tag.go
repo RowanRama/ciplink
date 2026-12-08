@@ -3,6 +3,7 @@ package ciplink
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // Tag is the result of one tag of a read or write (or of a generic message). A failed tag is not an error of the
@@ -109,5 +110,40 @@ func parseJSON[T any](text string) (T, error) {
 	if err := json.Unmarshal([]byte(text), &v); err != nil {
 		return v, fmt.Errorf("ciplink: bad JSON from the library: %w", err)
 	}
+	return v, nil
+}
+
+// parseIntegers is parseJSON with the integers as int64 (uint64 above math.MaxInt64) and only the other numbers as
+// float64, as ParseValue does: a large integer, such as a 32-bit CRC, then stays an integer.
+func parseIntegers[T any](text string) (T, error) {
+	var v T
+	d := json.NewDecoder(strings.NewReader(text))
+	d.UseNumber()
+	if err := d.Decode(&v); err != nil {
+		return v, fmt.Errorf("ciplink: bad JSON from the library: %w", err)
+	}
+	var walk func(x any) any
+	walk = func(x any) any {
+		switch t := x.(type) {
+		case json.Number:
+			if n, err := parseNumber(string(t)); err == nil {
+				return n
+			}
+		case map[string]any:
+			for k, e := range t {
+				t[k] = walk(e)
+			}
+		case []any:
+			for i, e := range t {
+				t[i] = walk(e)
+			}
+		case []Object:
+			for _, e := range t {
+				walk(e)
+			}
+		}
+		return x
+	}
+	walk(v)
 	return v, nil
 }

@@ -118,6 +118,12 @@ fn options_are_checked() {
         .err()
         .unwrap();
     assert_eq!(st, CiplinkStatus::InvalidArgument);
+    // a misspelt pin is refused, not ignored
+    let (st, msg) = Handle::new(&server, r#"{"tls_fingerprnt": "zz"}"#)
+        .err()
+        .unwrap();
+    assert_eq!(st, CiplinkStatus::InvalidArgument);
+    assert!(msg.contains(r#"unknown option "tls_fingerprnt""#), "{msg}");
     let h = Handle::new(&server, "").unwrap();
     let mut t = 0.0;
     // SAFETY: a live handle and a writable double.

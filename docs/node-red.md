@@ -51,7 +51,7 @@ every 5 seconds.
 |---|---|
 | Driver | Logix, SLC, Modbus TCP, S7comm-plus, S7 classic or OPC UA |
 | Address | Logix `ip` or `ip/slot` (`192.0.2.10/0`); SLC, S7comm-plus and S7 `ip` or `ip:port`; Modbus TCP `host[:port][?unit=N]` (`tcp://` is added); OPC UA the endpoint URL, `opc.tcp://host:port/path` |
-| Options | the driver's options as JSON, exactly as the [Node.js](node.md) classes take them: camelCase names, durations in milliseconds |
+| Options | the driver's options as JSON, exactly as the [Node.js](node.md) classes take them: camelCase names, durations in milliseconds. An option the driver does not take (a misspelt `tlsFingerprint`, say) is an error on the node, naming it, and the node does not connect |
 | Username, Password | OPC UA only: a username identity, kept in Node-RED's credentials store rather than the flow; empty for anonymous |
 
 Options by driver, for example:
@@ -101,7 +101,7 @@ Writes tags on each input message.
 | Output | |
 |---|---|
 | `msg.payload` | the input, unchanged |
-| `msg.results` | one result per tag, in order: `{ok, tag, value, type, error}` |
+| `msg.results` | one result per tag, in order: `{ok, tag, value, type, error}`, `value` being the value written in the form given (a number stays a number, so the message goes through `JSON.stringify`) |
 | `msg.errors` | only when a tag failed: `{tag: {message, kind}}` |
 
 Structures are written from objects, arrays from arrays. A write is never sent twice. When the whole write fails,

@@ -111,10 +111,12 @@ pub(crate) fn session_options_with(
         None | Some(Json::Null) => {}
         Some(j) => {
             s.max_queue = Some(
+                // 0 would refuse every request, open() included
                 j.as_u64()
                     .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n >= 1)
                     .ok_or_else(|| {
-                        FfiError::Invalid("option max_queue must be a count or null".into())
+                        FfiError::Invalid("option max_queue must be 1 or more, or null".into())
                     })?,
             );
         }
@@ -172,6 +174,7 @@ fn submit(
     done: CiplinkDone,
     user: *mut c_void,
     out_request: *mut *mut CiplinkRequest,
+    fix: impl FnOnce(&mut [TagResult]) + Send + 'static,
 ) {
     let slot = Arc::new(Slot::default());
     if !out_request.is_null() {
@@ -185,7 +188,10 @@ fn submit(
     let user = User(user);
     pending.on_complete(move |result| {
         let (status, text) = match result {
-            Ok(results) => (CiplinkStatus::Ok, to_json(&results)),
+            Ok(mut results) => {
+                fix(&mut results);
+                (CiplinkStatus::Ok, to_json(&results))
+            }
             Err(e) => status_of(&FfiError::Core(e)),
         };
         let c = c_text(&text);
@@ -232,7 +238,7 @@ pub unsafe extern "C" fn ciplink_read_async(
         clear_out(out_request);
         let names = arg_names(tags, count)?;
         let pending = h.driver.session("read_async")?.read_async(&names);
-        submit(pending, done, user, out_request);
+        submit(pending, done, user, out_request, |_| {});
         Ok(())
     })
 }
@@ -253,10 +259,12 @@ pub unsafe extern "C" fn ciplink_write_async(
 ) -> CiplinkStatus {
     with_handle(handle, |h| {
         clear_out(out_request);
-        let (names, values) = write_items(items_json)?;
+        let (names, values, big) = write_items(items_json)?;
         let pairs: Vec<(&str, Value)> = names.iter().map(String::as_str).zip(values).collect();
         let pending = h.driver.session("write_async")?.write_async(&pairs);
-        submit(pending, done, user, out_request);
+        submit(pending, done, user, out_request, move |r| {
+            show_big_integers(r, &big)
+        });
         Ok(())
     })
 }
