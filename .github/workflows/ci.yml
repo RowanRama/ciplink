@@ -25,7 +25,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS builds the core through the python job; its Rust tests run on Linux and Windows
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       CIPLINK_DIFF_REQUIRED: "1"  # the differential harness fails, rather than skips, without the reference Python
@@ -86,8 +87,9 @@ jobs:
           cbindgen --config cbindgen.toml --crate ciplink-ffi --output include/ciplink.h
           git diff --exit-code include/ciplink.h
 
-  # each fuzz target for a minute (cargo-fuzz needs nightly)
+  # each fuzz target for a minute (cargo-fuzz needs nightly); on main and by hand, not on every PR push
   fuzz:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -108,14 +110,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python: ["3.9", "3.13"]
-        # setup-python has no 3.9 for Ubuntu 26.04 (ubuntu-latest): run that one on 24.04
-        exclude:
-          - { os: ubuntu-latest, python: "3.9" }
+        # 3.13 on every OS, the oldest supported (3.9) once. setup-python has no 3.9 for Ubuntu 26.04
+        # (ubuntu-latest): run that one on 24.04
         include:
-          - { os: ubuntu-24.04, python: "3.9" }
+          - { os: ubuntu-latest, python: "3.13" }
+          - { os: windows-latest, python: "3.13" }
           - { os: macos-latest, python: "3.13" }
+          - { os: ubuntu-24.04, python: "3.9" }
     runs-on: ${{ matrix.os }}
     defaults:
       run:

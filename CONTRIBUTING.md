@@ -183,9 +183,9 @@ Do not change the reference driver to make a test pass: it records the behaviour
 
 ### Continuous integration
 
-`.github/workflows/ci.yml` runs on every push and pull request: `cargo fmt --check`, clippy with `-D warnings` and
-`cargo test --workspace` on Linux, Windows (MSVC) and macOS; the Python suites against a `maturin develop` build on
-Python 3.9 and 3.13 (Linux and Windows, and 3.13 on macOS); the C++ suite with g++ on Linux (also under
+`.github/workflows/ci.yml` runs on pull requests, on pushes to `main` and by hand (Run workflow): `cargo fmt --check`,
+clippy with `-D warnings` and `cargo test --workspace` on Linux and Windows (MSVC); the Python suites against a
+`maturin develop` build on Python 3.13 (Linux, Windows and macOS) and 3.9 (Linux); the C++ suite with g++ on Linux (also under
 AddressSanitizer and UBSan, `SANITIZE=1`) and with MSVC through CMake on Windows; `dotnet test` on Linux and
 Windows; `go vet` and `go test` of the Go binding at its `go.mod` minimum on Linux (with `-race`) and Windows; the Java
 binding's `mvn verify` with the release profile (tests and javadoc) on Linux and Windows; the Node.js binding
@@ -197,7 +197,8 @@ Every suite runs against `ciplink-sim`.  It also checks what must not drift:
 - `generated`: `tools/reference/ciplink_ref` is still the `ciplink` package of the `v0.2.0` tag
   (`git diff --exit-code v0.2.0:ciplink HEAD:tools/reference/ciplink_ref`), the reference driver's tests pass,
   `tools/fixtures/gen_all.py` reproduces the committed fixtures and tables, and cbindgen reproduces `ciplink.h`.
-- `fuzz`: each target of `fuzz/` (cargo-fuzz, nightly, not in the workspace) runs for a minute: the CIP reply
+- `fuzz` (on `main` and by hand, not on pull requests): each target of `fuzz/` (cargo-fuzz, nightly, not in the
+  workspace) runs for a minute: the CIP reply
   parsers, the S7comm-plus framing, PDUs and values, the Modbus framing and replies, and paths and tag names.
   Locally: `cargo install cargo-fuzz`, then `cd fuzz && cargo +nightly fuzz run epath` (Linux or macOS).
 
