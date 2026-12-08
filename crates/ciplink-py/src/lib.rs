@@ -28,7 +28,7 @@ use ciplink::logix::metadata::TextEncoding;
 use ciplink::logix::trend::{Trend, TrendOptions};
 use ciplink::slc::driver::SlcDriver;
 use ciplink::transport::{Connector, Transport, tcp_connector};
-use ciplink::{CommKind, Error, Value};
+use ciplink::{CommKind, Error, ErrorKind, TagError, Value};
 use defs::DefsCache;
 use indexmap::IndexMap;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -331,11 +331,13 @@ fn value_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
 
 // ------------------------------------------------------------------------------------------------ logging
 
-/// Forwards the core's `log` records to Python's `logging`, under the reference driver's logger names.
+/// Forwards the core's `log` records to Python's `logging`, under the reference driver's logger names; the other
+/// modules under `ciplink.<module>` (`ciplink.s7plus`, `ciplink.session`), and the libraries the core uses under
+/// their own names (`ciplink.tls` for rustls), so they can be filtered apart. All are below `ciplink`.
 struct PyLogger;
 
-fn logger_name(target: &str) -> &'static str {
-    if target == "ciplink::traffic" {
+fn logger_name(target: &str) -> std::borrow::Cow<'static, str> {
+    let name = if target == "ciplink::traffic" {
         "ciplink.traffic" // the hex dump of `hex_dump=True`
     } else if target.starts_with("ciplink::logix") {
         "ciplink.logix_driver.LogixDriver"
@@ -345,9 +347,17 @@ fn logger_name(target: &str) -> &'static str {
         "ciplink.cip_driver.CIPDriver"
     } else if target.starts_with("ciplink_server") {
         "ciplink.server"
-    } else {
+    } else if let Some(module) = target.strip_prefix("ciplink::") {
+        let module = module.split("::").next().unwrap_or(module);
+        return format!("ciplink.{module}").into();
+    } else if target == "ciplink" {
         "ciplink"
-    }
+    } else if target.starts_with("rustls") {
+        "ciplink.tls"
+    } else {
+        "ciplink.deps" // any other library's records
+    };
+    name.into()
 }
 
 fn py_level(level: log::Level) -> u8 {
@@ -370,15 +380,19 @@ impl log::Log for PyLogger {
             return;
         }
         Python::attach(|py| {
-            let message = record.args().to_string();
-            let result = py
-                .import("logging")
-                .and_then(|logging| {
-                    logging.call_method1("getLogger", (logger_name(record.target()),))
-                })
-                .and_then(|logger| {
-                    logger.call_method1("log", (py_level(record.level()), "%s", message))
-                });
+            let level = py_level(record.level());
+            let result = (|| -> PyResult<()> {
+                let logger = cached(py, &LOGGING, "logging", "getLogger")?
+                    .call1((logger_name(record.target()),))?;
+                // the level was only checked against `ciplink`'s: `ciplink.tls` is quieter by default, and its
+                // handshake dumps are not even formatted then
+                if !logger.call_method1("isEnabledFor", (level,))?.is_truthy()? {
+                    return Ok(());
+                }
+                let message = record.args().to_string();
+                logger.call_method1("log", (level, "%s", message))?;
+                Ok(())
+            })();
             if let Err(err) = result {
                 err.print(py);
             }
@@ -832,8 +846,14 @@ impl Drop for PyLogixDriver {
     }
 }
 
-/// The (tag, value) pairs of a write, as names, values and the value objects.
-type WriteItems<'py> = (Vec<String>, Vec<Value>, Vec<Bound<'py, PyAny>>);
+/// The (tag, value) pairs of a write, as names, values and the value objects. A value no tag can take (None, an
+/// object) is that tag's `bad_value` error, as a value that doesn't fit its tag is, so the other tags are still
+/// written.
+type WriteItems<'py> = (
+    Vec<String>,
+    Vec<Result<Value, TagError>>,
+    Vec<Bound<'py, PyAny>>,
+);
 
 fn write_items<'py>(items: &Bound<'py, PyAny>) -> PyResult<WriteItems<'py>> {
     let mut names = Vec::new();
@@ -843,14 +863,46 @@ fn write_items<'py>(items: &Bound<'py, PyAny>) -> PyResult<WriteItems<'py>> {
         let item = item?;
         let (tag, value): (String, Bound<'py, PyAny>) = item.extract()?;
         names.push(tag);
-        values.push(value_from_py(&value)?);
+        values.push(
+            value_from_py(&value)
+                .map_err(|e| TagError::new(e.value(items.py()).to_string(), ErrorKind::BadValue)),
+        );
         objects.push(value);
     }
     Ok((names, values, objects))
 }
 
-fn pairs(names: &[String], values: Vec<Value>) -> Vec<(&str, Value)> {
-    names.iter().map(String::as_str).zip(values).collect()
+/// The pairs to send, and in each place of a value that can't be sent, that tag's failed result.
+type Refused = Vec<Option<TagResult>>;
+
+fn pairs(names: &[String], values: Vec<Result<Value, TagError>>) -> (Vec<(&str, Value)>, Refused) {
+    let mut sent = Vec::with_capacity(values.len());
+    let refused = names
+        .iter()
+        .zip(values)
+        .map(|(name, value)| match value {
+            Ok(value) => {
+                sent.push((name.as_str(), value));
+                None
+            }
+            Err(error) => Some(TagResult {
+                tag: name.clone(),
+                value: None,
+                data_type: None,
+                error: Some(error),
+            }),
+        })
+        .collect();
+    (sent, refused)
+}
+
+/// The results of the sent pairs with the refused tags' results back in their places.
+fn with_refused(refused: Refused, sent: Vec<TagResult>) -> Vec<TagResult> {
+    let mut sent = sent.into_iter();
+    refused
+        .into_iter()
+        .filter_map(|r| r.or_else(|| sent.next()))
+        .collect()
 }
 
 #[pymethods]
@@ -865,7 +917,7 @@ impl PySlcDriver {
         connection_size: i64,
         reconnect: bool,
         keep_alive: Option<f64>,
-        max_queue: Option<usize>,
+        max_queue: Option<i64>,
         request_deadline: Option<f64>,
         hex_dump: bool,
     ) -> PyResult<Self> {
@@ -1280,7 +1332,7 @@ impl PyLogixDriver {
         connection_size: i64,
         reconnect: bool,
         keep_alive: Option<f64>,
-        max_queue: Option<usize>,
+        max_queue: Option<i64>,
         request_deadline: Option<f64>,
         hex_dump: bool,
     ) -> PyResult<Self> {

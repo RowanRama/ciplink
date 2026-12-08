@@ -69,9 +69,9 @@ port; `keep_alive_address="hr0"` reads that address instead, for devices that do
 
 ## Siemens S7-1500 / S7-1200 (S7comm-plus)
 
-`S7PlusDriver` talks S7comm-plus over TLS to CPUs with secure PG/HMI communication (firmware 2.9 and later). It
-runs on the same session as `LogixDriver`: `read_async`, `write_async`, `subscribe`, `on_connection`,
-`reconnect` and `keep_alive` (15 s by default) work as described below.
+`S7PlusDriver` talks S7comm-plus over TLS to CPUs with secure PG/HMI communication (S7-1500 firmware 2.9 and
+later, S7-1200 4.5 and later). It runs on the same session as `LogixDriver`: `read_async`, `write_async`,
+`subscribe`, `on_connection`, `reconnect` and `keep_alive` (15 s by default) work as described below.
 
 ```python
 from ciplink import S7PlusDriver
@@ -95,8 +95,9 @@ with S7PlusDriver("10.20.30.40") as plc:
 - The certificate is not verified by default. To pin it, pass the fingerprint seen once:
   `S7PlusDriver("10.20.30.40", tls_fingerprint="AB:CD:...")`; another certificate fails `open` with a
   `CommError`.
-- Whole structures (except DTL) and whole BOOL arrays cannot be written; write their members. A whole
-  multi-dimensional array reads as one flat list, last index fastest (`Grid[0,0]`, `Grid[0,1]`, ...); its elements
+- Not writable as a whole: structures (except DTL), arrays of structures, BOOL arrays, and arrays of STRING,
+  WSTRING, DATE_AND_TIME or DTL; write their members or elements (a single STRING, WSTRING, DATE_AND_TIME or DTL
+  is writable). A whole multi-dimensional array reads as one flat list, last index fastest (`Grid[0,0]`, `Grid[0,1]`, ...); its elements
   read and write by name (`Line1.Grid[2,5]`).
 
 ::: ciplink.S7PlusDriver

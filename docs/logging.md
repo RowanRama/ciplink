@@ -10,8 +10,10 @@ The examples below are Python, Rust, C#, C++ and C. For Go, Java and Node.js see
 === "Python"
 
     The records go to Python's standard `logging`, under the same logger names as the Python driver's
-    (`ciplink.cip_driver.CIPDriver`, `ciplink.logix_driver.LogixDriver` ...). `configure_default_logger` sets up the
-    `ciplink` logger (pass `logger=""` to configure the root logger instead):
+    (`ciplink.cip_driver.CIPDriver`, `ciplink.logix_driver.LogixDriver` ...), and the other drivers' under
+    `ciplink.<module>`: `ciplink.s7plus`, `ciplink.s7`, `ciplink.modbus`, `ciplink.opcua`, `ciplink.session`.
+    `configure_default_logger` sets up the `ciplink` logger (pass `logger=""` to configure the root logger
+    instead):
 
     ```python
     from ciplink.logger import configure_default_logger, LOG_VERBOSE
@@ -24,6 +26,14 @@ The examples below are Python, Rust, C#, C++ and C. For Go, Java and Node.js see
     2026-10-26 14:37:41,389 [DEBUG] ciplink.cip_driver.CIPDriver.open(): Opening connection to 192.0.2.10
     2026-10-26 14:37:41,398 [INFO] ciplink.cip_driver.CIPDriver.open(): Session=184719106 has been registered.
     2026-10-26 14:37:41,398 [INFO] ciplink.logix_driver.LogixDriver.open(): Initializing driver...
+    ```
+
+    The libraries the core uses log under their own names, which only pass warnings unless you turn them on:
+    `ciplink.tls` for the TLS library of S7comm-plus (at DEBUG it logs every handshake message and the PLC's
+    certificate chain) and `ciplink.deps` for the others. The `ciplink` logger has to be at that level too:
+
+    ```python
+    logging.getLogger("ciplink.tls").setLevel(logging.DEBUG)
     ```
 
 === "Rust"

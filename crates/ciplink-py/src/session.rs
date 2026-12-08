@@ -22,7 +22,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::{
-    IntoPy, make_py_err, pairs, sync_log_level, tag_results, write_items, written_results,
+    IntoPy, make_py_err, pairs, sync_log_level, tag_results, with_refused, write_items,
+    written_results,
 };
 
 /// Session options from the drivers' `reconnect` and `keep_alive` (seconds or None) arguments.
@@ -48,12 +49,22 @@ pub(crate) fn session_options(
 
 /// `options` with the drivers' `max_queue` (most requests waiting, None: no limit), `request_deadline`
 /// (seconds a request may wait in the queue, None: no limit) and `hex_dump` (log every frame as hex) arguments.
+/// `max_queue` 0 is refused: no request could ever be queued, not even `open()`'s.
 pub(crate) fn with_limits(
     options: SessionOptions,
-    max_queue: Option<usize>,
+    max_queue: Option<i64>,
     request_deadline: Option<f64>,
     hex_dump: bool,
 ) -> PyResult<SessionOptions> {
+    let max_queue = match max_queue {
+        None => None,
+        Some(n) if n >= 1 => Some(usize::try_from(n).unwrap_or(usize::MAX)),
+        Some(_) => {
+            return Err(PyValueError::new_err(
+                "max_queue must be a positive integer or None",
+            ));
+        }
+    };
     let request_deadline = match request_deadline {
         None => None,
         Some(s) if s.is_finite() && s > 0.0 => Some(Duration::from_secs_f64(s)),
@@ -111,6 +122,11 @@ pub(crate) fn subscribe_options(
     if !(interval.is_finite() && interval > 0.0) {
         return Err(PyValueError::new_err(
             "interval must be a positive finite number of seconds",
+        ));
+    }
+    if deadband.is_some_and(|d| d.is_nan() || d < 0.0) {
+        return Err(PyValueError::new_err(
+            "deadband must be a number of 0 or more, or None",
         ));
     }
     Ok(SubscribeOptions {
@@ -348,9 +364,10 @@ pub(crate) fn write<'py, D: Driver + Sync + ?Sized>(
     items: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyList>> {
     let (names, values, objects) = write_items(items)?;
+    let (sent, refused) = pairs(&names, values);
     sync_log_level(py);
-    let results = py.detach(|| d.write(&pairs(&names, values))).py()?;
-    written_results(py, &results, &objects)
+    let results = py.detach(|| d.write(&sent)).py()?;
+    written_results(py, &with_refused(refused, results), &objects)
 }
 
 /// Queues a read; `done(results, error)` is called on the driver's callback thread.
@@ -379,10 +396,14 @@ pub(crate) fn write_async<D: Driver + Sync + ?Sized>(
     done: Py<PyAny>,
 ) -> PyResult<PyCanceller> {
     let (names, values, objects) = write_items(items)?;
+    let (sent, refused) = pairs(&names, values);
     let callback = completion(done, Some(objects.into_iter().map(Bound::unbind).collect()));
+    let callback = move |result: ciplink::Result<Vec<TagResult>>| {
+        callback(result.map(|results| with_refused(refused, results)));
+    };
     sync_log_level(py);
     Ok(py.detach(|| {
-        let handle = d.write_async(&pairs(&names, values));
+        let handle = d.write_async(&sent);
         let canceller = handle.canceller();
         handle.on_complete(callback);
         PyCanceller(canceller)

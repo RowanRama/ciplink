@@ -25,8 +25,8 @@ impl Drop for PyModbusDriver {
     }
 }
 
-pub(crate) fn seconds(s: f64, what: &str) -> PyResult<Duration> {
-    if s.is_finite() && s > 0.0 {
+pub(crate) fn seconds(s: Option<f64>, what: &str) -> PyResult<Duration> {
+    if let Some(s) = s.filter(|s| s.is_finite() && *s > 0.0) {
         Ok(Duration::from_secs_f64(s))
     } else {
         Err(PyValueError::new_err(format!(
@@ -75,14 +75,14 @@ fn tags_dict<'py>(py: Python<'py>, map: &TagMap) -> PyResult<Bound<'py, PyDict>>
 impl PyModbusDriver {
     /// `keep_alive`: seconds, None (off) or "auto" (30 s over TCP, off for rtu://).
     #[new]
-    #[pyo3(signature = (path, map_file=None, socket_timeout=1.0, max_registers=125, max_bits=2000, max_gap=8,
+    #[pyo3(signature = (path, map_file=None, socket_timeout=Some(1.0), max_registers=125, max_bits=2000, max_gap=8,
                         word_order="ABCD", write_multiple=false, keep_alive_address=None, reconnect=true,
                         keep_alive=None, max_queue=None, request_deadline=None, hex_dump=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         path: &str,
         map_file: Option<&str>,
-        socket_timeout: f64,
+        socket_timeout: Option<f64>,
         max_registers: u16,
         max_bits: u16,
         max_gap: u16,
@@ -91,7 +91,7 @@ impl PyModbusDriver {
         keep_alive_address: Option<String>,
         reconnect: bool,
         keep_alive: Option<&Bound<'_, PyAny>>,
-        max_queue: Option<usize>,
+        max_queue: Option<i64>,
         request_deadline: Option<f64>,
         hex_dump: bool,
     ) -> PyResult<Self> {
@@ -212,7 +212,7 @@ impl PyModbusDriver {
         py.detach(|| self.inner.socket_timeout()).as_secs_f64()
     }
 
-    fn set_socket_timeout(&self, py: Python<'_>, seconds_: f64) -> PyResult<()> {
+    fn set_socket_timeout(&self, py: Python<'_>, seconds_: Option<f64>) -> PyResult<()> {
         let timeout = seconds(seconds_, "socket_timeout")?;
         py.detach(|| self.inner.set_socket_timeout(timeout)).py()
     }

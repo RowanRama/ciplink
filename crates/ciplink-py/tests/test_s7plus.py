@@ -5,6 +5,7 @@ tag name here is invented.
 """
 
 import asyncio
+import logging
 import os
 import sys
 import time
@@ -152,6 +153,44 @@ def test_write_shapes_and_errors(sim, plc):
     assert sim.cmd("value", path="Line1.Label") == "Hi"
     assert plc.read("Line1.Items[3]").value == 7
     assert plc.write() == []
+
+
+def test_a_value_no_tag_takes_fails_only_its_tag(sim, plc):
+    w = plc.write(("Line1.Count", 23), ("Line1.Recipe.Count", None), ("Line1.Items[4]", object()))
+    assert w[0] == Tag("Line1.Count", 23, "DINT", None)
+    assert [r.error.kind for r in w[1:]] == [ErrorKind.BAD_VALUE] * 2 and w[1].tag == "Line1.Recipe.Count"
+    assert sim.cmd("value", path="Line1.Count") == 23
+
+
+def test_s7plus_driver_write_docstring_names_what_is_not_writable():
+    doc = S7PlusDriver.write.__doc__
+    assert "arrays of STRING, WSTRING, DATE_AND_TIME or DTL" in doc and "BOOL arrays" in doc
+
+
+def test_bad_arguments_are_value_errors(sim, plc):
+    for kwargs in ({"max_queue": 0}, {"socket_timeout": -1}, {"request_deadline": 0}):
+        with pytest.raises(ValueError):
+            S7PlusDriver(sim.address, **kwargs)
+    with pytest.raises(ValueError, match="deadband"):
+        plc.subscribe("Mode", deadband=-1)
+    with pytest.raises(ValueError, match="deadband"):
+        plc.subscribe("Mode", deadband=float("nan"))
+    plc.subscribe("Mode", deadband=0).close()
+
+
+def test_records_have_driver_and_tls_logger_names(sim, caplog):
+    with caplog.at_level(logging.DEBUG, logger="ciplink"):
+        with S7PlusDriver(sim.address, socket_timeout=5.0):
+            pass
+    names = {r.name for r in caplog.records}
+    assert "ciplink.s7plus" in names and "ciplink" not in names
+    assert not any(r.name == "ciplink.tls" for r in caplog.records)  # the TLS library's only when turned on
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="ciplink"), caplog.at_level(logging.DEBUG, logger="ciplink.tls"):
+        with S7PlusDriver(sim.address, socket_timeout=5.0):
+            pass
+    assert any(r.name == "ciplink.tls" for r in caplog.records)
+    assert not any("ClientHello" in r.getMessage() for r in caplog.records if r.name != "ciplink.tls")
 
 
 def test_item_errors_are_per_tag(sim, plc):

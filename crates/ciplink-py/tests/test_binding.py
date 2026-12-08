@@ -103,8 +103,9 @@ def test_bad_write_values_are_per_tag_errors(plc):
     too_big, wrong_type = plc.write(("sint1", 1000), ("dint1", "text"))
     assert too_big.error_kind is ErrorKind.BAD_VALUE and too_big.value is None  # refused before sending
     assert wrong_type.error is not None
-    with pytest.raises(TypeError):
-        plc.write("dint1", object())
+    unknown, nothing, fine = plc.write(("dint1", object()), ("dint2", None), ("sint1", 5))
+    assert unknown.error_kind is ErrorKind.BAD_VALUE and nothing.error_kind is ErrorKind.BAD_VALUE
+    assert fine.error is None and plc.read("sint1").value == 5
 
 
 def test_exceptions_are_the_packages_classes(sim):

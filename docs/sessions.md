@@ -47,7 +47,7 @@ Turn it off with `reconnect=False` (Python), `"reconnect": false` (C, C++), `Rec
 Both are off by default, so requests wait as long as the queue takes. Turn them on for a driver that can be
 flooded or whose callers would rather fail than wait:
 
-- **`max_queue`**: the most requests that may wait in the queue (subscription polls do not count). One more
+- **`max_queue`**: the most requests that may wait in the queue, 1 or more (subscription polls do not count). One more
   fails at once with the connection error `request queue full: N requests waiting`; nothing is queued.
 - **`request_deadline`** (seconds): the longest a request may wait in the queue. One the session thread takes off
   the queue later fails with `request waited longer than its deadline of S s in the queue` and is **not sent**

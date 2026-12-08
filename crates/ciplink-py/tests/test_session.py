@@ -435,16 +435,37 @@ def test_stats_of_every_session_driver_have_the_same_keys(sim):
 
 
 def test_max_queue_fails_a_request_beyond_it_at_once(sim):
-    plc = LogixDriver(sim.address, max_queue=0)
-    with pytest.raises(CommError, match="request queue full: 0 requests waiting"):
-        plc.read("dint1")
-    from ciplink import ModbusDriver, S7PlusDriver
+    with LogixDriver(sim.address, max_queue=1) as plc:
+        value = plc.read("dint_ary[4]").value  # written back unchanged: other tests read it
+        sim.cmd("fault", fault={"delay_ms": 500})
+        try:
+            async def main():
+                # the write runs, the first read waits in the queue, the second finds it full
+                write = asyncio.ensure_future(plc.write_async("dint_ary[4]", value))
+                await asyncio.sleep(0.1)
+                waiting = asyncio.ensure_future(plc.read_async("dint1"))
+                await asyncio.sleep(0)
+                full = asyncio.ensure_future(plc.read_async("dint1"))
+                return await asyncio.gather(write, waiting, full, return_exceptions=True)
 
-    for driver, tag in ((SLCDriver(sim.address, max_queue=0), "N7:0"),
-                        (ModbusDriver("tcp://127.0.0.1:1", max_queue=0, request_deadline=1), "hr0"),
-                        (S7PlusDriver("127.0.0.1:1", max_queue=0, request_deadline=1), "x")):
-        with pytest.raises(CommError, match="request queue full"):
-            driver.read(tag)
+            write, waiting, full = asyncio.run(main())
+        finally:
+            sim.cmd("clear_faults")
+        assert write.error is None and waiting.error is None
+        assert isinstance(full, CommError) and "request queue full: 1 requests waiting" in str(full)
+
+
+def test_max_queue_of_every_driver_is_at_least_one(sim):
+    from ciplink import ModbusDriver, OpcUaDriver, S7Driver, S7PlusDriver
+
+    for make in (lambda q: LogixDriver(sim.address, max_queue=q), lambda q: SLCDriver(sim.address, max_queue=q),
+                 lambda q: ModbusDriver("tcp://127.0.0.1:1", max_queue=q),
+                 lambda q: S7PlusDriver("127.0.0.1:1", max_queue=q), lambda q: S7Driver("127.0.0.1:1", max_queue=q),
+                 lambda q: OpcUaDriver("opc.tcp://127.0.0.1:1", max_queue=q)):
+        for bad in (0, -1):
+            with pytest.raises(ValueError, match="max_queue"):
+                make(bad)
+        make(1)
 
 
 def test_request_deadline_fails_a_request_that_waited_too_long(sim):

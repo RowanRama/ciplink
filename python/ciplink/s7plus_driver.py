@@ -1,6 +1,6 @@
 """
-The S7comm-plus driver for Siemens S7-1500 / S7-1200 CPUs with secure PG/HMI communication (TLS 1.3, firmware 2.9
-and later).
+The S7comm-plus driver for Siemens S7-1500 / S7-1200 CPUs with secure PG/HMI communication (TLS 1.3; S7-1500
+firmware 2.9 and later, S7-1200 4.5 and later).
 """
 
 __all__ = [
@@ -119,7 +119,9 @@ class S7PlusDriver(_Session):
 
     def write(self, *tags_values: Union[str, TagValueType, Tuple[str, TagValueType]]) -> ReadWriteReturnType:
         """
-        Writes tags.  Whole structures (except DTL) and whole BOOL arrays are refused; write their members.
+        Writes tags.  Refused as a whole (that tag's error; write their members or elements instead): structures
+        (except DTL), arrays of structures, BOOL arrays, and arrays of STRING, WSTRING, DATE_AND_TIME or DTL.  A
+        single STRING, WSTRING, DATE_AND_TIME or DTL is writable.
 
         :param tags_values: a tag name and value as two arguments, ``write('tag', value)``, or one or more (tag, value)
                             tuples, ``write(('tag1', 1), ('tag2', 2))``

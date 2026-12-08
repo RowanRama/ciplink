@@ -94,6 +94,40 @@ def test_errors_are_per_tag(sim, plc):
     assert w[0].error.kind == ErrorKind.BAD_VALUE and w[1].error.kind == ErrorKind.BAD_VALUE
 
 
+def test_a_value_no_tag_takes_fails_only_its_tag(sim, plc):
+    w = plc.write(("DB1.DBW52:INT", 9), ("DB1.DBW54:INT", None), ("DB1.DBW56:INT", [None]))
+    assert w[0].error is None and w[0].value == 9
+    assert [t.error.kind for t in w[1:]] == [ErrorKind.BAD_VALUE] * 2 and w[1].tag == "DB1.DBW54:INT"
+    assert "NoneType" in w[1].error
+    assert bytes(sim.cmd("bytes", area="DB", db=1, start=52, count=2)) == struct.pack(">h", 9)
+
+    async def main():
+        return await plc.write_async(("DB1.DBW54:INT", None), ("DB1.DBW52:INT", 10))
+
+    none, ten = asyncio.run(main())
+    assert none.error.kind == ErrorKind.BAD_VALUE and ten == Tag("DB1.DBW52:INT", 10, "INT", None)
+    assert plc.write("DB1.DBW54:INT", None).error.kind == ErrorKind.BAD_VALUE  # nothing else to send
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"pdu_size": 0}, {"pdu_size": 63}, {"pdu_size": 70000}, {"local_tsap": -1}, {"remote_tsap": 0x10000},
+    {"rack": 8}, {"slot": -1}, {"connection_type": 256}, {"socket_timeout": None}, {"socket_timeout": 0},
+    {"max_queue": 0}, {"max_queue": -1},
+])
+def test_bad_arguments_are_value_errors(kwargs):
+    with pytest.raises(ValueError):
+        S7Driver("127.0.0.1", **kwargs)
+
+
+def test_wrong_argument_types_are_type_errors(sim, plc):
+    with pytest.raises(TypeError):
+        plc.read(["MW10", "MW12"])
+    with pytest.raises(ValueError):
+        plc.socket_timeout = None
+    with pytest.raises(ValueError):
+        plc.subscribe("MW10", deadband=-1)
+
+
 def test_async_reads_and_writes(plc):
     async def main():
         w = await plc.write_async("DB1.DBD48:DINT", -7)

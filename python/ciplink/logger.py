@@ -34,6 +34,11 @@ LOG_VERBOSE = 5
 _logger = logging.getLogger("ciplink")
 _logger.addHandler(logging.NullHandler())
 
+# the TLS library's records (whole handshake messages and certificates at DEBUG) and other libraries' are only
+# warnings unless turned on here, so a verbose ciplink log stays the driver's own
+for _name in ("ciplink.tls", "ciplink.deps"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
+
 
 logging.addLevelName(LOG_VERBOSE, "VERBOSE")
 logging.Logger.verbose = functools.partialmethod(logging.Logger.log, LOG_VERBOSE)  # keeps the caller's funcName

@@ -3,6 +3,7 @@
 
 use ciplink::prelude::*;
 use ciplink::s7::{CpuInfo, S7Driver, S7Options};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 
@@ -22,6 +23,16 @@ fn info_dict<'py>(py: Python<'py>, i: &CpuInfo) -> PyResult<Bound<'py, PyDict>> 
     Ok(d)
 }
 
+/// `value` if it is `min` to `max`, as the option's type; else a ValueError naming the argument and its range
+/// (rather than the OverflowError of a plain conversion).
+fn in_range<T: TryFrom<i64>>(value: i64, name: &str, min: i64, max: i64) -> PyResult<T> {
+    (min..=max)
+        .contains(&value)
+        .then(|| T::try_from(value).ok())
+        .flatten()
+        .ok_or_else(|| PyValueError::new_err(format!("{name} must be {min} to {max}")))
+}
+
 /// The classic S7 driver (`ciplink.S7Driver`'s core).
 #[pyclass(frozen, module = "ciplink._core", name = "S7Driver")]
 pub(crate) struct PyS7Driver {
@@ -39,34 +50,37 @@ impl Drop for PyS7Driver {
 impl PyS7Driver {
     #[new]
     #[pyo3(signature = (path, rack=0, slot=1, connection_type=1, local_tsap=0x0100, remote_tsap=None,
-                        pdu_size=960, max_items=20, socket_timeout=5.0, reconnect=true, keep_alive=Some(30.0),
+                        pdu_size=960, max_items=20, socket_timeout=Some(5.0), reconnect=true, keep_alive=Some(30.0),
                         max_queue=None, request_deadline=None, hex_dump=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         path: &str,
-        rack: u8,
-        slot: u8,
-        connection_type: u8,
-        local_tsap: u16,
-        remote_tsap: Option<u16>,
-        pdu_size: u16,
-        max_items: u16,
-        socket_timeout: f64,
+        rack: i64,
+        slot: i64,
+        connection_type: i64,
+        local_tsap: i64,
+        remote_tsap: Option<i64>,
+        pdu_size: i64,
+        max_items: i64,
+        socket_timeout: Option<f64>,
         reconnect: bool,
         keep_alive: Option<f64>,
-        max_queue: Option<usize>,
+        max_queue: Option<i64>,
         request_deadline: Option<f64>,
         hex_dump: bool,
     ) -> PyResult<Self> {
         let options = S7Options {
             socket_timeout: seconds(socket_timeout, "socket_timeout")?,
-            rack,
-            slot,
-            connection_type,
-            local_tsap,
-            remote_tsap,
-            pdu_size,
-            max_items,
+            rack: in_range(rack, "rack", 0, 7)?,
+            slot: in_range(slot, "slot", 0, 31)?,
+            connection_type: in_range(connection_type, "connection_type", 0, 255)?,
+            local_tsap: in_range(local_tsap, "local_tsap", 0, 0xFFFF)?,
+            remote_tsap: remote_tsap
+                .map(|t| in_range(t, "remote_tsap", 0, 0xFFFF))
+                .transpose()?,
+            // the CPU never negotiates less than 64 bytes, and the driver refuses a smaller answer
+            pdu_size: in_range(pdu_size, "pdu_size", 64, 0xFFFF)?,
+            max_items: in_range(max_items, "max_items", 0, 0xFFFF)?,
         };
         let session = session::with_limits(
             session::session_options(reconnect, keep_alive)?,
@@ -177,7 +191,7 @@ impl PyS7Driver {
         py.detach(|| self.inner.socket_timeout()).as_secs_f64()
     }
 
-    fn set_socket_timeout(&self, py: Python<'_>, seconds_: f64) -> PyResult<()> {
+    fn set_socket_timeout(&self, py: Python<'_>, seconds_: Option<f64>) -> PyResult<()> {
         let timeout = seconds(seconds_, "socket_timeout")?;
         py.detach(|| self.inner.set_socket_timeout(timeout)).py()
     }

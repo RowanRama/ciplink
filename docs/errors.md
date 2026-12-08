@@ -3,7 +3,8 @@
 ciplink tells two kinds of failure apart:
 
 - **A failed tag** is data in that tag's result: an error message, an error kind and, for a controller error, the
-  CIP status. The other tags of the same call are unaffected.
+  CIP status. The other tags of the same call are unaffected. A write value that doesn't fit the tag is one, and
+  so is, in Python, a value no tag takes (`None`): its tag fails with `bad_value` and the other tags are written.
 - **A failed call** (no connection, a broken session, a bad argument) is an exception in Python, C# and C++, an
   `Err` in Rust and a status code in C. Python's exceptions derive from `ciplink.PycommError`; C# throws
   `CiplinkException` and C++ `ciplink::Error`, both carrying the status below.
@@ -13,7 +14,7 @@ ciplink tells two kinds of failure apart:
 | Kind | Meaning |
 |---|---|
 | `not_found` | no such tag, member, element or bit |
-| `bad_value` | the value doesn't fit the type (rejected locally or by the controller) |
+| `bad_value` | the value doesn't fit the type (rejected locally or by the controller); on a read, a value the PLC holds that its type cannot (an S7 DTL of month 13) |
 | `bad_request` | a malformed request: syntax, element count, a bit of a REAL, path size |
 | `access` | the tag exists but isn't accessible: External Access, AOI local tag, keyswitch or password |
 | `refused` | nothing was done and it may work later: reload backoff, a state conflict, busy |
@@ -33,7 +34,8 @@ and in C#, C++ and C the lowercase name.
 | a value couldn't be encoded or decoded | `DataError` | `Error::Data` | `Data` | `CIPLINK_STATUS_DATA` | `CIPLINK_STATUS_DATA` |
 | the reply couldn't be used | `ResponseError` | `Error::Response { .. }` | `Response` | `CIPLINK_STATUS_RESPONSE` | `CIPLINK_STATUS_RESPONSE` |
 | the request couldn't be built | `RequestError` | `Error::Request { .. }` | `Request` | `CIPLINK_STATUS_REQUEST` | `CIPLINK_STATUS_REQUEST` |
-| bad argument | `ValueError` | – (the types prevent it) | `InvalidArgument` | `CIPLINK_STATUS_INVALID_ARGUMENT` | `CIPLINK_STATUS_INVALID_ARGUMENT` |
+| bad argument: a value out of range (`pdu_size=0`, `max_queue=0`, a negative `deadband`) | `ValueError` | – (the types prevent it) | `InvalidArgument` | `CIPLINK_STATUS_INVALID_ARGUMENT` | `CIPLINK_STATUS_INVALID_ARGUMENT` |
+| an argument of the wrong type (a list where tag names go: `read(["a", "b"])` instead of `read("a", "b")`) | `TypeError` | – (the types prevent it) | – (the types prevent it) | – (the types prevent it) | `CIPLINK_STATUS_INVALID_ARGUMENT` |
 | the driver kind doesn't support the call | – (no such method) | – (no such method) | `Unsupported` | `CIPLINK_STATUS_UNSUPPORTED` | `CIPLINK_STATUS_UNSUPPORTED` |
 | a queued request was cancelled | `asyncio.CancelledError` (the cancelled task) | `Error::Comm` (kind `cancelled`) | `Cancelled` (a cancelled task) | `CIPLINK_STATUS_CANCELLED` | `CIPLINK_STATUS_CANCELLED` |
 

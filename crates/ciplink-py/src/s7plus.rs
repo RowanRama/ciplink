@@ -104,7 +104,7 @@ impl PyS7PlusDriver {
         tls_fingerprint: Option<String>,
         reconnect: bool,
         keep_alive: Option<f64>,
-        max_queue: Option<usize>,
+        max_queue: Option<i64>,
         request_deadline: Option<f64>,
         hex_dump: bool,
     ) -> PyResult<Self> {
