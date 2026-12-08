@@ -1,6 +1,11 @@
 # Release History
 
-## Unreleased
+## ciplink 0.4.0
+
+- :boom: Upgrading from 0.3.7: most of this release is new (classic S7 and OPC UA drivers, MQTT and Sparkplug in
+  the tag server, Go, Java, Node.js and Node-RED). What can change for code that ran on 0.3.7: C, C++ and C#
+  refuse an option key the driver does not take instead of ignoring it; Rust code needs
+  `use ciplink::prelude::*;`; and the other entries marked :boom: below.
 
 - :bug: S7comm-plus: a whole struct or UDT holding an array (`ARRAY[1..3] OF REAL`, of BOOL, STRING, WSTRING or
   CHAR, multi-dimensional, or a multi-dimensional array of structs) read as raw bytes instead of its members. Such

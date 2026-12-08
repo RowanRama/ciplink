@@ -26,7 +26,7 @@ public final class Ciplink {
     private Ciplink() {
     }
 
-    /** The native library version, such as {@code "0.3.7"}. */
+    /** The native library version, such as {@code "0.4.0"}. */
     public static String version() {
         return CiplinkLib.LIB.ciplink_version();
     }

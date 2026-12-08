@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "ciplink"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "async-opcua",
  "chacha20poly1305",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "ciplink-ffi"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "ciplink",
  "ciplink-server",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "ciplink-node"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "ciplink",
  "ciplink-server",
@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "ciplink-py"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "ciplink",
  "ciplink-server",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "ciplink-server"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "async-opcua",
  "async-trait",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "ciplink-sim"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "async-opcua",
  "ciplink",

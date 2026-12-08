@@ -17,7 +17,7 @@ var abiErr = abiMismatch(LibraryABIVersion(), ABIVersion)
 // LibraryABIVersion is the C ABI version of the loaded native library.
 func LibraryABIVersion() uint32 { return uint32(C.ciplink_abi_version()) }
 
-// Version is the native library's version, such as "0.3.7".
+// Version is the native library's version, such as "0.4.0".
 func Version() string { return C.GoString(C.ciplink_version()) }
 
 func abiMismatch(library uint32, expected uint32) error {

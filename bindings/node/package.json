@@ -1,6 +1,6 @@
 {
   "name": "ciplink",
-  "version": "0.3.7",
+  "version": "0.4.0",
   "description": "Industrial PLC driver for Node.js: Allen-Bradley Logix, SLC and CIP, Modbus TCP/RTU, Siemens S7comm-plus and classic S7, and OPC UA, on the ciplink Rust core",
   "license": "MIT",
   "author": "Rowan Ramamurthy",
