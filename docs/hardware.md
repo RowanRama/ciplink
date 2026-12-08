@@ -8,12 +8,14 @@ Every row below is a dated run of ciplink on a real device; the [simulator](simu
 |---|---|---|---|---|---|---|---|
 | Logix | ControlLogix 5560 (1756-L63) | 20.19 | EtherNet/IP (CIP) | read-only parity with the reference driver (tag list upload, info, reads of every tag, struct members, missing tags, clock, descriptions, lazy tags, tag cache file), 2 min soak; tests/online reads and writes of every tag type in tests/pycomm3.L5X | pass | 2026-12-08 | 0.3.7 |
 | Logix | GuardLogix 5580 controller | 37.13 | EtherNet/IP (CIP) | read-only parity with the reference driver: tag list upload, controller info, reads of every scalar and array tag and of struct members, missing tags, clock, tag table check, descriptions, lazy tags, tag cache file | pass | 2026-10-20 | 0.3.0 |
+| Siemens S7 (classic) | CPU 1212C (S7-1200 / S7-1500 with PUT/GET) | V2.2.0 | S7comm (ISO-on-TCP) | tools/hw/s7_readonly.py with a 2 min soak; reads and writes of every type of a standard-access DB, M area, inputs and outputs read only | pass | 2026-12-08 | 0.3.7 |
 | Siemens S7-1500 / S7-1200 | S7-1500 F-CPU | V3.1 | S7comm-plus (TLS 1.3) | bench checks: TLS connect and certificate pinning, browse, reads over every type of the program, 60 s idle with keep-alive | pass | 2026-11-19 | 0.3.7 (pre-release) |
 
 Notes:
 
 - 2026-12-08, ControlLogix 5560 (1756-L63): tools/hw/readonly_parity.py: all 23 steps (384 request frames) byte-identical to the reference driver, no result or value differences; soak: 275 cycles of all 224 tags, no errors or reconnects, 279-541 ms a cycle. tests/online in Run mode: 592 of 593 pass, every write included; the failure is the test project's own race (one rung clears read_bool_ary1[0..63] and a later rung sets bit 45, so reads between them see it false about 12% of the time, the same for every read form).
 - 2026-10-20, GuardLogix 5580 controller: tools/hw/readonly_parity.py: all 23 steps (383 request frames) byte-identical to the reference driver (v0.2.0), no result mismatches; the 77 value-only differences are live data changing between the two runs.
+- 2026-12-08, CPU 1212C (S7-1200 / S7-1500 with PUT/GET): tools/hw/s7_readonly.py: all steps pass; soak 12,718 cycles, no errors or reconnects, 7.6-14.9 ms a cycle. A test script on a DB with every type firmware V2.2 has (BOOL to LREAL, CHAR, STRING, TIME, DATE, TOD, DTL, BOOL/INT/REAL arrays): 52 of 52 checks pass, reads singly and in one call equal the start values and an independent decoding of the raw bytes; every type written, read back and restored; 1,000 bytes of M area and 100 tags in one call split across the 240-byte PDU; a missing DB (0x0A) and an address past the end (0x05) fail only their own tag. Firmware V2.2 has no S7comm-plus with TLS, so only the classic driver applies to this CPU.
 - 2026-11-19, S7-1500 F-CPU: Browse: 92 data blocks and 1,011 types in 2.6 s, all 18,633 symbols resolve as captured. 251 names read in one call (three requests, 92 ms). Two read bugs found on the bench were fixed before the release (whole structures need CRC 0; arrays of structures arrive packed). One BOOL was toggled and restored with permission. Not verified: multi-dimensional element order, arrays of DTL, string-array offsets.
 
 ## No hardware results yet
@@ -32,7 +34,6 @@ Supported by the drivers, but not yet run on a real device. *Simulator only*: ev
 | Modbus | Modbus RTU on a serial port | Modbus RTU | untested |
 | Siemens S7-1500 / S7-1200 | S7-1200 | S7comm-plus (TLS 1.3) | simulator only |
 | Siemens S7 (classic) | S7-300 / S7-400 | S7comm (ISO-on-TCP) | simulator only |
-| Siemens S7 (classic) | S7-1200 / S7-1500 with PUT/GET | S7comm (ISO-on-TCP) | simulator only |
 | CIP | Other EtherNet/IP devices (generic messages, identity, browsing) | EtherNet/IP (CIP) | simulator only |
 | OPC UA | OPC UA servers (PLCs, gateways) | OPC UA (opc.tcp) | simulator only |
 
