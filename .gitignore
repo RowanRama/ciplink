@@ -81,4 +81,4 @@ tests/**/.hypothesis/
 /.extended-properties-results/
 
 # Rust
-/target/
+/target*/
