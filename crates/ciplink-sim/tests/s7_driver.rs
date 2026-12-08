@@ -401,6 +401,7 @@ fn cpu_identity_from_szl() {
 
 #[test]
 fn a_wrong_slot_is_refused() {
+    // another TSAP closes the TCP connection without a COTP reply, as an S7-1500 resets it: refused too
     let (sim, server) = start(r#"{"s7": {"remote_tsap": 258}}"#);
     let d = driver(&server); // rack 0 slot 1: TSAP 0x0101
     assert!(!d.open().unwrap());
@@ -649,4 +650,124 @@ fn garbage_closes_the_connection_and_the_simulator_keeps_serving() {
     let d = driver(&server);
     assert!(d.open().unwrap());
     assert_eq!(value(&d, "MW10"), Value::UInt(7));
+}
+
+#[test]
+fn a_count_of_one_is_a_list_of_one() {
+    let (sim, server) = start(CONFIG);
+    let d = driver(&server);
+    assert!(d.open().unwrap());
+    sim.set_bytes(DB1, 40, &[0x00, 0x2A, 0x01]).unwrap();
+    let r = d
+        .read(&["DB1.DBW40:INT{1}", "DB1.DBW40:INT", "DB1.DBX42.0{1}"])
+        .unwrap();
+    assert_eq!(r[0].value, Some(Value::Array(vec![Value::Int(42)])));
+    assert_eq!(r[0].data_type.as_deref(), Some("INT[1]"));
+    assert_eq!(r[1].value, Some(Value::Int(42)));
+    assert_eq!(r[1].data_type.as_deref(), Some("INT"));
+    assert_eq!(r[2].value, Some(Value::Array(vec![Value::Bool(true)])));
+    write_ok(&d, "DB1.DBW40:INT{1}", Value::Array(vec![Value::Int(-2)]));
+    assert_eq!(sim.bytes(DB1, 40, 2).unwrap(), [0xFF, 0xFE]);
+    let r = d
+        .write(&[("DB1.DBW40:INT{1}", Value::Int(5))])
+        .unwrap()
+        .remove(0);
+    assert_eq!(r.error.unwrap().kind, ErrorKind::BadValue);
+    assert_eq!(r.data_type.as_deref(), Some("INT[1]"));
+    assert_eq!(
+        sim.bytes(DB1, 40, 2).unwrap(),
+        [0xFF, 0xFE],
+        "nothing written"
+    );
+}
+
+#[test]
+fn invalid_dates_and_times_in_the_cpu_fail_their_tag() {
+    let (sim, server) = start(CONFIG);
+    let d = driver(&server);
+    assert!(d.open().unwrap());
+    // DTL month 13 at 100, an all-zero DT at 112, TOD 0xFFFFFFFF at 120, a valid DT at 124
+    sim.set_bytes(DB1, 100, &[0x07, 0xEA, 13, 7, 2, 12, 34, 56, 0, 0, 0, 0])
+        .unwrap();
+    sim.set_bytes(DB1, 120, &[0xFF; 4]).unwrap();
+    sim.set_bytes(DB1, 124, &[0x24, 0x03, 0x15, 0x13, 0x45, 0x30, 0x12, 0x36])
+        .unwrap();
+    let r = d
+        .read(&[
+            "DB1.DBB100:DTL",
+            "DB1.DBB112:DT",
+            "DB1.DBD120:TOD",
+            "DB1.DBB124:DT",
+        ])
+        .unwrap();
+    for (result, why) in r.iter().zip([
+        "invalid DTL from the PLC: month 13",
+        "invalid DATE_AND_TIME from the PLC: month 0",
+        "invalid TIME_OF_DAY from the PLC",
+    ]) {
+        let e = result.error.as_ref().expect(why);
+        assert_eq!(e.kind, ErrorKind::BadValue, "{}", result.tag);
+        assert!(e.message.contains(why), "{}: {}", result.tag, e.message);
+        assert_eq!(result.value, None);
+        assert!(result.data_type.is_some());
+    }
+    assert_eq!(
+        r[3].value,
+        Some(Value::String("2024-03-15T13:45:30.123".into()))
+    );
+    assert!(d.connected(), "a per-tag error keeps the link");
+}
+
+#[test]
+fn writes_out_of_the_type_range_are_refused() {
+    let (sim, server) = start(CONFIG);
+    let d = driver(&server);
+    assert!(d.open().unwrap());
+    let r = d
+        .write(&[
+            ("DB1.DBD0:REAL", Value::LReal(1e39)),
+            (
+                "DB1.DBB100:DTL",
+                Value::String("2262-04-12T00:00:00".into()),
+            ),
+            ("DB1.DBW112:DATE", Value::String("2169-06-07".into())),
+        ])
+        .unwrap();
+    for result in &r {
+        assert_eq!(
+            result.error.as_ref().map(|e| e.kind),
+            Some(ErrorKind::BadValue),
+            "{}",
+            result.tag
+        );
+    }
+    assert_eq!(
+        value(&d, "DB1.DBD0:REAL"),
+        Value::Real(1.5),
+        "nothing written"
+    );
+    write_ok(&d, "DB1.DBD4:REAL", Value::LReal(f64::INFINITY));
+    assert_eq!(value(&d, "DB1.DBD4:REAL"), Value::Real(f32::INFINITY));
+    write_ok(&d, "DB1.DBW112:DATE", Value::String("2169-06-06".into()));
+    assert_eq!(sim.bytes(DB1, 112, 2).unwrap(), [0xFF, 0xFF]);
+    let last = "2262-04-11T23:47:16.854775807";
+    write_ok(&d, "DB1.DBB100:DTL", Value::String(last.into()));
+    assert_eq!(value(&d, "DB1.DBB100:DTL"), Value::String(last.into()));
+}
+
+#[test]
+fn keep_alive_error_replies_keep_the_link() {
+    // a CPU that answers Read SZL with an error, as a LOGO! or an S7-200 may
+    let (sim, server) = start(r#"{"s7": {"read_szl": false}}"#);
+    let session = SessionOptions {
+        keep_alive: Some(Duration::from_millis(50)),
+        ..SessionOptions::default()
+    };
+    let d = driver_with(&server, S7Options::default(), session);
+    assert!(d.open().unwrap());
+    let before = sim.requests();
+    wait_for("keep-alive requests", || sim.requests() >= before + 3);
+    assert!(d.connected());
+    assert_eq!(d.stats().reconnects, 0, "no reconnect");
+    assert_eq!(d.cpu_info().unwrap().order_number, None);
 }

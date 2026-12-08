@@ -20,15 +20,15 @@ committed; every example on this page is invented.
 | Where | `crates/ciplink/src/s7plus/`, all new files. The only shared-file edits are one `pub mod s7plus;` line, two dependencies, and the binding/server registration points listed in [Merge points](#merge-points). |
 | Session | `S7Plus` (the protocol state) implements the crate-private `Protocol` trait; `S7PlusDriver` wraps `Session<S7Plus>` exactly as `LogixDriver` wraps `Session<Logix>`. Queue, merged reads, handles, subscriptions, reconnect and callbacks are the session core's, unchanged. |
 | Requests in flight | One at a time (spec 6.8 default). The session thread is already strictly sequential. |
-| Names | TIA style: `Line1.Conveyor.Speed`, `Line1.Items[3].Weight`, `Line1.Grid` (n-dim arrays whole only), PLC tags (I/Q/M) by their bare name (`StartButton`). Double quotes around a segment are accepted and stripped (`"Line1".Speed`). Exact match first, then case-insensitive. |
-| Address | Resolved from the browsed symbol tree: access area + LIDs + symbol CRC (from the vartype member CRCs, spec 11.7). CRC 0 for any path with an array index (spec 11.7 defines no CRC for index LIDs). |
+| Names | TIA style: `Line1.Conveyor.Speed`, `Line1.Items[3].Weight`, `Line1.Grid` (n-dim arrays whole or by element, `Line1.Grid[1,2]`), PLC tags (I/Q/M) by their bare name (`StartButton`). Double quotes around a segment are accepted and stripped (`"Line1".Speed`). Exact match first, then case-insensitive. |
+| Address | Resolved from the browsed symbol tree: access area + LIDs + symbol CRC (from the vartype member CRCs, spec 11.7). An element carries its array's CRC (the CPU checks it, spec 11.7); a whole STRUCT / UDT takes CRC 0, and its packed reply must be of the type RID and interface timestamp the tree has, else it counts as -17. An address whose check the CPU refuses right after a browse goes unchecked (CRC 0, no type check) for the driver's life, with a warning. |
 | Batching | At most `max_read` items per GetMultiVariables and `max_write` per SetMultiVariables, both read from system limits LIDs 1000 / 1001 at connect (100 on the bench CPU; 100 if the limits read fails). Writes are also capped at 60,000 encoded bytes per request (one frame, spec 5). |
 | Reads merge | `merges_reads()` is true: item failures are per item, so one caller's bad tag never fails another's. |
 | Values | Onto the existing `Value` enum; no new variant. BYTE/WORD/DWORD/LWORD as `USInt`/`UInt`/`UDInt`/`ULInt`, TIME and S5TIME as `DInt` ms, LTIME as `LInt` ns, every date/time-of-day type as an ISO 8601 `String`, STRING/WSTRING/CHAR/WCHAR as `String`, whole structs as `Struct`, arrays as `Array`. `data_type` carries the S7 type name (`"WORD"`, `"DTL"`, `"REAL[50]"`). |
 | Writes | Scalars, strings, date/time types, DTL, array elements and whole elementary arrays (not BOOL arrays). Whole structs and whole BOOL arrays are refused locally (`BadRequest`, "write the members / elements"): both are untested on a CPU (spec 17.3). |
 | TLS | rustls 0.23, `ring` provider, TLS 1.3 only, AES-256-GCM and AES-128-GCM, no SNI (IP server name), no ALPN, no resumption. Chain and name checks off; the TLS 1.3 CertificateVerify signature is still checked. The certificate's SHA-256 fingerprint is exposed; option `tls_fingerprint` pins it (mismatch fails `open`). |
 | Browse | On `open` by default (`init_tags`, as Logix): DB list (filtered Explore), DB type RIDs (LID 1 reads), all type info (Explore RID 537), the three captured requests byte for byte. With `init_tags = false`, the first request that needs a name browses. |
-| Reconnect | Full new link (COTP, InitSsl, TLS, session). The symbol table is kept unless the session's ServerSessionVersion changed. Item errors that mean "program changed" (CRC mismatch -17, LID missing -255) re-browse once and retry the read's failed items once; writes are never retried. |
+| Reconnect | Full new link (COTP, InitSsl, TLS, session). The symbol table is kept unless the session's ServerSessionVersion changed. Item errors that mean "program changed" (CRC mismatch -17, LID missing -255) re-browse once (at most once a minute) and send the failed items again once, reads and writes alike. A request refused whole (a negative return value without item errors) fails each of its items and keeps the link. |
 | Keep-alive | Default 15 s idle (spec 10.7: 10 to 20 s; Logix keeps 30 s). The request is the captured protection-level read (GetVarSubStreamed, attribute 1842 of the session object). TCP keep-alive as in `TcpTransport`. |
 | Errors | Item errors by their low 16 bits: -255 and -61 `NotFound`, -17 `TableChanged`, others `Device` with the full 64-bit value in the message. Anything the spec calls fatal (Error PDU, negative return value, sequence or integrity mismatch, parse failure, TLS or socket error) is `Error::Comm` and drops the link, so the session reconnects. |
 | Simulator | `ciplink-sim` gains an S7comm-plus device (TCP only, `127.0.0.1`), with a TLS server certificate generated at start (rcgen, `ring`), invented DBs and types from JSON, and faults. |
@@ -403,7 +403,8 @@ the counts.
 3. Address: area (0x8A0E0000 + DB number, or 80 / 81 / 82), sub-area (2550 for a DB, 3736 for an area), LIDs.
 4. CRC (spec 11.7): if no segment has an index, CRC-32 (poly 0xF4ACFB13, init 0, MSB first, no final XOR) over
    member CRC 1 as 4 bytes LE, then for each further segment `89` + its member CRC LE. The member CRCs come from
-   the vartype lists, never recomputed from names. With an index anywhere, CRC 0.
+   the vartype lists, never recomputed from names. An index adds nothing (an element carries its array's CRC);
+   a leaf of softdatatype 17 (a whole STRUCT / UDT, also as an element) takes CRC 0.
 5. The result (`Address { area, sub_area, lids, crc, leaf: TypeRef }`) is cached by the exact name string.
 
 A name that does not resolve is that tag's `TagError` (`NotFound`, or `BadRequest` for syntax), the other tags are
@@ -441,7 +442,8 @@ write(items):
   chunk by max_write items and 60,000 encoded bytes
   per chunk: SetMultiVariables (object ID 0, addresses, then values numbered 1..n, fill 00, qualifier,
              set-integrity); response error list -> TagError per failed item
-  -17 / -255 on a write: TableChanged / NotFound, `stale = true` (browse before the next request); never resent
+  -17 / -255 on a write: browse (at most once a minute) and send those items again once; else TableChanged /
+             NotFound and `stale = true` (browse before the next request)
   a written item's TagResult carries the value as given (as Logix does)
 ```
 

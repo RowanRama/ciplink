@@ -262,6 +262,12 @@ impl S7PlusSimulator {
         shared.device.config.project_version = shared.device.config.project_version.wrapping_add(1);
     }
 
+    /// Simulates a download that changes the interface of the user type (UDT) `name`: packed values of it carry
+    /// a new interface timestamp, as after a member was inserted. False if there is no such type.
+    pub fn change_type(&self, name: &str) -> bool {
+        self.lock().device.model.change_type(name)
+    }
+
     /// The number of S7comm-plus requests received so far (InitSsl excluded).
     pub fn requests(&self) -> u64 {
         self.lock().device.requests

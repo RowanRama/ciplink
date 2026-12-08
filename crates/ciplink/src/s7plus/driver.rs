@@ -1,7 +1,7 @@
 //! The S7comm-plus protocol state on the session core (`S7Plus`) and the public driver (`S7PlusDriver`).
 
 use crate::CommKind;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,7 +14,7 @@ use super::codec::{Cursor, Payload, Scalar, Struct, WireValue};
 use super::link::Link;
 use super::pdu::{Explore, ItemAddress, error_code, ids};
 use super::tls::{self, Fingerprint, SeenFingerprint};
-use super::types::{CpuInfo, S7Symbol, S7Tag, S7Type};
+use super::types::{CpuInfo, S7Symbol, S7Tag, S7Type, sdt};
 use super::values;
 use crate::cip::TagResult;
 use crate::session::{Protocol, Session, SessionOptions, Traffic};
@@ -98,7 +98,7 @@ fn fatal(e: Error) -> Error {
 }
 
 fn not_connected() -> Error {
-    Error::comm(CommKind::NotConnected, "S7comm-plus not connected")
+    Error::comm(CommKind::NotConnected, "not connected: call open() first")
 }
 
 /// A TagError for an item error (spec 12): classified by its low 16 bits.
@@ -179,6 +179,67 @@ fn session_firmware(version: &[u8]) -> Option<String> {
 /// Low 16 bits of the item error a CPU gives for a whole array of structures it will not send in one piece,
 /// while its elements read (spec 11.6).
 const TOO_LARGE: i16 = -47;
+/// A whole array of structures refused as too large is read element by element up to this many elements; a
+/// larger one keeps the item error (a PLC's declared count is not trusted to size a request list).
+const MAX_ELEMENT_READS: u64 = 100_000;
+/// The item error of a symbol CRC mismatch (spec 11.7, 12); also given to a whole structure whose packed value
+/// has another type than the symbols say.
+const CRC_MISMATCH: u64 = 0x8009_8900_12C9_FFEF;
+
+/// What identifies an address for [`S7Plus::unchecked`]: area, sub-area and LIDs.
+type CheckKey = (u32, u32, Vec<u32>);
+
+fn check_key(item: &ItemAddress) -> CheckKey {
+    (item.area, item.sub_area, item.lids.clone())
+}
+
+/// True if `v`, read for a whole structure (or an array of them, or one element of one) that `a` names with CRC
+/// 0, is not a packed value of the type and interface version the symbols say: the program changed. A whole
+/// structure takes no CRC (spec 11.7), so this is its only check. A packed value carries its type and the type's
+/// interface timestamp (spec 13.4, attribute 529); after a download, the old address may also hold a scalar of
+/// another member, which is no packed value at all (seen on a CPU 1516).
+fn other_type(tree: &SymbolTree, a: &Address, v: &WireValue) -> bool {
+    if a.item.crc != 0 || a.leaf.softdatatype != sdt::STRUCT {
+        return false;
+    }
+    let Some(t) = a.leaf.layout.relation.and_then(|rid| tree.types.get(&rid)) else {
+        return false;
+    };
+    let ours = |s: &Scalar| match s {
+        Scalar::Struct(s) => match s.as_ref() {
+            Struct::Packed { id, timestamp, .. } => {
+                same_type(*id, t.rid) && *timestamp == t.timestamp
+            }
+            Struct::Normal { .. } => false,
+        },
+        _ => false,
+    };
+    match &v.payload {
+        Payload::Scalar(s) => !ours(s),
+        Payload::Array(items) => items.is_empty() || !items.iter().all(ours),
+        _ => true,
+    }
+}
+
+/// A packed value's type id names type `rid`: equal, or the same PLC data type in another form (spec 13.5).
+fn same_type(id: u32, rid: u32) -> bool {
+    id == rid
+        || (ids::UDT_RID_FORMS.contains(&(id & 0xFFFF_0000))
+            && ids::UDT_RID_FORMS.contains(&(rid & 0xFFFF_0000))
+            && id & 0xFFFF == rid & 0xFFFF)
+}
+
+/// One write ready to send.
+struct PendingWrite {
+    /// Its position in the call.
+    pos: usize,
+    /// The CPU checks its CRC (it is not in [`S7Plus::unchecked`]).
+    checked: bool,
+    item: ItemAddress,
+    wire: WireValue,
+    /// Its encoded size in a request.
+    bytes: usize,
+}
 /// FB instances inside FB instances are read member by member this deep at most.
 const MAX_FB_DEPTH: usize = 8;
 
@@ -188,6 +249,9 @@ const MAX_FB_DEPTH: usize = 8;
 struct Failure {
     code: u64,
     at: String,
+    /// The error itself when it is not an item error: a request the PLC refused whole, or a value no type can
+    /// hold.
+    error: Option<TagError>,
 }
 
 impl Failure {
@@ -195,19 +259,38 @@ impl Failure {
         Failure {
             code,
             at: String::new(),
+            error: None,
+        }
+    }
+
+    /// An item of a request the PLC refused whole (a negative return value without item errors).
+    fn refused(e: &Error) -> Self {
+        Failure {
+            code: 0,
+            at: String::new(),
+            error: Some(TagError::new(e.to_string(), ErrorKind::Device)),
+        }
+    }
+
+    /// A value the PLC sent that its type cannot hold (a DTL of month 13).
+    fn invalid(e: TagError) -> Self {
+        Failure {
+            code: 0,
+            at: String::new(),
+            error: Some(e),
         }
     }
 
     /// The same failure seen one step up, from the part `step` names.
     fn at(self, step: &str) -> Self {
         Failure {
-            code: self.code,
             at: format!("{step}{}", self.at),
+            ..self
         }
     }
 
     fn error(&self, tag: &str) -> TagError {
-        let mut e = item_error(self.code);
+        let mut e = self.error.clone().unwrap_or_else(|| item_error(self.code));
         if !self.at.is_empty() {
             e.message = format!("{tag}{}: {}", self.at, e.message);
         }
@@ -306,14 +389,20 @@ pub(crate) struct S7Plus {
     session_version: Option<Vec<u8>>,
     /// Struct 306 of the session the tree was browsed in.
     browsed_version: Option<Vec<u8>>,
-    /// The tree was browsed on the current link. Indexed names carry CRC 0, so the PLC cannot catch an index
-    /// computed from an old tree: they browse first after a reconnect that kept the tree.
+    /// The tree was browsed on the current link. An element's CRC is its array's, which leaves out the upper
+    /// bounds of a multi-dimensional array (spec 11.7), so the PLC may not catch an index computed from an old
+    /// tree: indexed names browse first after a reconnect that kept the tree.
     checked: bool,
     tree: Option<Arc<SymbolTree>>,
     /// +1 each browse whose result differs.
     tree_generation: u64,
     /// A write saw a CRC / LID error: browse before the next request.
     stale: bool,
+    /// The current read or write browsed: a CRC refused now is a rule this CPU does not follow, not a change.
+    fresh: bool,
+    /// Addresses whose program-change check (CRC, or a whole structure's type) the PLC refused right after a
+    /// browse: sent with CRC 0 and not checked, for the life of the driver.
+    unchecked: HashSet<CheckKey>,
     last_error_browse: Option<Instant>,
     /// Names resolved with the current tree (misses are not kept), at most `resolved_cap`.
     resolved: HashMap<String, Address>,
@@ -342,6 +431,8 @@ impl S7Plus {
             tree: None,
             tree_generation: 0,
             stale: false,
+            fresh: false,
+            unchecked: HashSet::new(),
             last_error_browse: None,
             resolved: HashMap::new(),
             resolved_cap: RESOLVED_CAP,
@@ -364,6 +455,25 @@ impl S7Plus {
         let link = self.link.as_mut().ok_or_else(not_connected)?;
         match f(link) {
             Ok(v) => Ok(v),
+            Err(e @ Error::Request { .. }) => Err(e),
+            Err(e) => {
+                self.set_link(None);
+                Err(fatal(e))
+            }
+        }
+    }
+
+    /// As [`io`](Self::io) for a Get/SetMultiVariables: a request the PLC refused whole (a negative return
+    /// value without item errors, spec 12) keeps the link and comes back as the inner error, for its items to
+    /// fail one by one.
+    fn request<R>(
+        &mut self,
+        f: impl FnOnce(&mut Link) -> Result<R>,
+    ) -> Result<std::result::Result<R, Error>> {
+        let link = self.link.as_mut().ok_or_else(not_connected)?;
+        match f(link) {
+            Ok(v) => Ok(Ok(v)),
+            Err(e @ Error::Response { .. }) => Ok(Err(e)),
             Err(e @ Error::Request { .. }) => Err(e),
             Err(e) => {
                 self.set_link(None);
@@ -508,6 +618,7 @@ impl S7Plus {
         self.browsed_version.clone_from(&self.session_version);
         self.checked = true;
         self.stale = false;
+        self.fresh = true;
         self.resolved.clear();
         Ok(changed)
     }
@@ -553,9 +664,24 @@ impl S7Plus {
         }
     }
 
+    /// The item address `a` is sent with: its CRC, or 0 once the CPU refused the check for it
+    /// ([`unchecked`](Self::unchecked)).
+    fn wire_item(&self, a: &Address) -> ItemAddress {
+        let mut item = a.item.clone();
+        if self.unchecked.contains(&check_key(&item)) {
+            item.crc = 0;
+        }
+        item
+    }
+
+    /// True if a program change at `a` is detected: by the CPU (its CRC), or here (a whole structure's type).
+    fn is_checked(&self, a: &Address) -> bool {
+        !self.unchecked.contains(&check_key(&a.item))
+    }
+
     /// Reads `addresses` in requests of at most `max_read`, one result per address in order. A whole array of
     /// structures the PLC refuses as too large (item error -47, spec 11.6) is read element by element and
-    /// assembled.
+    /// assembled. A request the PLC refuses whole fails each of its items and keeps the link.
     fn read_addresses(
         &mut self,
         tree: &SymbolTree,
@@ -564,15 +690,53 @@ impl S7Plus {
         let mut reads: Vec<Option<ItemRead>> = vec![None; addresses.len()];
         let limit = self.max_read.max(1);
         for (k, chunk) in addresses.chunks(limit).enumerate() {
-            let items: Vec<ItemAddress> = chunk.iter().map(|a| a.item.clone()).collect();
-            let reply = self.io(|l| l.get_multi(&items))?;
+            let items: Vec<ItemAddress> = chunk.iter().map(|a| self.wire_item(a)).collect();
+            let reply = match self.request(|l| l.get_multi(&items))? {
+                Ok(reply) => reply,
+                Err(refused) => {
+                    for i in 0..chunk.len() {
+                        reads[k * limit + i] = Some(Err(Failure::refused(&refused)));
+                    }
+                    continue;
+                }
+            };
             for (n, v) in reply.values {
                 let i = self.reply_index(chunk.len(), n)?;
-                reads[k * limit + i] = Some(Ok(values::decode(tree, &chunk[i], &v)));
+                let a = &chunk[i];
+                reads[k * limit + i] = Some(if self.is_checked(a) && other_type(tree, a, &v) {
+                    Err(Failure::new(CRC_MISMATCH))
+                } else {
+                    values::read_value(tree, a, &v).map_err(Failure::invalid)
+                });
             }
             for (n, code) in reply.errors {
                 let i = self.reply_index(chunk.len(), n)?;
                 reads[k * limit + i] = Some(Err(Failure::new(code)));
+            }
+        }
+        // A check refused right after this request browsed is a rule this CPU does not follow (spec 11.7 has
+        // types it was never tried on), not a program change: those addresses go unchecked from now on.
+        if self.fresh {
+            let refused: Vec<usize> = (0..addresses.len())
+                .filter(|&i| {
+                    self.is_checked(&addresses[i])
+                        && matches!(&reads[i], Some(Err(f)) if error_code(f.code) == -17)
+                })
+                .collect();
+            if !refused.is_empty() {
+                for &i in &refused {
+                    log::warn!(
+                        "S7comm-plus: the PLC refuses the program-change check of {} although the symbols are \
+                         fresh; it is read without the check from now on",
+                        addresses[i].item.access()
+                    );
+                    self.unchecked.insert(check_key(&addresses[i].item));
+                }
+                let again: Vec<Address> = refused.iter().map(|&i| addresses[i].clone()).collect();
+                let mut results = self.read_addresses(tree, &again)?.into_iter();
+                for i in refused {
+                    reads[i] = results.next();
+                }
             }
         }
         let refused: Vec<usize> = (0..addresses.len())
@@ -580,8 +744,8 @@ impl S7Plus {
                 let a = &addresses[i];
                 matches!(&reads[i], Some(Err(f)) if error_code(f.code) == TOO_LARGE)
                     && a.leaf.layout.is_struct_array()
-                    && a.leaf.layout.counts.len() == 1
                     && !a.element
+                    && a.leaf.layout.total() <= MAX_ELEMENT_READS
             })
             .collect();
         if !refused.is_empty() {
@@ -600,14 +764,16 @@ impl S7Plus {
             let mut element_reads = self.read_addresses(tree, &elements)?.into_iter();
             for i in refused {
                 let a = &addresses[i];
-                let low = i64::from(a.leaf.layout.lower.first().copied().unwrap_or(0));
                 let mut values = Vec::new();
                 let mut failure = None;
                 for e in 0..a.leaf.layout.total() {
                     match element_reads.next() {
                         Some(Ok((value, _))) => values.push(value),
                         Some(Err(f)) => {
-                            failure.get_or_insert(f.at(&format!("[{}]", low + e as i64)));
+                            failure.get_or_insert(f.at(&format!(
+                                "[{}]",
+                                browse::index_label(&a.leaf.layout, e as u32)
+                            )));
                         }
                         None => break,
                     }
@@ -676,23 +842,32 @@ impl S7Plus {
         Ok(changed)
     }
 
+    /// True if an item error that means the program changed may browse now (at most once per
+    /// `ERROR_BROWSE_INTERVAL`); records the browse.
+    fn error_browse_due(&mut self) -> bool {
+        let due = self
+            .last_error_browse
+            .is_none_or(|t| t.elapsed() >= ERROR_BROWSE_INTERVAL);
+        if due {
+            self.last_error_browse = Some(Instant::now());
+        }
+        due
+    }
+
     fn read_tags(&mut self, tags: &[&str]) -> Result<Vec<TagResult>> {
         if self.link.is_none() {
             return Err(not_connected());
         }
+        self.fresh = false;
         let tree = self.tree_for(tags)?;
         let mut out: Vec<Option<TagResult>> = vec![None; tags.len()];
         let all: Vec<usize> = (0..tags.len()).collect();
         let changed = self.read_positions(&tree, tags, &all, &mut out)?;
-        let due = self
-            .last_error_browse
-            .is_none_or(|t| t.elapsed() >= ERROR_BROWSE_INTERVAL);
-        if !changed.is_empty() && due {
+        if !changed.is_empty() && self.error_browse_due() {
             log::info!(
                 "S7comm-plus: {} items report a program change, browsing again",
                 changed.len()
             );
-            self.last_error_browse = Some(Instant::now());
             self.browse()?;
             let tree = self.tree()?;
             self.read_positions(&tree, tags, &changed, &mut out)?;
@@ -706,68 +881,151 @@ impl S7Plus {
             .collect())
     }
 
-    fn write_tags(&mut self, items: &[(&str, Value)]) -> Result<Vec<TagResult>> {
-        if self.link.is_none() {
-            return Err(not_connected());
-        }
-        let names: Vec<&str> = items.iter().map(|(tag, _)| *tag).collect();
-        let tree = self.tree_for(&names)?;
-        let mut out: Vec<TagResult> = Vec::with_capacity(items.len());
-        let mut ready: Vec<(usize, ItemAddress, WireValue, usize)> = Vec::new();
-        for (pos, (tag, value)) in items.iter().enumerate() {
-            let encoded = self
-                .resolve(&tree, tag)
-                .and_then(|a| Ok((values::encode(&tree, tag, &a, value)?, a)));
-            out.push(TagResult {
-                tag: (*tag).to_string(),
-                value: Some(value.clone()),
-                data_type: None,
-                error: None,
-            });
-            match encoded {
-                Ok((wire, a)) => {
-                    out[pos].data_type = Some(tree.data_type(&a));
-                    let mut size = Vec::new();
-                    a.item.encode(&mut size);
-                    wire.encode(&mut size);
-                    if size.len() + 5 > MAX_WRITE_BYTES {
-                        out[pos].error = Some(TagError::new(
-                            format!("{tag}: value too large for one request"),
-                            ErrorKind::BadRequest,
-                        ));
-                        continue;
-                    }
-                    ready.push((pos, a.item, wire, size.len() + 5));
+    /// Resolves and encodes the writes at `positions` into `out` (type, or the tag's error); returns those to
+    /// send.
+    fn prepare_writes(
+        &mut self,
+        tree: &SymbolTree,
+        items: &[(&str, Value)],
+        positions: &[usize],
+        out: &mut [TagResult],
+    ) -> Vec<PendingWrite> {
+        let mut ready = Vec::new();
+        for &pos in positions {
+            let (tag, value) = &items[pos];
+            out[pos].error = None;
+            let a = match self.resolve(tree, tag) {
+                Ok(a) => a,
+                Err(e) => {
+                    out[pos].error = Some(e);
+                    continue;
                 }
-                Err(e) => out[pos].error = Some(e),
+            };
+            out[pos].data_type = Some(tree.data_type(&a));
+            let wire = match values::encode(tree, tag, &a, value) {
+                Ok(wire) => wire,
+                Err(e) => {
+                    out[pos].error = Some(e);
+                    continue;
+                }
+            };
+            let item = self.wire_item(&a);
+            let mut size = Vec::new();
+            item.encode(&mut size);
+            wire.encode(&mut size);
+            if size.len() + 5 > MAX_WRITE_BYTES {
+                out[pos].error = Some(TagError::new(
+                    format!("{tag}: value too large for one request"),
+                    ErrorKind::BadRequest,
+                ));
+                continue;
             }
+            ready.push(PendingWrite {
+                pos,
+                checked: self.is_checked(&a),
+                item,
+                wire,
+                bytes: size.len() + 5,
+            });
         }
+        ready
+    }
+
+    /// Sends `ready` in requests of at most `max_write` items and `MAX_WRITE_BYTES`, setting each refused item's
+    /// error in `out`. Returns the positions whose item error means the program changed.
+    fn send_writes(&mut self, ready: &[PendingWrite], out: &mut [TagResult]) -> Result<Vec<usize>> {
+        let mut changed = Vec::new();
         let mut start = 0;
         while start < ready.len() {
             let mut end = start;
             let mut bytes = 0;
-            // every item fits alone (checked above), so each chunk takes at least one
+            // every item fits alone (checked in prepare_writes), so each chunk takes at least one
             while end < ready.len()
                 && end - start < self.max_write.max(1)
-                && bytes + ready[end].3 <= MAX_WRITE_BYTES
+                && bytes + ready[end].bytes <= MAX_WRITE_BYTES
             {
-                bytes += ready[end].3;
+                bytes += ready[end].bytes;
                 end += 1;
             }
             let chunk = &ready[start..end];
             let request: Vec<(ItemAddress, WireValue)> = chunk
                 .iter()
-                .map(|(_, a, w, _)| (a.clone(), w.clone()))
+                .map(|w| (w.item.clone(), w.wire.clone()))
                 .collect();
-            let reply = self.io(|l| l.set_multi(&request))?;
-            for (n, code) in reply.errors {
-                let pos = chunk[self.reply_index(chunk.len(), n)?].0;
-                if program_changed(code) {
-                    self.stale = true;
+            match self.request(|l| l.set_multi(&request))? {
+                Ok(reply) => {
+                    for (n, code) in reply.errors {
+                        let w = &chunk[self.reply_index(chunk.len(), n)?];
+                        if program_changed(code) {
+                            changed.push(w.pos);
+                        }
+                        out[w.pos].error = Some(item_error(code));
+                    }
                 }
-                out[pos].error = Some(item_error(code));
+                Err(refused) => {
+                    for w in chunk {
+                        out[w.pos].error = Some(Failure::refused(&refused).error(&out[w.pos].tag));
+                    }
+                }
             }
             start = end;
+        }
+        Ok(changed)
+    }
+
+    /// Writes `items`. An item refused because the program changed is written again after a browse (at most once
+    /// per `ERROR_BROWSE_INTERVAL`): a refused item was not written, and its name may now point elsewhere.
+    fn write_tags(&mut self, items: &[(&str, Value)]) -> Result<Vec<TagResult>> {
+        if self.link.is_none() {
+            return Err(not_connected());
+        }
+        self.fresh = false;
+        let names: Vec<&str> = items.iter().map(|(tag, _)| *tag).collect();
+        let tree = self.tree_for(&names)?;
+        let mut out: Vec<TagResult> = items
+            .iter()
+            .map(|(tag, value)| TagResult {
+                tag: (*tag).to_string(),
+                value: Some(value.clone()),
+                data_type: None,
+                error: None,
+            })
+            .collect();
+        let all: Vec<usize> = (0..items.len()).collect();
+        let ready = self.prepare_writes(&tree, items, &all, &mut out);
+        let changed = self.send_writes(&ready, &mut out)?;
+        if changed.is_empty() {
+            return Ok(out);
+        }
+        if !self.error_browse_due() {
+            self.stale = true;
+            return Ok(out);
+        }
+        log::info!(
+            "S7comm-plus: {} writes report a program change, browsing again",
+            changed.len()
+        );
+        self.browse()?;
+        let tree = self.tree()?;
+        let ready = self.prepare_writes(&tree, items, &changed, &mut out);
+        let refused = self.send_writes(&ready, &mut out)?;
+        // refused again right after the browse: a check this CPU does not follow (see read_addresses)
+        let unchecked: Vec<usize> = ready
+            .iter()
+            .filter(|w| w.checked && refused.contains(&w.pos))
+            .map(|w| {
+                log::warn!(
+                    "S7comm-plus: the PLC refuses the program-change check of {} although the symbols are \
+                     fresh; it is written without the check from now on",
+                    w.item.access()
+                );
+                self.unchecked.insert(check_key(&w.item));
+                w.pos
+            })
+            .collect();
+        if !unchecked.is_empty() {
+            let ready = self.prepare_writes(&tree, items, &unchecked, &mut out);
+            self.send_writes(&ready, &mut out)?;
         }
         Ok(out)
     }
@@ -929,18 +1187,22 @@ fn split_path(path: &str) -> Result<(String, u16)> {
 }
 
 /// A driver for Siemens S7-1500 / S7-1200 CPUs over S7comm-plus with TLS (secure PG/HMI communication,
-/// firmware 2.9 and later).
+/// S7-1500 firmware 2.9 and later, S7-1200 4.5 and later).
 ///
 /// Every call runs on the driver's [session](crate::session) thread, in queue order; concurrent reads are
 /// merged into one request list. A driver from [`new`](Self::new) reconnects in the background and keeps the
 /// link alive. Tag names are TIA style: `Line1.Conveyor.Speed`, `Line1.Items[3]`, PLC tags by their bare name;
-/// quotes around a segment are accepted. Multi-dimensional arrays are read and written whole only.
+/// quotes around a segment are accepted. A multi-dimensional array reads and writes whole (flat, last index
+/// fastest) or element by element (`Line1.Grid[2,5]`).
 ///
 /// Open, read, write, subscribe and the connection state are the [`Driver`](crate::Driver) trait's
 /// (`use ciplink::prelude::*;`). **Open** connects, creates a session, reads the limits and the CPU name and
 /// browses (unless `init_tags` is false); Ok(false) if the target refused the COTP connection. **Reads**: a name
-/// that does not resolve or an item the PLC refuses is that tag's error. **Writes**: a value that does not fit is
-/// that item's `BadValue`; whole structures (except DTL) and whole BOOL arrays are refused (`BadRequest`).
+/// that does not resolve or an item the PLC refuses is that tag's error; a request the PLC refuses whole fails
+/// each of its tags and keeps the link. An item refused because the program changed is browsed and sent again.
+/// **Writes**: a value that does not fit is that item's `BadValue`; whole structures (except DTL), whole arrays
+/// of structures, whole BOOL arrays and whole arrays of STRING, WSTRING, DATE_AND_TIME or DTL are refused
+/// (`BadRequest`): write their elements.
 pub struct S7PlusDriver {
     session: Session<S7Plus>,
     up: Arc<AtomicBool>,
@@ -1122,6 +1384,46 @@ mod tests {
         assert!(split_path("").is_err());
         assert!(split_path(":102").is_err());
         assert!(split_path("plc:x").is_err());
+    }
+
+    #[test]
+    fn a_whole_structure_must_come_back_as_a_packed_value_of_its_type() {
+        let tree = browse::tests::sample_tree();
+        let a = tree.resolve("Line1.Conveyor").expect("struct");
+        assert_eq!(a.item.crc, 0);
+        let rid = a.leaf.layout.relation.expect("relation");
+        let timestamp = tree.types[&rid].timestamp;
+        let packed = |id, timestamp| {
+            WireValue::scalar(Scalar::Struct(Box::new(Struct::Packed {
+                id,
+                timestamp,
+                flags: 2,
+                element_size: None,
+                data: vec![0; 8],
+            })))
+        };
+        assert!(!other_type(&tree, &a, &packed(rid, timestamp)));
+        assert!(
+            other_type(&tree, &a, &packed(rid, timestamp + 1)),
+            "interface changed"
+        );
+        assert!(
+            other_type(&tree, &a, &packed(rid + 1, timestamp)),
+            "another type"
+        );
+        // after a download the old address may name a scalar member
+        assert!(other_type(
+            &tree,
+            &a,
+            &WireValue::scalar(Scalar::Bool(true))
+        ));
+        // a member with its own CRC is the PLC's to check
+        let speed = tree.resolve("Line1.Conveyor.Speed").expect("member");
+        assert!(!other_type(
+            &tree,
+            &speed,
+            &WireValue::scalar(Scalar::Bool(true))
+        ));
     }
 
     #[test]
@@ -1341,6 +1643,58 @@ mod tests {
     }
 
     #[test]
+    fn a_cpu_that_refuses_element_crcs_falls_back_to_reading_them_unchecked() {
+        let plc = FakePlc::start();
+        let d = driver(&plc, SessionOptions::off(), None);
+        d.open().expect("open");
+        plc.lock().refuse_element_crcs = true;
+        let explores = count(&plc, function::EXPLORE);
+        let r = d.read(&["Line1.Items[5]"]).expect("read");
+        assert_eq!(r[0].value, Some(Value::UInt(5)), "{:?}", r[0].error);
+        assert_eq!(count(&plc, function::EXPLORE), explores + 2, "one browse");
+        // from now on sent with CRC 0: no more browses, writes too
+        let r = d.read(&["Line1.Items[5]"]).expect("read");
+        assert_eq!(r[0].value, Some(Value::UInt(5)), "{:?}", r[0].error);
+        let w = d
+            .write(&[("Line1.Items[5]", Value::UInt(7))])
+            .expect("write");
+        assert!(w[0].is_ok(), "{:?}", w[0].error);
+        assert_eq!(count(&plc, function::EXPLORE), explores + 2);
+        // other elements keep their check
+        let r = d.read(&["Line1.Items[6]"]).expect("read");
+        assert_eq!(
+            r[0].error_kind(),
+            Some(ErrorKind::TableChanged),
+            "not due again yet"
+        );
+    }
+
+    #[test]
+    fn a_request_the_plc_refuses_whole_fails_its_tags_and_keeps_the_link() {
+        let plc = FakePlc::start();
+        let d = driver(&plc, SessionOptions::off(), None);
+        d.open().expect("open");
+        let connections = plc.lock().connections;
+        plc.lock().refuse_requests = true;
+        let r = d.read(&["Line1.Count", "Line1.Items[2]"]).expect("read");
+        assert!(
+            r.iter().all(|r| r.error_kind() == Some(ErrorKind::Device)),
+            "{r:?}"
+        );
+        let w = d.write(&[("Line1.Count", Value::DInt(1))]).expect("write");
+        assert_eq!(w[0].error_kind(), Some(ErrorKind::Device));
+        assert!(
+            w[0].error
+                .as_ref()
+                .is_some_and(|e| e.message.contains("return value"))
+        );
+        plc.lock().refuse_requests = false;
+        let r = d.read(&["Line1.Count"]).expect("read");
+        assert!(r[0].is_ok(), "{:?}", r[0].error);
+        assert_eq!(plc.lock().connections, connections, "no reconnect");
+    }
+
+    #[test]
     fn a_program_change_heals_a_read_with_one_browse() {
         let plc = FakePlc::start();
         let d = driver(&plc, SessionOptions::off(), None);
@@ -1360,17 +1714,22 @@ mod tests {
     }
 
     #[test]
-    fn a_write_after_a_program_change_fails_once_and_the_next_request_browses() {
+    fn a_write_after_a_program_change_browses_and_is_sent_again() {
         let plc = FakePlc::start();
         let d = driver(&plc, SessionOptions::off(), None);
         d.open().expect("open");
         plc.lock().change_crc("Count");
-        let w = d.write(&[("Line1.Count", Value::DInt(1))]).expect("write");
-        assert_eq!(w[0].error_kind(), Some(ErrorKind::TableChanged));
         let explores = count(&plc, function::EXPLORE);
         let w = d.write(&[("Line1.Count", Value::DInt(1))]).expect("write");
         assert!(w[0].is_ok(), "{:?}", w[0].error);
-        assert_eq!(count(&plc, function::EXPLORE), explores + 2);
+        assert_eq!(count(&plc, function::EXPLORE), explores + 2, "one browse");
+        assert_eq!(d.tags_version(), 2);
+        // a second change within a minute is not browsed again: the item reports it, the next request browses
+        plc.lock().change_crc("Count");
+        let w = d.write(&[("Line1.Count", Value::DInt(1))]).expect("write");
+        assert_eq!(w[0].error_kind(), Some(ErrorKind::TableChanged));
+        let w = d.write(&[("Line1.Count", Value::DInt(1))]).expect("write");
+        assert!(w[0].is_ok(), "{:?}", w[0].error);
         plc.lock().values.remove("8A0E0005.C");
         let r = d.read(&["Line1.Count"]).expect("read");
         let message = r[0]

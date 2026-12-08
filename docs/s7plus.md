@@ -1,8 +1,8 @@
 # Siemens S7-1500 and S7-1200
 
 `S7PlusDriver` reads and writes the symbolic tags of Siemens S7-1500 and S7-1200 CPUs over S7comm-plus, the
-protocol TIA Portal and Siemens HMIs use. It needs **secure PG/HMI communication** (TLS 1.3, CPU firmware 2.9 or
-later; port 102). It runs on the same session as `LogixDriver`, so async calls, subscriptions, connection events,
+protocol TIA Portal and Siemens HMIs use. It needs **secure PG/HMI communication** (TLS 1.3; S7-1500
+firmware 2.9 or later, S7-1200 firmware 4.5 or later; port 102). It runs on the same session as `LogixDriver`, so async calls, subscriptions, connection events,
 reconnect and keep-alive work as described in [Async, subscriptions and reconnect](sessions.md).
 
 All names below are invented.
@@ -108,13 +108,20 @@ request that needs it). Then, without further I/O:
   (UDT) has its TIA name, taken from the PLC's block list; if any of the list's UDTs cannot be matched to a type
   for sure, all UDTs keep their type IDs (`0x91000005`), as do STRUCT members and FB interfaces;
 - `tag_list()` is the flat list an HMI tag browser shows: every member of every structure, elementary arrays as
-  one entry, with type, dimensions, access path, CRC and the HMI flags (visible, accessible, read-only);
+  one entry, with type, dimensions, access path, CRC and the HMI flags (visible, accessible, read-only). The flags
+  are reported, not enforced: a write to a member TIA marks read-only for HMIs is sent like any other;
 - `get_tag_info(name)` resolves one name the same way.
 
 `refresh_tags()` browses again and says whether anything changed, and `tags_version()` (`tags_version` in Python,
 `TagsVersion` in C#, `ciplink_s7plus_tags_version` in C) counts the browses whose result differed, without I/O. A
-program download is noticed on its own: the PLC refuses a stale address (symbol CRC), the driver browses once and
-the read is retried.
+program download is noticed on its own. Every address carries the symbol CRC of its path (an array element its
+array's), which the PLC checks, and the value of a whole structure is checked against its type and the type's
+interface version. A stale address is refused, the driver browses once and sends the read or write again (at most
+one such browse a minute; in between, the item fails with `table_changed`). Two changes are not caught: a download
+that only changes an upper bound of a multi-dimensional array, which no CRC covers, and a data block renumbered so
+that a name lands on a member of the same name and type in another block. Call `refresh_tags()` after such a
+download. If a CPU refuses the check of an address right after a browse, that address is read without it from then
+on and a warning is logged.
 
 `get_plc_info()` returns the CPU name, order number, serial number, hardware and firmware version, the TIA Portal
 version and project name, the protection level and the read / write item limits.
@@ -134,13 +141,19 @@ version and project name, the protection level and the read / write item limits.
 | ANY | bytes |
 | HW_ANY, HW_IO, ..., DB_ANY | unsigned integer |
 | structure, UDT, FB instance, IEC_TIMER, system types | dict of the members |
-| arrays | list (a BOOL array as one bool per element) |
+| arrays | list (a BOOL array as one bool per element, a STRING or date array as one string per element) |
 
-A result's type is the S7 type name: `"WORD"`, `"DTL"`, `"REAL[50]"`, `"DINT[4,16]"`.
+A result's type is the S7 type name: `"WORD"`, `"DTL"`, `"REAL[50]"`, `"STRING[2]"`, `"DINT[4,16]"`.
 
-Writes take the same forms. Not writable: whole structures (except DTL), whole arrays of structures, STRING,
+A value the PLC holds that its type cannot (a DTL of month 13 or an all-zero DATE_AND_TIME, written byte by byte
+or member by member; a TIME_OF_DAY past midnight) is that tag's `BadValue` error, such as `invalid DTL from the
+PLC: month 13`, rather than a date that looks right.
+
+Writes take the same forms. Not writable: whole structures (except DTL), whole arrays of structures, of STRING,
 WSTRING, DATE_AND_TIME or DTL, and whole BOOL arrays; write their members or elements instead. A value that does
-not fit the type is that tag's `BadValue` error; the other tags of the call are still written.
+not fit the type is that tag's `BadValue` error; the other tags of the call are still written. DATE holds
+1990-01-01 to 2169-06-06, DATE_AND_TIME 1990 to 2089, DTL and LDT 1970-01-01 to 2262-04-11T23:47:16.854775807. A
+REAL takes NaN and infinity, but a finite number beyond its range is `BadValue`, not infinity.
 
 ## Batching and limits
 
@@ -171,7 +184,8 @@ With a pin, a different certificate fails `open` with a `CommError` before anyth
 
 ## Not supported
 
-- The legacy non-TLS login (firmware before 2.9) and password-protected access (legitimation).
+- The legacy non-TLS login (S7-1500 firmware before 2.9, S7-1200 before 4.5) and password-protected access
+  (legitimation).
 - Member comments: only data block comments are read (`description` of a data block in `tags`).
 - Siemens trends and traces, alarms, and CPU start / stop or downloads.
 

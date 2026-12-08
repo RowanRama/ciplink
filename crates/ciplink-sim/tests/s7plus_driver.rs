@@ -1082,3 +1082,59 @@ fn an_fb_instance_reads_as_a_structure_of_its_members() {
     );
     d.close().expect("close");
 }
+
+/// Line1's first member is an array, so `change_program` changes the CRC its elements carry.
+const ARRAY_FIRST: &str = r#"{"s7plus": {
+  "types": {"Recipe": {"members": {"Speed": "REAL", "Count": "DINT"}}},
+  "dbs": [{"name": "Line1", "number": 5, "members": {
+    "Items": "ARRAY[1..5] OF INT",
+    "Recipe": "Recipe",
+    "Recipes": "ARRAY[1..3] OF Recipe"}}]
+}}"#;
+
+#[test]
+fn an_idle_driver_catches_a_program_change_on_elements_and_whole_structures() {
+    let (sim, server) = start(ARRAY_FIRST);
+    sim.set_value("Line1.Items[2]", &json!(22)).expect("set");
+    sim.set_value("Line1.Recipe.Count", &json!(9)).expect("set");
+    // nothing fails between the download and the driver's next request: each check must catch it alone
+    let d = open(&server);
+    let version = d.tags_version();
+    sim.change_program();
+    let w = d
+        .write(&[("Line1.Items[2]", Value::Int(23))])
+        .expect("write");
+    assert!(
+        w[0].is_ok(),
+        "an element write is refused, browsed and sent again: {:?}",
+        w[0].error
+    );
+    assert_eq!(d.tags_version(), version + 1);
+    assert_eq!(sim.value("Line1.Items[2]").expect("v"), json!(23));
+
+    let d = open(&server);
+    sim.change_program();
+    assert_eq!(value(&d, "Line1.Items[2]"), Value::Int(23));
+    assert_eq!(d.tags_version(), version + 1, "the browse found the change");
+
+    let d = open(&server);
+    let version = d.tags_version();
+    assert!(sim.change_type("Recipe"));
+    sim.record(true);
+    let r = d.read(&["Line1.Recipe", "Line1.Recipes"]).expect("read");
+    assert!(r.iter().all(|r| r.error.is_none()), "{r:?}");
+    match &r[0].value {
+        Some(Value::Struct(members)) => assert_eq!(members.get("Count"), Some(&Value::DInt(9))),
+        other => panic!("Line1.Recipe: {other:?}"),
+    }
+    assert_eq!(
+        d.tags_version(),
+        version + 1,
+        "a whole structure of a changed type browses"
+    );
+    assert!(
+        sim.take_received()
+            .iter()
+            .any(|p| function_of(p) == function::EXPLORE)
+    );
+}

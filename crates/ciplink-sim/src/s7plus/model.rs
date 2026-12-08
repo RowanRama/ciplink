@@ -190,7 +190,7 @@ impl Elem {
         }
     }
 
-    /// A string-like type that is an array on the wire (cannot be an array element here).
+    /// A string-like type that is an array on the wire (an array of them is one flat array).
     fn is_array_form(self) -> bool {
         matches!(self, Elem::String(_) | Elem::WString(_) | Elem::Dt)
     }
@@ -583,7 +583,7 @@ pub(crate) enum Shape {
     Leaf(Elem),
     /// A structure: STRUCT, UDT, DTL, IEC_TIMER (type RID).
     Struct(u32),
-    /// An array of a leaf (not a string) or of a structure; bounds in declared order.
+    /// An array of a leaf or of a structure; bounds in declared order.
     Array {
         elem: Box<Shape>,
         lower: Vec<i32>,
@@ -593,6 +593,16 @@ pub(crate) enum Shape {
 
 fn total(counts: &[u32]) -> u64 {
     counts.iter().map(|&c| u64::from(c)).product()
+}
+
+/// Bytes from one array element to the next: elements are aligned to 2 from 2 bytes on, but a STRING element of
+/// odd size is padded only in a standard (classic) block (a STRING[9] takes 11 bytes or 12, as on a CPU 1516).
+fn stride(elem: &Shape, size: u32, align: u32, classic: bool) -> u32 {
+    if matches!(elem, Shape::Leaf(_)) && !classic {
+        size
+    } else {
+        size.next_multiple_of(align)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -785,7 +795,7 @@ impl Builder {
                     Shape::Leaf(Elem::Bool) if classic => (n.div_ceil(8), 2),
                     other => {
                         let (size, align) = self.size_align(other, classic);
-                        (n * size.next_multiple_of(align), 2)
+                        (n * stride(other, size, align, classic), 2)
                     }
                 }
             }
@@ -839,9 +849,6 @@ impl Builder {
             let elem_text = &text[text.len() - elem.len()..];
             let elem = self.shape(elem_text, members, ids, allow_struct, classic)?;
             match &elem {
-                Shape::Leaf(e) if e.is_array_form() => {
-                    return Err(err("arrays of STRING, WSTRING and DT are not simulated"));
-                }
                 Shape::Struct(_) if counts.len() > 1 => {
                     return Err(err(
                         "multi-dimensional arrays of structures are not simulated",
@@ -1348,11 +1355,9 @@ impl Model {
             Pos::Type(_) => return Err(ERR_UNSUPPORTED),
             Pos::Shape(shape) | Pos::Element(shape) => shape,
         };
-        // a real CPU rejects any non-zero CRC on a whole STRUCT / UDT (the vartype CRC included)
-        if address.crc != 0
-            && !indexed
-            && (wire::address_crc(&crcs) != address.crc || last_sdt == STRUCT_SDT)
-        {
+        // an element is checked against its array's path (the index adds nothing); a real CPU rejects any
+        // non-zero CRC on a whole STRUCT / UDT, also as an element (the vartype CRC included)
+        if address.crc != 0 && (wire::address_crc(&crcs) != address.crc || last_sdt == STRUCT_SDT) {
             return Err(ERR_CRC);
         }
         Ok(Target {
@@ -1387,8 +1392,31 @@ impl Model {
             {
                 Err(ERR_TOO_LARGE)
             }
-            _ => self.wire_value(&target.shape, data),
+            _ => self.wire_value(&target.shape, data, self.classic_owner(&target)),
         }
+    }
+
+    /// Whether the type holding the addressed member has the classic (standard) layout.
+    fn classic_owner(&self, target: &Target) -> bool {
+        let mut shape = Shape::Struct(self.block_ref(target.area, target.block).type_rid);
+        let mut classic = false;
+        for &step in &target.steps {
+            shape = match shape {
+                Shape::Struct(rid) => {
+                    let Some(t) = self.types.get(&rid) else {
+                        break;
+                    };
+                    classic = t.classic;
+                    match t.members.get(step) {
+                        Some(m) => m.shape.clone(),
+                        None => break,
+                    }
+                }
+                Shape::Array { elem, .. } => *elem,
+                Shape::Leaf(_) => break,
+            };
+        }
+        classic
     }
 
     /// Structs of type `rid` back to back, in the form a real CPU sends an array of structs (codec.rs of the
@@ -1409,7 +1437,8 @@ impl Model {
         })
     }
 
-    fn wire_value(&self, shape: &Shape, data: &Data) -> Result<Value, u64> {
+    /// The wire form of a value; `classic`: the type holding it has the standard layout.
+    fn wire_value(&self, shape: &Shape, data: &Data, classic: bool) -> Result<Value, u64> {
         match (shape, data) {
             (Shape::Leaf(_), Data::Leaf(value)) => Ok(value.clone()),
             // a whole FB instance comes as a normal struct of its members by LID (bench notes)
@@ -1417,7 +1446,7 @@ impl Model {
                 let t = self.types.get(rid).ok_or(ERR_NO_LID)?;
                 let mut elements = Vec::with_capacity(items.len());
                 for (m, item) in t.members.iter().zip(items) {
-                    elements.push((m.lid, self.wire_value(&m.shape, item)?));
+                    elements.push((m.lid, self.wire_value(&m.shape, item, t.classic)?));
                 }
                 Ok(Value::Struct(*rid, elements))
             }
@@ -1450,6 +1479,25 @@ impl Model {
                         dt::BYTE,
                         bytes.into_iter().map(Value::Byte).collect(),
                     ))
+                }
+                // a whole STRING / WSTRING / DT array: one flat array of every element's bytes (UTF-16 units),
+                // each STRING padded to an even size in a standard block (as a CPU 1516 sends them)
+                Shape::Leaf(e) if e.is_array_form() => {
+                    let pad = classic && matches!(e, Elem::String(n) if n % 2 == 1);
+                    let mut flat = Vec::new();
+                    for item in items {
+                        if let Data::Leaf(Value::Array { items: inner, .. }) = item {
+                            flat.extend(inner.iter().cloned());
+                        }
+                        if pad {
+                            flat.push(Value::USInt(0));
+                        }
+                    }
+                    let datatype = match e {
+                        Elem::WString(_) => dt::UINT,
+                        _ => dt::USINT,
+                    };
+                    Ok(Value::array(datatype, flat))
                 }
                 Shape::Leaf(e) => Ok(Value::array(
                     e.default_value().datatype(),
@@ -1555,7 +1603,7 @@ impl Model {
                 Shape::Array { elem, .. } => {
                     let Data::Node(elements) = item else { continue };
                     let (size, align) = self.elem_size(elem);
-                    let stride = size.next_multiple_of(align) as usize;
+                    let stride = stride(elem, size, align, t.classic) as usize;
                     for (i, element) in elements.iter().enumerate() {
                         let start = (offset + i * stride).min(out.len());
                         let end = (start + size as usize).min(out.len());
@@ -1601,7 +1649,7 @@ impl Model {
                 Shape::Array { elem, .. } => {
                     let Data::Node(elements) = item else { continue };
                     let (size, align) = self.elem_size(elem);
-                    let stride = size.next_multiple_of(align) as usize;
+                    let stride = stride(elem, size, align, t.classic) as usize;
                     for (i, element) in elements.iter_mut().enumerate() {
                         let start = (offset + i * stride).min(bytes.len());
                         match elem.as_ref() {
@@ -1670,7 +1718,6 @@ impl Model {
         }
         let mut lids = Vec::new();
         let mut crcs = Vec::new();
-        let mut indexed = false;
         let mut last_sdt = 0;
         let mut current = Some(rid);
         for (segment, index) in rest {
@@ -1705,7 +1752,6 @@ impl Model {
                         linear = linear * u64::from(count) + offset as u64;
                     }
                     lids.push(linear as u32);
-                    indexed = true;
                     match elem.as_ref() {
                         Shape::Struct(rid) => {
                             lids.push(1);
@@ -1719,7 +1765,7 @@ impl Model {
             };
         }
         Ok(Address {
-            crc: if indexed || last_sdt == STRUCT_SDT {
+            crc: if last_sdt == STRUCT_SDT {
                 0
             } else {
                 wire::address_crc(&crcs)
@@ -1871,6 +1917,23 @@ impl Model {
         }
     }
 
+    /// Simulates a download that changes the interface of the user type `name` (a member inserted, say): its
+    /// interface timestamp changes, which packed values of the type carry. False if there is no such type.
+    pub(crate) fn change_type(&mut self, name: &str) -> bool {
+        let rid = self
+            .udts
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, rid)| *rid);
+        match rid.and_then(|rid| self.types.get_mut(&rid)) {
+            Some(t) => {
+                t.timestamp = t.timestamp.wrapping_add(1);
+                true
+            }
+            None => false,
+        }
+    }
+
     // ---- type information (spec 13.4, 13.5) ----
 
     /// The type-info object (class 511) of one type.
@@ -1979,8 +2042,13 @@ impl Model {
                 lower,
                 counts,
             } => {
-                u16le(&mut info, 0);
-                u16le(&mut info, 0);
+                // the elements' maximum length, as a string has it
+                let n = match elem.as_ref() {
+                    Shape::Leaf(Elem::String(n) | Elem::WString(n)) => u32::from(*n),
+                    _ => 0,
+                };
+                u16le(&mut info, n);
+                u16le(&mut info, if n > 0 { n + 2 } else { 0 });
                 u32le(&mut info, off);
                 u32le(&mut info, off);
                 info.extend_from_slice(&lower[0].to_le_bytes());
@@ -2185,7 +2253,10 @@ mod tests {
             (0x8A0E_0005, vec![10, 11], 0x6E44_A73A)
         );
         let item = model.address("Line1.Items[4]").expect("item");
-        assert_eq!((item.lids.clone(), item.crc), (vec![0xB, 3], 0));
+        let items = model.address("Line1.Items").expect("items");
+        assert_eq!(item.lids, vec![0xB, 3]);
+        assert_ne!(item.crc, 0);
+        assert_eq!(item.crc, items.crc, "an element carries its array's CRC");
         assert_eq!(
             model.address("Line1.Grid[2,3]").expect("grid").lids,
             vec![0xC, 11]

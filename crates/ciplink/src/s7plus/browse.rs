@@ -18,6 +18,10 @@ pub(crate) const AREAS: [(u32, u32); 3] = [
     (ids::AREA_M, 0x9003_0000),
 ];
 
+/// An array of structures with more elements is listed as one symbol rather than element by element (its count
+/// comes from the PLC).
+const MAX_LISTED_ELEMENTS: u64 = 100_000;
+
 /// Where a member's value sits and what shape it has, from its offset info (spec 13.5).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Layout {
@@ -294,9 +298,8 @@ pub(crate) struct Address {
     pub hmi_visible: bool,
     pub hmi_accessible: bool,
     pub hmi_read_only: bool,
-    /// Member CRCs of the path, and whether it has an index anywhere (to extend the path).
+    /// Member CRCs of the path (to extend it).
     crcs: Vec<u32>,
-    indexed: bool,
 }
 
 /// What identifies a tree's content: type RIDs with interface timestamps, (name, number, type) per DB, and the
@@ -505,8 +508,6 @@ struct Walk {
     lids: Vec<u32>,
     /// Member CRCs of the path (spec 11.7).
     crcs: Vec<u32>,
-    /// The path has an index somewhere.
-    indexed: bool,
     visible: bool,
     accessible: bool,
     read_only: bool,
@@ -519,7 +520,6 @@ impl Walk {
             sub_area,
             lids: Vec::new(),
             crcs: Vec::new(),
-            indexed: false,
             visible: true,
             accessible: true,
             read_only: false,
@@ -533,7 +533,6 @@ impl Walk {
             sub_area: a.item.sub_area,
             lids: a.item.lids.clone(),
             crcs: a.crcs.clone(),
-            indexed: a.indexed,
             visible: a.hmi_visible,
             accessible: a.hmi_accessible,
             read_only: a.hmi_read_only,
@@ -554,7 +553,6 @@ impl Walk {
     /// element's members.
     fn element(&mut self, m: &Member, linear: u32, deeper: bool) -> Option<u32> {
         self.lids.push(linear);
-        self.indexed = true;
         if !m.layout.is_struct_array() {
             return None;
         }
@@ -564,12 +562,15 @@ impl Walk {
         m.layout.relation
     }
 
-    /// The address CRC of the path walked so far, ending at `leaf`. 0 with an index (no CRC is defined for one)
-    /// and for a whole STRUCT / UDT (softdatatype 17): a real CPU rejects the vartype CRC there (item error -17)
-    /// although the same CRCs work as a prefix of a member's path, and DTL, IEC_TIMER and other system types
-    /// with their own softdatatype accept it.
+    /// The address CRC of the path walked so far, ending at `leaf` (spec 11.7). An index adds nothing: an element
+    /// carries the CRC of its array's path, which the CPU checks (an element of an array of structures, and a
+    /// member below it, too). 0 for a whole STRUCT / UDT (softdatatype 17), also as an array element or a whole
+    /// array of them: a CPU rejects every CRC tried there (item error -17), although the same CRCs work as a
+    /// prefix of a member's path. Those are checked against the type of the packed value instead
+    /// (`S7Plus::read_addresses`). DTL, IEC_TIMER and the other system types with their own softdatatype accept
+    /// their CRC.
     fn crc(&self, leaf: &Member) -> u32 {
-        if self.indexed || leaf.softdatatype == sdt::STRUCT {
+        if leaf.softdatatype == sdt::STRUCT {
             0
         } else {
             address_crc(&self.crcs)
@@ -594,7 +595,6 @@ impl Walk {
             hmi_accessible: self.accessible,
             hmi_read_only: self.read_only,
             crcs: self.crcs,
-            indexed: self.indexed,
         }
     }
 }
@@ -1047,9 +1047,16 @@ impl SymbolTree {
             Some(rid) if m.layout.is_struct() && !is_system(Some(rid)) => {
                 self.expand(rid, &name, &walk, out, depth + 1);
             }
-            // multi-dimensional arrays of structures are listed once: their elements are not addressable yet
-            Some(rid) if m.layout.is_struct_array() && m.layout.counts.len() == 1 => {
-                let total = m.layout.total().min(u64::from(u32::MAX)) as u32;
+            Some(rid) if m.layout.is_struct_array() => {
+                let total = m.layout.total();
+                if total > MAX_LISTED_ELEMENTS {
+                    log::warn!(
+                        "S7comm-plus: {name} has {total} elements, listed whole (more than {MAX_LISTED_ELEMENTS})"
+                    );
+                    out.push(self.listed(&name, m, &walk, false));
+                    return;
+                }
+                let total = total as u32;
                 for i in 0..total {
                     let label = format!("{name}[{}]", index_label(&m.layout, i));
                     let mut element = walk.clone();
@@ -1091,7 +1098,7 @@ fn is_system(relation: Option<u32>) -> bool {
 }
 
 /// `3` or `2,5`: the declared indices of linear element `i`, last dimension fastest.
-fn index_label(layout: &Layout, i: u32) -> String {
+pub(crate) fn index_label(layout: &Layout, i: u32) -> String {
     let mut rest = u64::from(i);
     let mut parts = vec![0i64; layout.counts.len()];
     for (k, &count) in layout.counts.iter().enumerate().rev() {
@@ -1336,11 +1343,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn indices_use_lower_bounds_and_linear_order_and_drop_the_crc() {
+    fn indices_use_lower_bounds_and_linear_order_and_keep_the_array_crc() {
         let tree = sample_tree();
         let a = tree.resolve("Line1.Items[4]").expect("items");
         assert_eq!(a.item.access(), "8A0E0005.11.3");
-        assert_eq!(a.item.crc, 0);
+        let items = tree.resolve("Line1.Items").expect("whole");
+        assert_ne!(a.item.crc, 0);
+        assert_eq!(
+            a.item.crc, items.item.crc,
+            "an element carries its array's CRC"
+        );
         assert!(a.element);
         assert!(matches!(tree.resolve("Line1.Items[0]"), Err(e) if e.kind == ErrorKind::NotFound));
         assert!(matches!(tree.resolve("Line1.Items[51]"), Err(e) if e.kind == ErrorKind::NotFound));
@@ -1349,7 +1361,19 @@ pub(crate) mod tests {
         assert!(tree.resolve("Line1.Grid[1]").is_err(), "too few indices");
         let a = tree.resolve("Line1.Parts[2].Count").expect("struct array");
         assert_eq!(a.item.access(), "8A0E0005.13.2.1.C");
-        assert_eq!(a.item.crc, 0);
+        assert_eq!(
+            a.item.crc,
+            tree.resolve("Line1.Parts[1].Count")
+                .expect("other")
+                .item
+                .crc
+        );
+        assert_ne!(
+            a.item.crc, 0,
+            "a member below an element keeps its path's CRC"
+        );
+        let element = tree.resolve("Line1.Parts[2]").expect("element");
+        assert_eq!(element.item.crc, 0, "a whole structure takes no CRC");
         let whole = tree.resolve("Line1.Grid").expect("whole");
         assert_eq!(tree.data_type(&whole), "DINT[16,4]");
         assert_ne!(whole.item.crc, 0);
@@ -1370,18 +1394,20 @@ pub(crate) mod tests {
         ] {
             let a = tree.resolve(name).expect(name);
             assert_eq!(a.item.access(), access, "{name}");
-            assert_eq!(a.item.crc, 0, "{name}");
+            assert_ne!(a.item.crc, 0, "{name}");
         }
         assert!(tree.resolve("Line1.Bits[3,0]").is_err());
         assert!(tree.resolve("Line1.Bits[0,5]").is_err());
         let whole = tree.resolve("Line1.Bits").expect("whole BOOL array");
         assert_eq!(whole.leaf.layout.counts, vec![3, 5]);
+        // a multi-dimensional array of structures is listed element by element, as a one-dimensional one
         let symbols = tree.symbols();
-        assert!(
-            symbols.iter().any(|s| s.name == "Line1.Cells"),
-            "listed once"
-        );
-        assert!(!symbols.iter().any(|s| s.name.starts_with("Line1.Cells[")));
+        let cell = symbols
+            .iter()
+            .find(|s| s.name == "Line1.Cells[1,0].Weight")
+            .expect("listed by element");
+        assert_eq!(cell.access, "8A0E0005.19.2.1.B");
+        assert!(!symbols.iter().any(|s| s.name == "Line1.Cells"));
     }
 
     #[test]

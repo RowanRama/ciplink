@@ -966,13 +966,25 @@ The symbol CRC in an item address protects against reading a different variable 
   * Members of a whole-read system struct are addressable with a full CRC: a DTL member (`<db>.<struct>.<dtl>.MONTH`,
     three segments, MONTH member CRC from the DTL type's vartype list) was read as USInt with a non-zero CRC
     without error. [C]
-  * Elements of arrays were read with CRC 0 by the observed client; a CRC for an array element (index LID) is not
-    defined on this page. [C]
+  * Elements of arrays were read with CRC 0 by the observed client. An element is **checked** against the address
+    CRC of its array's path (the index LIDs and the literal `1` of a struct element add nothing): on PLCSIM Advanced
+    V7 (CPU 1516, V3.1) elements of one- and multi-dimensional arrays of INT, BOOL, REAL and STRING, in optimized and
+    standard blocks, and members below an element of an array of structures, read and wrote with that CRC, and every
+    one was refused with item error -17 for a wrong non-zero CRC. [C on PLCSIM]
+  * After a program download that renumbered data blocks, an element address sent with CRC 0 read and wrote
+    another block's member (of another type) without error; with its array's CRC it was refused with -17. A whole
+    struct sent with CRC 0 then came back as the packed value of another type, or as a scalar of another member.
+    [C on PLCSIM]
   * A **whole** member of softdatatype 17 (STRUCT, UDT, system struct, and arrays of them) is refused with item
     error -17 when its address carries the vartype CRC, although the same member CRC works as a prefix of a
     deeper path; with CRC 0 it reads. Whole DTL (67), IEC_TIMER (31) and softdatatype-100 members accept their
-    CRC. [C]
-* Recommendation: send the CRC for scalar paths (cheap program-change protection) and 0 where it is not known.
+    CRC. [C] This holds as an array element too, and no member CRC built from the name with any type code 0..255
+    was accepted for a whole UDT. [C on PLCSIM]
+* Recommendation: send the CRC for every path, an element with its array's; a whole STRUCT / UDT takes 0, and its
+  reply should be checked against the type (a packed value of the expected type RID and interface timestamp).
+* The array CRC covers the lower bounds (and, for two dimensions, the first upper bound), not every upper bound:
+  a download that only changes the last upper bound of a multi-dimensional array leaves its elements' CRC as it was
+  while their linear indices move. [R, from the CRC formula above]
 
 ### 11.8 Packed-struct data layout
 

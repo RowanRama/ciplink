@@ -192,8 +192,9 @@ refuses a large one; its elements still read). Its standard input commands:
 A config whose top-level key is `"s7"` makes the simulator a classic S7 CPU over S7comm (ISO-on-TCP, port 102
 unless `--port` is given): I, Q and M areas, data blocks, timers and counters as raw bytes, with its own codec
 (independent of the driver's). Its options: `pdu_size` (largest PDU it negotiates, 480), `tpdu` (largest COTP
-TPDU, 1024), `max_amq`, `remote_tsap` (the only called TSAP it accepts; others get a DR), `put_get` (false answers
-reads and writes with error 0x8104, as a CPU without PUT/GET), the identity it reports in SZL (`order_number`,
+TPDU, 1024), `max_amq`, `remote_tsap` (the only called TSAP it accepts; for any other it closes the connection
+without a reply, as an S7-1500 does), `put_get` (false answers reads and writes with error 0x8104, as a CPU without
+PUT/GET), `read_szl` (false answers every Read SZL with an error, as a LOGO! or S7-200 may), the identity it reports in SZL (`order_number`,
 `firmware`, `module_type`, `module_name`, `station_name`, `plant`, `serial_number`), `inputs`, `outputs`,
 `markers` (`{"size": n, "data": {"offset": "hex"}}`), `timers`, `counters` (how many) and `dbs`
 (`[{"number": 1, "size": 64, "data": {"0": "3fc00000"}}]`).

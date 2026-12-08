@@ -1,11 +1,11 @@
 //! S7comm-plus driver for Siemens S7-1500 / S7-1200 CPUs with secure PG/HMI communication (TLS 1.3,
-//! firmware 2.9 and later): browse, batched symbolic reads and writes, CPU information, keep-alive and
+//! S7-1500 firmware 2.9 and later, S7-1200 4.5 and later): browse, batched symbolic reads and writes, CPU information, keep-alive and
 //! reconnect on the [session core](crate::session).
 //!
 //! Names are TIA style: `Line1.Conveyor.Speed`, `Line1.Items[3].Weight`, PLC tags of the I, Q and M areas by
 //! their bare name. Double quotes around a segment are accepted and stripped; an exact match is tried first,
-//! then a case-insensitive one. A multi-dimensional array (`Line1.Grid`) is read and written whole; its
-//! elements (`Line1.Grid[2,5]`) are refused (`BadRequest`) until their order is verified on a CPU.
+//! then a case-insensitive one. A multi-dimensional array (`Line1.Grid`) is read and written whole, as a flat
+//! list with the last index fastest, and its elements (`Line1.Grid[2,5]`) one by one.
 //!
 //! Values map onto [`Value`](crate::Value): BYTE / WORD / DWORD / LWORD as `USInt` / `UInt` / `UDInt` /
 //! `ULInt`, TIME and S5TIME as `DInt` milliseconds, LTIME as `LInt` nanoseconds, the date and time types as
@@ -16,8 +16,12 @@
 //! A whole FB instance reads as a `Struct` of its members (read one by one); a whole array of structures the
 //! PLC refuses as too large is read element by element. A data block's comment is its tag's `description`.
 //!
-//! Not supported: the legacy non-TLS login, password login, member comments, elements of multi-dimensional
-//! arrays, hardware trends, alarms and CPU start / stop.
+//! A program download is noticed on its own: an address carries its path's symbol CRC (an element its array's),
+//! which the PLC checks, and a whole structure's value is checked against its type's interface timestamp; a
+//! stale address is refused, browsed again and sent again.
+//!
+//! Not supported: the legacy non-TLS login, password login, member comments, hardware trends, alarms and CPU
+//! start / stop.
 
 mod browse;
 mod codec;
@@ -88,7 +92,7 @@ pub mod wire {
         /// A read value of `name` decoded: the value and its data type name.
         pub fn decode(&self, name: &str, value: &WireValue) -> Result<(Value, String), TagError> {
             let a = self.0.resolve(name)?;
-            Ok(super::values::decode(&self.0, &a, value))
+            super::values::read_value(&self.0, &a, value)
         }
 
         /// A write of `value` to `name`: the item address and the wire value.

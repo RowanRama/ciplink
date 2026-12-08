@@ -1,6 +1,9 @@
 //! S7 values <-> ciplink [`Value`] (spec 11.5, 11.6, 11.8, 17.3): decode by the member's softdatatype, with a
 //! generic fallback that never loses data; encode a write in the wire form a read returns.
 
+use std::cell::Cell;
+use std::fmt::Display;
+
 use indexmap::IndexMap;
 
 use super::browse::{Address, Member, SymbolTree};
@@ -45,6 +48,22 @@ fn weekday(days: i64) -> u8 {
 
 const DAY_NS: u64 = 86_400_000_000_000;
 pub(crate) const DATE_EPOCH_1990: i64 = 7305; // days from 1970-01-01 to 1990-01-01
+/// The last DTL and LDT: both are signed 64-bit nanoseconds since 1970 inside the CPU.
+const LAST_NS: &str = "2262-04-11T23:47:16.854775807";
+
+/// The error of a value the PLC sent that its type cannot hold (a DTL of month 13): an error, not a plausible
+/// but wrong date.
+pub(crate) fn invalid(type_name: &str, why: impl Display) -> TagError {
+    TagError::new(
+        format!("invalid {type_name} from the PLC: {why}"),
+        ErrorKind::BadValue,
+    )
+}
+
+/// Whether `d` is a day of month `m` of year `y`.
+fn is_date(y: i64, m: u32, d: u32) -> bool {
+    (1..=12).contains(&m) && d > 0 && civil_from_days(days_from_civil(y, m, d)) == (y, m, d)
+}
 
 pub(crate) fn fmt_date(days: i64) -> String {
     let (y, m, d) = civil_from_days(days);
@@ -64,6 +83,31 @@ fn fmt_datetime(ns_since_1970: i128, digits: usize) -> String {
     let days = ns_since_1970.div_euclid(i128::from(DAY_NS)) as i64;
     let ns = ns_since_1970.rem_euclid(i128::from(DAY_NS)) as u64;
     format!("{}T{}", fmt_date(days), fmt_time(ns, digits))
+}
+
+/// A TIME_OF_DAY (milliseconds since midnight); an error from a day or more.
+pub(crate) fn tod_string(ms: u32) -> Result<String, TagError> {
+    let ns = u64::from(ms) * 1_000_000;
+    if ns >= DAY_NS {
+        return Err(invalid("TIME_OF_DAY", format!("{ms} ms is past midnight")));
+    }
+    Ok(fmt_time(ns, 3))
+}
+
+/// An LTIME_OF_DAY (nanoseconds since midnight); an error from a day or more.
+fn ltod_string(ns: u64) -> Result<String, TagError> {
+    if ns >= DAY_NS {
+        return Err(invalid("LTIME_OF_DAY", format!("{ns} ns is past midnight")));
+    }
+    Ok(fmt_time(ns, 9))
+}
+
+/// An LDT (nanoseconds since 1970); an error past the last one.
+fn ldt_string(ns: u64) -> Result<String, TagError> {
+    if i64::try_from(ns).is_err() {
+        return Err(invalid("LDT", format!("after {LAST_NS}")));
+    }
+    Ok(fmt_datetime(i128::from(ns), 9))
 }
 
 /// Parses `HH:MM:SS[.fffffffff]` to ns of day.
@@ -261,34 +305,100 @@ pub(crate) fn s5time_word(ms: i64) -> Option<u16> {
     Some(base << 12 | digits)
 }
 
-pub(crate) fn dt_string(b: &[u8]) -> Option<String> {
+/// The fields after the date of a DT or DTL: an error naming the first out of range. The weekday is not checked
+/// (the CPU sets it; a client may send 0).
+fn check_time(type_name: &str, hour: u32, minute: u32, second: u32) -> Result<(), TagError> {
+    for (name, v, max) in [
+        ("hour", hour, 23),
+        ("minute", minute, 59),
+        ("second", second, 59),
+    ] {
+        if v > max {
+            return Err(invalid(type_name, format!("{name} {v}")));
+        }
+    }
+    Ok(())
+}
+
+/// A DATE_AND_TIME (8 BCD bytes, the year 1990 to 2089); an error for bytes that are not BCD or a field out of
+/// range (an all-zero DT, common in uninitialised memory, has month 0).
+pub(crate) fn dt_string(b: &[u8]) -> Result<String, TagError> {
+    let invalid = |why: String| invalid("DATE_AND_TIME", why);
     if b.len() != 8 {
-        return None;
+        return Err(invalid(format!("{} bytes", b.len())));
+    }
+    // the last byte: the last millisecond digit, then the weekday
+    if let Some(i) = (0..8).find(|&i| b[i] >> 4 > 9 || (i < 7 && b[i] & 0x0F > 9)) {
+        return Err(invalid(format!("byte {i} is 0x{:02X}, not BCD", b[i])));
     }
     let yy = bcd(b[0]) as i64;
     let year = if yy >= 90 { 1900 + yy } else { 2000 + yy };
-    let days = days_from_civil(year, bcd(b[1]), bcd(b[2]));
+    let (month, day) = (bcd(b[1]), bcd(b[2]));
+    if !(1..=12).contains(&month) {
+        return Err(invalid(format!("month {month}")));
+    }
+    if !is_date(year, month, day) {
+        return Err(invalid(format!("day {day} of {year}-{month:02}")));
+    }
+    check_time("DATE_AND_TIME", bcd(b[3]), bcd(b[4]), bcd(b[5]))?;
+    let days = days_from_civil(year, month, day);
     let ms = bcd(b[6]) * 10 + u32::from(b[7] >> 4);
     let ns = ((u64::from(bcd(b[3])) * 60 + u64::from(bcd(b[4]))) * 60 + u64::from(bcd(b[5])))
         * 1_000_000_000
         + u64::from(ms) * 1_000_000;
-    Some(format!("{}T{}", fmt_date(days), fmt_time(ns, 3)))
+    Ok(format!("{}T{}", fmt_date(days), fmt_time(ns, 3)))
 }
 
-pub(crate) fn dtl_string(b: &[u8]) -> Option<String> {
+/// A DTL (12 bytes); an error for a field out of range or a time outside 1970-01-01 to 2262-04-11T23:47:16.854775807.
+pub(crate) fn dtl_string(b: &[u8]) -> Result<String, TagError> {
+    let invalid = |why: String| invalid("DTL", why);
     if b.len() < 12 {
-        return None;
+        return Err(invalid(format!("{} bytes", b.len())));
     }
     let year = i64::from(u16::from_be_bytes([b[0], b[1]]));
+    let (month, day) = (u32::from(b[2]), u32::from(b[3]));
     let ns = u32::from_be_bytes([b[8], b[9], b[10], b[11]]);
+    if !(1970..=2262).contains(&year) {
+        return Err(invalid(format!("year {year}")));
+    }
+    if !(1..=12).contains(&month) {
+        return Err(invalid(format!("month {month}")));
+    }
+    if !is_date(year, month, day) {
+        return Err(invalid(format!("day {day} of {year}-{month:02}")));
+    }
+    check_time("DTL", u32::from(b[5]), u32::from(b[6]), u32::from(b[7]))?;
+    if ns > 999_999_999 {
+        return Err(invalid(format!("nanosecond {ns}")));
+    }
     let tod = ((u64::from(b[5]) * 60 + u64::from(b[6])) * 60 + u64::from(b[7])) * 1_000_000_000
         + u64::from(ns);
-    let days = days_from_civil(year, u32::from(b[2]), u32::from(b[3]));
-    Some(format!("{}T{}", fmt_date(days), fmt_time(tod, 9)))
+    let days = days_from_civil(year, month, day);
+    if i128::from(days) * i128::from(DAY_NS) + i128::from(tod) > i128::from(i64::MAX) {
+        return Err(invalid(format!("after {LAST_NS}")));
+    }
+    Ok(format!("{}T{}", fmt_date(days), fmt_time(tod, 9)))
 }
 
-/// One scalar of softdatatype `sdt`; None if the wire type is not the expected one.
-fn decode_scalar(code: u8, s: &Scalar) -> Option<Value> {
+/// Where a decode notes the first value the PLC sent that its type cannot hold: the read fails with it instead of
+/// falling back to the generic form.
+type Invalid = Cell<Option<TagError>>;
+
+/// The date or time text as a value; None after noting why it is invalid.
+fn checked(bad: &Invalid, text: Result<String, TagError>) -> Option<Value> {
+    match text {
+        Ok(s) => Some(Value::String(s)),
+        Err(e) => {
+            let first = bad.take().unwrap_or(e);
+            bad.set(Some(first));
+            None
+        }
+    }
+}
+
+/// One scalar of softdatatype `sdt`; None if the wire type is not the expected one (or the value is invalid,
+/// noted in `bad`).
+fn decode_scalar(code: u8, s: &Scalar, bad: &Invalid) -> Option<Value> {
     Some(match (code, s) {
         (sdt::BOOL | sdt::BBOOL, Scalar::Bool(v)) => Value::Bool(*v),
         (sdt::BYTE, Scalar::Byte(v) | Scalar::USInt(v)) => Value::USInt(*v),
@@ -299,9 +409,7 @@ fn decode_scalar(code: u8, s: &Scalar) -> Option<Value> {
         (sdt::DINT, Scalar::DInt(v)) => Value::DInt(*v),
         (sdt::REAL, Scalar::Real(v)) => Value::Real(*v),
         (sdt::DATE, Scalar::UInt(v)) => Value::String(fmt_date(DATE_EPOCH_1990 + i64::from(*v))),
-        (sdt::TIME_OF_DAY, Scalar::UDInt(v)) => {
-            Value::String(fmt_time(u64::from(*v) * 1_000_000, 3))
-        }
+        (sdt::TIME_OF_DAY, Scalar::UDInt(v)) => return checked(bad, tod_string(*v)),
         (sdt::TIME, Scalar::DInt(v)) => Value::DInt(*v),
         (sdt::S5TIME, Scalar::Word(v)) => Value::DInt(s5time_ms(*v)),
         (sdt::LREAL, Scalar::LReal(v)) => Value::LReal(*v),
@@ -316,8 +424,8 @@ fn decode_scalar(code: u8, s: &Scalar) -> Option<Value> {
             Value::String(String::from_utf16_lossy(&[*v]))
         }
         (sdt::LTIME, Scalar::Timespan(v)) => Value::LInt(*v),
-        (sdt::LTOD, Scalar::ULInt(v)) => Value::String(fmt_time(*v % DAY_NS, 9)),
-        (sdt::LDT, Scalar::Timestamp(v)) => Value::String(fmt_datetime(i128::from(*v), 9)),
+        (sdt::LTOD, Scalar::ULInt(v)) => return checked(bad, ltod_string(*v)),
+        (sdt::LDT, Scalar::Timestamp(v)) => return checked(bad, ldt_string(*v)),
         (sdt::HW_ANY..=sdt::HW_ID_LAST, Scalar::Word(v) | Scalar::UInt(v)) => Value::UInt(*v),
         (sdt::DB_ANY, Scalar::UInt(v) | Scalar::Word(v)) => Value::UInt(*v),
         _ => return None,
@@ -361,30 +469,42 @@ fn unpack_bools(items: &[Scalar], counts: &[u32], count: usize) -> Option<Vec<Va
         .collect()
 }
 
-/// Decodes a read value for its address; falls back to the generic form (and the wire type's name).
-pub(crate) fn decode(tree: &SymbolTree, address: &Address, v: &WireValue) -> (Value, String) {
-    let leaf = &address.leaf;
-    let name = tree.data_type(address);
-    let whole_array = leaf.layout.is_array() && !address.element;
-    let decoded = if whole_array {
-        decode_array(tree, leaf, v)
+/// The generic form of a value and its wire type's name (`"UInt"`, `"USInt[]"`).
+fn generic_typed(v: &WireValue) -> (Value, String) {
+    let shape = if matches!(v.payload, Payload::Scalar(_)) {
+        ""
     } else {
-        decode_one(tree, leaf, v)
+        "[]"
     };
-    match decoded {
-        Some(value) => (value, name),
-        None => {
-            let shape = if matches!(v.payload, Payload::Scalar(_)) {
-                ""
-            } else {
-                "[]"
-            };
-            (generic(v), format!("{}{shape}", wire_name(v.datatype)))
-        }
-    }
+    (generic(v), format!("{}{shape}", wire_name(v.datatype)))
 }
 
-fn decode_array(tree: &SymbolTree, leaf: &Member, v: &WireValue) -> Option<Value> {
+/// Decodes a read value for its address; falls back to the generic form (and the wire type's name) when the
+/// value does not have the form its type is read in. A value its type cannot hold (a DTL of month 13, a
+/// TIME_OF_DAY past midnight, anywhere in a structure or array) is the tag's error: `BadValue`.
+pub(crate) fn read_value(
+    tree: &SymbolTree,
+    address: &Address,
+    v: &WireValue,
+) -> Result<(Value, String), TagError> {
+    let leaf = &address.leaf;
+    let whole_array = leaf.layout.is_array() && !address.element;
+    let bad = Invalid::default();
+    let decoded = if whole_array {
+        decode_array(tree, leaf, v, &bad)
+    } else {
+        decode_one(tree, leaf, v, &bad)
+    };
+    if let Some(e) = bad.take() {
+        return Err(e);
+    }
+    Ok(match decoded {
+        Some(value) => (value, tree.data_type(address)),
+        None => generic_typed(v),
+    })
+}
+
+fn decode_array(tree: &SymbolTree, leaf: &Member, v: &WireValue, bad: &Invalid) -> Option<Value> {
     // a whole array of structs: one packed struct holding the elements back to back (codec.rs)
     if let Some(Scalar::Struct(s)) = v.as_scalar()
         && let Struct::Packed {
@@ -413,6 +533,7 @@ fn decode_array(tree: &SymbolTree, leaf: &Member, v: &WireValue) -> Option<Value
                     tree,
                     leaf,
                     &WireValue::scalar(Scalar::Struct(Box::new(element))),
+                    bad,
                 )
             })
             .collect::<Option<Vec<_>>>()
@@ -430,19 +551,48 @@ fn decode_array(tree: &SymbolTree, leaf: &Member, v: &WireValue) -> Option<Value
     if leaf.layout.is_struct_array() {
         let values = items
             .iter()
-            .map(|s| decode_one(tree, leaf, &WireValue::scalar(s.clone())))
+            .map(|s| decode_one(tree, leaf, &WireValue::scalar(s.clone()), bad))
             .collect::<Option<Vec<_>>>()?;
         return Some(Value::Array(values));
     }
+    // a whole STRING / WSTRING / DATE_AND_TIME array: one flat array of the elements' bytes (UTF-16 units) back to
+    // back, each padded to an even size in a standard block (a STRING[9] takes 11 or 12): the element size is what
+    // the count leaves
+    if let Some(min) = match leaf.softdatatype {
+        sdt::STRING | sdt::WSTRING => leaf.layout.string_length.map(|n| usize::from(n) + 2),
+        sdt::DATE_AND_TIME => Some(8),
+        _ => None,
+    } {
+        let count = usize::try_from(leaf.layout.total()).ok()?;
+        if count == 0 {
+            return items.is_empty().then(|| Value::Array(Vec::new()));
+        }
+        let size = items.len() / count;
+        if items.len() % count != 0 || !(min..=min + 1).contains(&size) {
+            return None;
+        }
+        return items
+            .chunks(size)
+            .map(|chunk| {
+                decode_one(
+                    tree,
+                    leaf,
+                    &WireValue::array(v.datatype, chunk.to_vec()),
+                    bad,
+                )
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array);
+    }
     items
         .iter()
-        .map(|s| decode_scalar(leaf.softdatatype, s))
+        .map(|s| decode_scalar(leaf.softdatatype, s, bad))
         .collect::<Option<Vec<_>>>()
         .map(Value::Array)
 }
 
 /// One value (a scalar, a string, a struct, or one element of an array).
-fn decode_one(tree: &SymbolTree, leaf: &Member, v: &WireValue) -> Option<Value> {
+fn decode_one(tree: &SymbolTree, leaf: &Member, v: &WireValue, bad: &Invalid) -> Option<Value> {
     match (&v.payload, leaf.softdatatype) {
         (Payload::Array(items), sdt::STRING) => s7_string(items).map(Value::String),
         (Payload::Array(items), sdt::WSTRING) => s7_wstring(items).map(Value::String),
@@ -454,7 +604,8 @@ fn decode_one(tree: &SymbolTree, leaf: &Member, v: &WireValue) -> Option<Value> 
                     _ => None,
                 })
                 .collect::<Option<_>>()?;
-            dt_string(&bytes).map(Value::String)
+            (bytes.len() == 8).then_some(())?;
+            checked(bad, dt_string(&bytes))
         }
         (Payload::Array(items), sdt::ANY) => items
             .iter()
@@ -469,18 +620,18 @@ fn decode_one(tree: &SymbolTree, leaf: &Member, v: &WireValue) -> Option<Value> 
                 id, flags, data, ..
             } => {
                 if *id == DTL_RID {
-                    return dtl_string(data).map(Value::String);
+                    return checked(bad, dtl_string(data.get(..12)?));
                 }
                 let rid = leaf.layout.relation.unwrap_or(*id);
                 let classic = flags & 1 != 0;
                 Some(
-                    decode_packed(tree, rid, data, classic, 0)
+                    decode_packed(tree, rid, data, classic, 0, bad)
                         .map_or_else(|| Value::Bytes(data.clone()), Value::Struct),
                 )
             }
             Struct::Normal { .. } => None,
         },
-        (Payload::Scalar(s), code) => decode_scalar(code, s),
+        (Payload::Scalar(s), code) => decode_scalar(code, s, bad),
         _ => None,
     }
 }
@@ -540,11 +691,11 @@ fn scalar_size(code: u8) -> Option<usize> {
 }
 
 /// One elementary value (not a BOOL) of `code` at `off` in a memory image.
-fn packed_scalar(code: u8, data: &[u8], off: usize) -> Option<Value> {
+fn packed_scalar(code: u8, data: &[u8], off: usize, bad: &Invalid) -> Option<Value> {
     if code == sdt::DATE_AND_TIME {
-        return dt_string(data.get(off..off.checked_add(8)?)?).map(Value::String);
+        return checked(bad, dt_string(data.get(off..off.checked_add(8)?)?));
     }
-    decode_scalar(code, &memory_scalar(code, data, off)?)
+    decode_scalar(code, &memory_scalar(code, data, off)?, bad)
 }
 
 /// A STRING (max length, length, characters) or WSTRING (the same in UTF-16 units) at `off` in a memory image.
@@ -572,6 +723,7 @@ fn packed_member(
     data: &[u8],
     classic: bool,
     depth: usize,
+    bad: &Invalid,
 ) -> Option<Value> {
     let off = if classic {
         m.layout.classic
@@ -588,7 +740,7 @@ fn packed_member(
                     byte >> m.bit() & 1 != 0
                 }));
             }
-            packed_scalar(m.softdatatype, data, off)
+            packed_scalar(m.softdatatype, data, off, bad)
         }
         // arrays of an elementary type or of strings: the elements back to back from the offset, flat (last
         // dimension fastest) as a whole-array read returns them (spec 11.8)
@@ -626,7 +778,7 @@ fn packed_member(
             (0..count)
                 .map(|i| match m.softdatatype {
                     sdt::STRING | sdt::WSTRING => packed_string(m.softdatatype, data, at(i, size)?),
-                    code => packed_scalar(code, data, at(i, size)?),
+                    code => packed_scalar(code, data, at(i, size)?, bad),
                 })
                 .collect::<Option<Vec<_>>>()
                 .map(Value::Array)
@@ -636,9 +788,9 @@ fn packed_member(
             let rid = m.layout.relation?;
             let sub = data.get(off..)?;
             if rid == DTL_RID {
-                return dtl_string(sub).map(Value::String);
+                return checked(bad, dtl_string(sub.get(..12)?));
             }
-            decode_packed(tree, rid, sub, classic, depth + 1).map(Value::Struct)
+            decode_packed(tree, rid, sub, classic, depth + 1, bad).map(Value::Struct)
         }
         6 | 7 => {
             let rid = m.layout.relation?;
@@ -648,11 +800,18 @@ fn packed_member(
             } else {
                 optimized_size
             } as usize;
+            // a size of 0 from the wire would decode the same bytes for every element
+            if size == 0 {
+                return None;
+            }
             let count = usize::try_from(m.layout.total()).ok()?;
             (0..count)
                 .map(|i| {
-                    let sub = data.get(off + i * size..)?;
-                    decode_packed(tree, rid, sub, classic, depth + 1).map(Value::Struct)
+                    let sub = data.get(off.checked_add(i.checked_mul(size)?)?..)?;
+                    if rid == DTL_RID {
+                        return checked(bad, dtl_string(sub.get(..12)?));
+                    }
+                    decode_packed(tree, rid, sub, classic, depth + 1, bad).map(Value::Struct)
                 })
                 .collect::<Option<Vec<_>>>()
                 .map(Value::Array)
@@ -668,6 +827,7 @@ fn decode_packed(
     data: &[u8],
     classic: bool,
     depth: usize,
+    bad: &Invalid,
 ) -> Option<IndexMap<String, Value>> {
     if depth > 16 {
         return None;
@@ -678,7 +838,7 @@ fn decode_packed(
         .map(|m| {
             Some((
                 m.name.clone(),
-                packed_member(tree, m, data, classic, depth)?,
+                packed_member(tree, m, data, classic, depth, bad)?,
             ))
         })
         .collect()
@@ -707,6 +867,37 @@ pub(crate) fn text<'a>(name: &str, value: &'a Value) -> Result<&'a str, TagError
     }
 }
 
+/// A REAL: a finite number beyond its range is refused rather than stored as infinity (NaN and infinity are
+/// written as they are).
+pub(crate) fn real(name: &str, value: &Value) -> Result<f32, TagError> {
+    let v = value
+        .as_f64()
+        .ok_or_else(|| bad_value(name, value, "expected a number"))?;
+    let f = v as f32;
+    if v.is_finite() && f.is_infinite() {
+        return Err(bad_value(name, value, "out of the REAL range"));
+    }
+    Ok(f)
+}
+
+/// A DATE (days since 1990-01-01, 16 bits: 1990-01-01 to 2169-06-06, the range an S7-1500 accepts).
+pub(crate) fn date_days(name: &str, value: &Value) -> Result<u16, TagError> {
+    let bad = |why: &str| bad_value(name, value, why);
+    let days = parse_date(text(name, value)?).ok_or_else(|| bad("expected YYYY-MM-DD"))?;
+    u16::try_from(days - DATE_EPOCH_1990).map_err(|_| bad("DATE holds 1990-01-01 to 2169-06-06"))
+}
+
+/// Nanoseconds since 1970 of a DTL or LDT write, within the range of both.
+fn ns_1970(name: &str, value: &Value, type_name: &str) -> Result<i128, TagError> {
+    let bad = |why: &str| bad_value(name, value, why);
+    let ns = parse_datetime(text(name, value)?)
+        .ok_or_else(|| bad("expected an ISO 8601 date and time"))?;
+    if !(0..=i128::from(i64::MAX)).contains(&ns) {
+        return Err(bad(&format!("{type_name} holds 1970-01-01 to {LAST_NS}")));
+    }
+    Ok(ns)
+}
+
 /// One scalar of softdatatype `sdt` as the PLC returns it (spec 17.3).
 fn encode_scalar(name: &str, code: u8, value: &Value) -> Result<Scalar, TagError> {
     let bad = |why: &str| bad_value(name, value, why);
@@ -727,7 +918,7 @@ fn encode_scalar(name: &str, code: u8, value: &Value) -> Result<Scalar, TagError
         sdt::INT => Scalar::Int(int_in(name, value)?),
         sdt::DWORD => Scalar::DWord(int_in(name, value)?),
         sdt::DINT | sdt::TIME => Scalar::DInt(int_in(name, value)?),
-        sdt::REAL => Scalar::Real(value.as_f64().ok_or_else(|| bad("expected a number"))? as f32),
+        sdt::REAL => Scalar::Real(real(name, value)?),
         sdt::LREAL => Scalar::LReal(value.as_f64().ok_or_else(|| bad("expected a number"))?),
         sdt::ULINT => Scalar::ULInt(int_in(name, value)?),
         sdt::LINT => Scalar::LInt(int_in(name, value)?),
@@ -749,12 +940,7 @@ fn encode_scalar(name: &str, code: u8, value: &Value) -> Result<Scalar, TagError
         sdt::S5TIME => Scalar::Word(
             s5time_word(int_in(name, value)?).ok_or_else(|| bad("S5TIME holds 0 to 9990 s"))?,
         ),
-        sdt::DATE => {
-            let days = parse_date(text(name, value)?).ok_or_else(|| bad("expected YYYY-MM-DD"))?;
-            Scalar::UInt(
-                u16::try_from(days - DATE_EPOCH_1990).map_err(|_| bad("DATE out of range"))?,
-            )
-        }
+        sdt::DATE => Scalar::UInt(date_days(name, value)?),
         sdt::TIME_OF_DAY => {
             let ns = parse_time(text(name, value)?).ok_or_else(|| bad("expected HH:MM:SS.mmm"))?;
             Scalar::UDInt((ns / 1_000_000) as u32)
@@ -762,11 +948,7 @@ fn encode_scalar(name: &str, code: u8, value: &Value) -> Result<Scalar, TagError
         sdt::LTOD => Scalar::ULInt(
             parse_time(text(name, value)?).ok_or_else(|| bad("expected HH:MM:SS.nnnnnnnnn"))?,
         ),
-        sdt::LDT => {
-            let ns = parse_datetime(text(name, value)?)
-                .ok_or_else(|| bad("expected an ISO 8601 date and time"))?;
-            Scalar::Timestamp(u64::try_from(ns).map_err(|_| bad("LDT starts in 1970"))?)
-        }
+        sdt::LDT => Scalar::Timestamp(ns_1970(name, value, "LDT")? as u64),
         _ => {
             return Err(TagError::new(
                 format!(
@@ -804,16 +986,11 @@ pub(crate) fn dt_bytes(name: &str, value: &Value) -> Result<Vec<u8>, TagError> {
 }
 
 pub(crate) fn dtl_bytes(name: &str, value: &Value) -> Result<Vec<u8>, TagError> {
-    let bad = |why: &str| bad_value(name, value, why);
-    let ns = parse_datetime(text(name, value)?)
-        .ok_or_else(|| bad("expected an ISO 8601 date and time"))?;
+    let ns = ns_1970(name, value, "DTL")?;
     let days = ns.div_euclid(i128::from(DAY_NS)) as i64;
     let tod = ns.rem_euclid(i128::from(DAY_NS)) as u64;
     let (y, m, d) = civil_from_days(days);
-    let year = u16::try_from(y)
-        .ok()
-        .filter(|y| (1970..=2554).contains(y))
-        .ok_or_else(|| bad("DTL holds 1970 to 2554"))?;
+    let year = y as u16; // 1970 to 2262
     let secs = tod / 1_000_000_000;
     let mut out = year.to_be_bytes().to_vec();
     out.extend_from_slice(&[
@@ -983,7 +1160,7 @@ mod tests {
 
     fn read(tree: &SymbolTree, name: &str, h: &str) -> (Value, String) {
         let a = tree.resolve(name).expect("resolve");
-        decode(tree, &a, &wire(h))
+        read_value(tree, &a, &wire(h)).expect("a valid value")
     }
 
     #[test]
@@ -1088,7 +1265,11 @@ mod tests {
         if let Some(h) = wire_hex {
             assert_eq!(w.to_bytes(), hex(h), "{sdt} encode");
         }
-        assert_eq!(decode_one(&tree, &leaf, &w), Some(value), "{sdt} decode");
+        assert_eq!(
+            decode_one(&tree, &leaf, &w, &Invalid::default()),
+            Some(value),
+            "{sdt} decode"
+        );
     }
 
     #[test]
@@ -1168,7 +1349,7 @@ mod tests {
         // BCD 26 11 18 16 34 46, ms 12 / 3, Wednesday = 4
         assert_eq!(w.to_bytes(), hex("1002 08 26 11 18 16 34 46 12 34"));
         assert_eq!(
-            decode_one(&tree, &dt, &w),
+            decode_one(&tree, &dt, &w, &Invalid::default()),
             Some(Value::String("2026-11-18T16:34:46.123".into()))
         );
     }
@@ -1270,7 +1451,8 @@ mod tests {
             tree.types.insert(t.rid, t);
         }
         let data = hex("00000001 000003e8 000001f4 06");
-        let v = decode_packed(&tree, 0x0200_001F, &data, false, 0).expect("timer");
+        let v =
+            decode_packed(&tree, 0x0200_001F, &data, false, 0, &Invalid::default()).expect("timer");
         assert_eq!(v["PT"], Value::DInt(1000));
         assert_eq!(v["ET"], Value::DInt(500));
         assert_eq!(v["RU"], Value::Bool(false));
@@ -1319,7 +1501,8 @@ mod tests {
         }
         let data = hex("0007 3f800000 40000000 40400000 0001 0002 0003 0004 0005 0006");
         for classic in [false, true] {
-            let v = decode_packed(&tree, 0x9100_0002, &data, classic, 0).expect("udt");
+            let v = decode_packed(&tree, 0x9100_0002, &data, classic, 0, &Invalid::default())
+                .expect("udt");
             assert_eq!(v["Count"], Value::Int(7));
             assert_eq!(
                 v["Levels"],
@@ -1328,7 +1511,17 @@ mod tests {
             assert_eq!(v["Grid"], Value::Array((1..=6).map(Value::Int).collect()));
         }
         // too short for the last array: no struct, never a panic
-        assert!(decode_packed(&tree, 0x9100_0002, &data[..25], false, 0).is_none());
+        assert!(
+            decode_packed(
+                &tree,
+                0x9100_0002,
+                &data[..25],
+                false,
+                0,
+                &Invalid::default()
+            )
+            .is_none()
+        );
     }
 
     /// Two types as a CPU 1516 (V3.1, PLCSIM Advanced V7) sent them, in an optimized and a standard DB.
@@ -1397,7 +1590,15 @@ mod tests {
         // classic: a bit per BOOL, each row of B9 padded to 16 bits
         let classic = hex("06 00 5a 00 0101 0201 0042");
         for (data, is_classic) in [(opt, false), (classic, true)] {
-            let v = decode_packed(&tree, 0x9100_0010, &data, is_classic, 0).expect("bools");
+            let v = decode_packed(
+                &tree,
+                0x9100_0010,
+                &data,
+                is_classic,
+                0,
+                &Invalid::default(),
+            )
+            .expect("bools");
             assert_eq!(
                 v["B3"],
                 Value::Array(vec![f.clone(), t.clone(), t.clone()]),
@@ -1417,7 +1618,15 @@ mod tests {
         let text =
             |v: &[&str]| Value::Array(v.iter().map(|s| Value::String((*s).into())).collect());
         for (data, is_classic) in [(opt, false), (classic, true)] {
-            let v = decode_packed(&tree, 0x9100_0011, &data, is_classic, 0).expect("strings");
+            let v = decode_packed(
+                &tree,
+                0x9100_0011,
+                &data,
+                is_classic,
+                0,
+                &Invalid::default(),
+            )
+            .expect("strings");
             assert_eq!(v["S9"], text(&["abc", "defghijkl"]), "{is_classic}");
             assert_eq!(v["W"], text(&["hi", "world"]), "{is_classic}");
             assert_eq!(v["C"], text(&["x", "y", "z"]));
@@ -1480,6 +1689,337 @@ mod tests {
             "1017 91000001 000000000000000c 8802 02 03 010203",
         );
         assert_eq!(v, Value::Bytes(vec![1, 2, 3]));
+    }
+
+    /// `Line1.Names` (ARRAY[0..2] OF WSTRING[24]) made an array of `n` elements of `sdt` (STRING[`len`]).
+    fn array_of(tree: &SymbolTree, sdt: u8, len: Option<u16>, n: u32) -> Address {
+        let mut a = tree.resolve("Line1.Names").expect("names");
+        a.leaf.softdatatype = sdt;
+        a.leaf.layout.string_length = len;
+        a.leaf.layout.counts = vec![n];
+        a
+    }
+
+    #[test]
+    fn whole_string_and_date_and_time_arrays_decode_element_by_element() {
+        let tree = sample_tree();
+        let text =
+            |v: &[&str]| Value::Array(v.iter().map(|s| Value::String((*s).into())).collect());
+        // ARRAY[0..1] OF STRING[9]: 11 bytes an element in an optimized block, 12 in a standard one (as a CPU 1516
+        // sends them)
+        let s9 = array_of(&tree, sdt::STRING, Some(9), 2);
+        for h in [
+            "1002 16 0903616263000000000000 09096465666768696a6b6c",
+            "1002 18 090361626300000000000000 09096465666768696a6b6c00",
+        ] {
+            assert_eq!(
+                read_value(&tree, &s9, &wire(h)).expect("strings"),
+                (text(&["abc", "defghijkl"]), "STRING[2]".into())
+            );
+        }
+        // 13 bytes an element fits neither: the generic form
+        let h = format!("1002 1a {}", "00".repeat(26));
+        assert_eq!(
+            read_value(&tree, &s9, &wire(&h)).expect("generic").1,
+            "USInt[]"
+        );
+        // the WSTRING[24] array itself: 26 units an element
+        let names = tree.resolve("Line1.Names").expect("names");
+        let mut h = String::from("1003 4e");
+        for word in ["hi", "", "wide"] {
+            let units: Vec<u16> = word.encode_utf16().collect();
+            h.push_str(&format!("{:04x}{:04x}", 24, units.len()));
+            for i in 0..24 {
+                h.push_str(&format!("{:04x}", units.get(i).copied().unwrap_or(0)));
+            }
+        }
+        assert_eq!(
+            read_value(&tree, &names, &wire(&h)).expect("wstrings"),
+            (text(&["hi", "", "wide"]), "WSTRING[3]".into())
+        );
+        // ARRAY[0..1] OF DATE_AND_TIME
+        let dt = array_of(&tree, sdt::DATE_AND_TIME, None, 2);
+        let (v, t) = read_value(
+            &tree,
+            &dt,
+            &wire("1002 10 2611181634461234 9001010000000002"),
+        )
+        .expect("dates");
+        assert_eq!(
+            (v, t.as_str()),
+            (
+                text(&["2026-11-18T16:34:46.123", "1990-01-01T00:00:00.000"]),
+                "DATE_AND_TIME[2]"
+            )
+        );
+        // Line1.Stamps: ARRAY[0..2] OF DTL, one packed struct of 12-byte elements
+        let stamp = "07ea0b120410222e05f5e100";
+        let h = format!(
+            "1017 02000043 000000000000000c 8802 0c 24 {}",
+            stamp.repeat(3)
+        );
+        let (v, t) = read(&tree, "Line1.Stamps", &h);
+        assert_eq!(t, "DTL[3]");
+        assert_eq!(v, text(&["2026-11-18T16:34:46.100000000"; 3]));
+    }
+
+    #[test]
+    fn invalid_dates_and_times_from_the_plc_are_errors() {
+        let tree = sample_tree();
+        let fails = |name: &str, a: &Address, h: &str, why: &str| {
+            let e = read_value(&tree, a, &wire(h)).expect_err(name);
+            assert_eq!(e.kind, ErrorKind::BadValue, "{name}");
+            assert!(e.message.contains(why), "{name}: {}", e.message);
+        };
+        let stamp = tree.resolve("Line1.Stamp").expect("stamp");
+        let dtl = |b: &str| format!("0017 02000043 10ff4ad6dfd5774c 02 0c {b}");
+        fails(
+            "DTL month 13",
+            &stamp,
+            &dtl("07ea0d120410222e05f5e100"),
+            "invalid DTL from the PLC: month 13",
+        );
+        // in an array, and in a struct (DTL members of a UDT)
+        let good = "07ea0b120410222e05f5e100";
+        let h = format!(
+            "1017 02000043 000000000000000c 8802 0c 24 {good}{good}07ea0b120418222e05f5e100"
+        );
+        fails(
+            "Stamps",
+            &tree.resolve("Line1.Stamps").expect("stamps"),
+            &h,
+            "hour 24",
+        );
+        let when = crate::s7plus::browse::tests::type_object(
+            0x9100_0007,
+            "",
+            7,
+            vec![
+                crate::s7plus::browse::tests::element("N", 1, sdt::INT, 1, 0, &[0, 0]),
+                crate::s7plus::browse::tests::element("When", 2, 67, 5, 0, &[0, 2, 2, DTL_RID]),
+            ],
+        );
+        let mut tree2 = sample_tree();
+        for t in crate::s7plus::browse::type_infos(&[when]) {
+            tree2.types.insert(t.rid, t);
+        }
+        let bad = Invalid::default();
+        let data = hex("0005 07ea0b1e0410222e05f5e100"); // November 30
+        assert!(decode_packed(&tree2, 0x9100_0007, &data, false, 0, &bad).is_some());
+        assert!(bad.take().is_none());
+        let data = hex("0005 07ea0b1f0410222e05f5e100"); // November 31
+        assert!(decode_packed(&tree2, 0x9100_0007, &data, false, 0, &bad).is_none());
+        assert!(
+            bad.take()
+                .expect("noted")
+                .message
+                .contains("day 31 of 2026-11")
+        );
+        // DT: all zero (uninitialised S7-300 memory) and not BCD
+        let dt = array_of(&tree, sdt::DATE_AND_TIME, None, 1);
+        fails(
+            "DT zero",
+            &dt,
+            "1002 08 0000000000000000",
+            "invalid DATE_AND_TIME from the PLC: month 0",
+        );
+        fails(
+            "DT BCD",
+            &dt,
+            "1002 08 26111816344A1234",
+            "byte 5 is 0x4A, not BCD",
+        );
+        // TIME_OF_DAY, LTIME_OF_DAY and LDT past their range
+        for (code, s, why) in [
+            (
+                sdt::TIME_OF_DAY,
+                Scalar::UDInt(u32::MAX),
+                "4294967295 ms is past midnight",
+            ),
+            (
+                sdt::LTOD,
+                Scalar::ULInt(DAY_NS),
+                "86400000000000 ns is past midnight",
+            ),
+            (
+                sdt::LDT,
+                Scalar::Timestamp(1 << 63),
+                "after 2262-04-11T23:47:16.854775807",
+            ),
+        ] {
+            let bad = Invalid::default();
+            let v = WireValue::scalar(s);
+            assert_eq!(decode_one(&tree, &member(code), &v, &bad), None);
+            let e = bad.take().expect("noted");
+            assert!(e.message.contains(why), "{code}: {}", e.message);
+        }
+        // a whole read is that tag's error
+        let e = read_value(&tree, &stamp, &wire(&dtl("07ea0d120410222e05f5e100")))
+            .expect_err("month 13");
+        assert!(e.message.contains("month 13"), "{}", e.message);
+    }
+
+    #[test]
+    fn date_and_time_fields_are_checked_and_valid_ones_unchanged() {
+        // DTL: year, month, day, weekday, hour, minute, second, nanosecond
+        let dtl = |y: u16, f: [u8; 6], ns: u32| {
+            let mut b = y.to_be_bytes().to_vec();
+            b.extend([f[0], f[1], 0, f[2], f[3], f[4]]);
+            b.extend(ns.to_be_bytes());
+            dtl_string(&b)
+        };
+        let ok = |r: Result<String, TagError>| r.expect("valid");
+        let why = |r: Result<String, TagError>| r.expect_err("invalid").message;
+        assert_eq!(
+            ok(dtl(2026, [11, 18, 16, 34, 46, 0], 100_000_000)),
+            "2026-11-18T16:34:46.100000000"
+        );
+        assert_eq!(
+            ok(dtl(2262, [4, 11, 23, 47, 16, 0], 854_775_807)),
+            "2262-04-11T23:47:16.854775807"
+        );
+        assert_eq!(
+            ok(dtl(1970, [1, 1, 0, 0, 0, 0], 0)),
+            "1970-01-01T00:00:00.000000000"
+        );
+        assert_eq!(
+            ok(dtl(2024, [2, 29, 0, 0, 0, 0], 0)),
+            "2024-02-29T00:00:00.000000000"
+        );
+        for (r, w) in [
+            (
+                dtl(2262, [4, 11, 23, 47, 16, 0], 854_775_808),
+                "after 2262-04-11",
+            ),
+            (dtl(2262, [12, 1, 0, 0, 0, 0], 0), "after 2262-04-11"),
+            (dtl(2263, [1, 1, 0, 0, 0, 0], 0), "year 2263"),
+            (dtl(1969, [12, 31, 0, 0, 0, 0], 0), "year 1969"),
+            (dtl(0, [0, 0, 0, 0, 0, 0], 0), "year 0"),
+            (dtl(2026, [13, 7, 12, 34, 56, 0], 0), "month 13"),
+            (dtl(2025, [2, 29, 0, 0, 0, 0], 0), "day 29 of 2025-02"),
+            (dtl(2026, [1, 1, 24, 0, 0, 0], 0), "hour 24"),
+            (dtl(2026, [1, 1, 0, 60, 0, 0], 0), "minute 60"),
+            (dtl(2026, [1, 1, 0, 0, 61, 0], 0), "second 61"),
+            (
+                dtl(2026, [1, 1, 0, 0, 0, 0], 1_500_000_000),
+                "nanosecond 1500000000",
+            ),
+            (dtl_string(&[0xFF; 12]), "year 65535"),
+        ] {
+            let message = why(r);
+            assert!(message.contains(w), "{w}: {message}");
+        }
+        assert_eq!(
+            ok(dt_string(&hex("2611181634461234"))),
+            "2026-11-18T16:34:46.123"
+        );
+        assert_eq!(
+            ok(dt_string(&hex("8912312359599997"))),
+            "2089-12-31T23:59:59.999"
+        );
+        assert!(why(dt_string(&hex("9902300000000002"))).contains("day 30 of 1999-02"));
+        assert!(why(dt_string(&[0x99; 8])).contains("month 99"));
+        assert!(why(dt_string(&hex("2611182400000002"))).contains("hour 24"));
+        assert_eq!(ok(tod_string(86_399_999)), "23:59:59.999");
+        assert!(tod_string(86_400_000).is_err());
+        assert_eq!(ok(ltod_string(DAY_NS - 1)), "23:59:59.999999999");
+        assert_eq!(
+            ok(ldt_string(i64::MAX as u64)),
+            "2262-04-11T23:47:16.854775807"
+        );
+    }
+
+    #[test]
+    fn writes_out_of_the_type_range_are_bad_values() {
+        let tree = sample_tree();
+        let write = |name: &str, value: Value| {
+            let a = tree.resolve(name).expect(name);
+            encode(&tree, name, &a, &value)
+        };
+        let refused = |name: &str, value: Value, why: &str| {
+            let e = write(name, value).expect_err(name);
+            assert_eq!(e.kind, ErrorKind::BadValue, "{name}");
+            assert!(e.message.contains(why), "{name}: {}", e.message);
+        };
+        // REAL: a finite value past the range is refused; NaN and infinity are written as asked
+        refused(
+            "Line1.Conveyor.Speed",
+            Value::LReal(1e39),
+            "out of the REAL range",
+        );
+        refused(
+            "Line1.Conveyor.Speed",
+            Value::LReal(-1e39),
+            "out of the REAL range",
+        );
+        for v in [f64::from(f32::MAX), f64::NAN, f64::INFINITY, 1e-46] {
+            write("Line1.Conveyor.Speed", Value::LReal(v)).expect("REAL");
+        }
+        // DTL and LDT end where signed 64-bit nanoseconds since 1970 do
+        let last = "2262-04-11T23:47:16.854775807";
+        let w = write("Line1.Stamp", Value::String(last.into())).expect("last DTL");
+        let a = tree.resolve("Line1.Stamp").expect("stamp");
+        assert_eq!(
+            read_value(&tree, &a, &w).expect("reads back").0,
+            Value::String(last.into())
+        );
+        refused(
+            "Line1.Stamp",
+            Value::String("2262-04-11T23:47:16.854775808".into()),
+            "DTL holds 1970-01-01 to 2262-04-11T23:47:16.854775807",
+        );
+        refused(
+            "Line1.Stamp",
+            Value::String("2554-07-21T23:34:33".into()),
+            "DTL holds",
+        );
+        let ldt = member(sdt::LDT);
+        let w = encode_one(&tree, "X", &ldt, &Value::String(last.into())).expect("last LDT");
+        assert_eq!(
+            w.payload,
+            Payload::Scalar(Scalar::Timestamp(i64::MAX as u64))
+        );
+        for late in ["2262-04-11T23:47:16.854775808", "2554-07-21T23:34:33"] {
+            let e = encode_one(&tree, "X", &ldt, &Value::String(late.into())).expect_err(late);
+            assert!(e.message.contains("LDT holds"), "{}", e.message);
+        }
+        // DATE: 16 bits of days since 1990, so 2169-06-06 is the last (an S7-1500 accepts it)
+        let date = member(sdt::DATE);
+        let w = encode_one(&tree, "X", &date, &Value::String("2169-06-06".into())).expect("last");
+        assert_eq!(w.to_bytes(), hex("0003 ffff"));
+        for day in ["2169-06-07", "1989-12-31"] {
+            let e = encode_one(&tree, "X", &date, &Value::String(day.into())).expect_err(day);
+            assert!(e.message.contains("2169-06-06"), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn a_struct_array_with_an_element_size_of_zero_is_not_decoded() {
+        use crate::s7plus::browse::tests::{element, type_object};
+        // ARRAY[0..3999999999] OF a UDT whose element size the wire gives as 0: no loop over the same bytes
+        let udt = type_object(
+            0x9100_0008,
+            "",
+            8,
+            vec![element(
+                "Parts",
+                1,
+                17,
+                6,
+                0,
+                &[0, 0, 0, 0, 4_000_000_000, 0, 0, 0x9100_0001],
+            )],
+        );
+        let mut tree = sample_tree();
+        for t in crate::s7plus::browse::type_infos(&[udt]) {
+            tree.types.insert(t.rid, t);
+        }
+        let data = hex("3fc00000 00000001");
+        for classic in [false, true] {
+            assert!(
+                decode_packed(&tree, 0x9100_0008, &data, classic, 0, &Invalid::default()).is_none()
+            );
+        }
     }
 
     #[test]

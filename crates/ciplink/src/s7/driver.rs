@@ -14,6 +14,7 @@ use super::pdu::{
 use super::plan::{Limits, pack_reads, pack_writes, read_items, write_items};
 use super::value::{decode, encode};
 use crate::cip::TagResult;
+use crate::s7plus::values::bad_value;
 use crate::session::{Protocol, Session, SessionOptions, Traffic};
 use crate::transport::tcp_stream;
 use crate::{CommKind, Error, ErrorKind, Result, TagError, Value};
@@ -123,6 +124,19 @@ fn failed(tag: &str, data_type: Option<String>, error: TagError) -> TagResult {
         value: None,
         data_type,
         error: Some(error),
+    }
+}
+
+/// Whether a tag's value is a list: it gives a count (`{n}`, `{1}` too), not only one of more than 1.
+fn is_list(tag: &str, address: &Address) -> bool {
+    address.count > 1 || tag.trim_end().ends_with('}')
+}
+
+/// The data type name of a result: the type, with `[count]` for a list.
+fn type_name(address: &Address, list: bool) -> String {
+    match address.count {
+        1 if list => format!("{}[1]", address.data_type.name()),
+        _ => address.type_name(),
     }
 }
 
@@ -282,7 +296,7 @@ impl S7 {
     }
 
     /// TCP, the COTP connection with the TSAPs, setup communication. Ok(false): the CPU refused the COTP
-    /// connection.
+    /// connection, with a DR or by resetting or closing the TCP connection (an S7-1500 with a wrong TSAP).
     fn connect(&mut self) -> Result<bool> {
         self.set_link(None);
         let timeout = self.options.socket_timeout;
@@ -295,22 +309,36 @@ impl S7 {
             .and_then(|()| stream.set_write_timeout(Some(timeout)))
             .map_err(|e| cotp(&e))?;
         let tsap = self.options.called_tsap();
-        stream
+        let refused = |how: &str| {
+            log::warn!(
+                "S7 {}:{} refused the connection to TSAP 0x{tsap:04X} (rack {}, slot {}){how}: check rack and slot",
+                self.host,
+                self.port,
+                self.options.rack,
+                self.options.slot
+            );
+            Ok(false)
+        };
+        // a CPU answers a TSAP it does not have with a DR, or (an S7-1500) by resetting the TCP connection
+        let reset = |e: &io::Error| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::UnexpectedEof
+            )
+        };
+        let frame = match stream
             .write_all(&pdu::connect_request(self.options.local_tsap, tsap))
-            .map_err(|e| cotp(&e))?;
-        let frame = Self::read_frame(&mut stream).map_err(|e| cotp(&e))?;
+            .and_then(|()| Self::read_frame(&mut stream))
+        {
+            Ok(frame) => frame,
+            Err(e) if reset(&e) => return refused(" by closing the TCP connection"),
+            Err(e) => return Err(cotp(&e)),
+        };
         let tpdu = match pdu::parse_confirm(&frame).map_err(|e| cotp(&e))? {
             Confirm::Accepted { tpdu } => tpdu,
-            Confirm::Refused => {
-                log::warn!(
-                    "S7 {}:{} refused the connection to TSAP 0x{tsap:04X} (rack {}, slot {}): check rack and slot",
-                    self.host,
-                    self.port,
-                    self.options.rack,
-                    self.options.slot
-                );
-                return Ok(false);
-            }
+            Confirm::Refused => return refused(""),
         };
         self.tpdu = tpdu;
         self.set_link(Some(stream));
@@ -435,12 +463,21 @@ impl S7 {
         }
         for (t, (i, address)) in targets.iter().enumerate() {
             let tag = tags[*i];
-            let type_name = address.type_name();
-            results[*i] = Some(match errors[t].take() {
-                Some(error) => failed(tag, Some(type_name), error),
-                None => TagResult {
+            let list = is_list(tag, address);
+            let type_name = type_name(address, list);
+            let value = match errors[t].take() {
+                Some(error) => Err(error),
+                None => decode(address, &data[t]),
+            };
+            results[*i] = Some(match value {
+                Err(error) => failed(tag, Some(type_name), error),
+                Ok(value) => TagResult {
                     tag: tag.to_owned(),
-                    value: Some(decode(address, &data[t])),
+                    value: Some(if list && address.count == 1 {
+                        Value::Array(vec![value])
+                    } else {
+                        value
+                    }),
                     data_type: Some(type_name),
                     error: None,
                 },
@@ -463,8 +500,19 @@ impl S7 {
                     continue;
                 }
             };
-            let type_name = address.type_name();
-            match encode(tag, &address, value) {
+            let list = is_list(tag, &address);
+            let type_name = type_name(&address, list);
+            // `{1}`: a list of one value
+            let one = match value {
+                Value::Array(items) if list && address.count == 1 && items.len() == 1 => &items[0],
+                _ if list && address.count == 1 => {
+                    let error = bad_value(tag, value, "expected a list of 1 value");
+                    results[i] = Some(failed(tag, Some(type_name), error));
+                    continue;
+                }
+                _ => value,
+            };
+            match encode(tag, &address, one) {
                 Ok(bytes) => {
                     for piece in write_items(&address, &bytes, max) {
                         pieces.push(piece);
@@ -625,9 +673,12 @@ impl Protocol for S7 {
         self.write_tags(items)
     }
 
-    /// A Read SZL of the module identification; any answer proves the link.
+    /// A Read SZL of the module identification. Any reply to it proves the link, an error reply too (a LOGO! or
+    /// an S7-200 may not serve SZL); only no reply, or a malformed one, drops it.
     fn keep_alive(&mut self) -> Result<()> {
-        self.szl(0x0111, 0x0001).map(drop)
+        let reference = self.next_reference();
+        self.transact(&pdu::szl_request(reference, 0x0111, 0x0001))
+            .map(drop)
     }
 }
 
@@ -745,8 +796,9 @@ impl S7Driver {
 
 /// The shared driver calls ([`Driver`](crate::Driver)): `open` connects (TCP, the COTP connection to the CPU's TSAP,
 /// setup communication) and is Ok(false) when the CPU refused the COTP connection (a wrong rack or slot, or no free
-/// connection); tag names are absolute addresses, written as few Write Var requests as the PDU size allows (a BOOL
-/// array bit by bit; a value longer than one request split over several, not atomic).
+/// connection: a COTP disconnect, or the TCP connection reset or closed before the COTP reply); tag names are
+/// absolute addresses (`{n}`, even `{1}`, makes the value a list), written as few Write Var requests as the PDU size
+/// allows (a BOOL array bit by bit; a value longer than one request split over several, not atomic).
 impl crate::Driver for S7Driver {
     fn session(&self) -> &dyn crate::driver::SessionCore {
         &self.session

@@ -21,6 +21,9 @@ use crate::session::Traffic;
 use crate::transport::tcp_stream;
 use crate::{Error, Result};
 
+/// How long `close` waits for the PLC to confirm the end of the session.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 type Tls = StreamOwned<ClientConnection, CotpStream<TcpStream>>;
 
 /// The integrity counter a request takes (spec 6.6).
@@ -366,8 +369,15 @@ impl Link {
     }
 
     /// DeleteObject of the session, TLS close_notify, TCP close (spec 10.8, 4.4). The PLC never sends its own
-    /// close_notify, so nothing more is read.
+    /// close_notify, so nothing more is read. The reply is awaited `CLOSE_TIMEOUT` at most, whatever the socket
+    /// timeout, so closing a link to a PLC that is gone does not hang.
     pub(crate) fn close(mut self) -> Result<()> {
+        let tcp = self.tls.sock.get_ref();
+        let shorter = match tcp.read_timeout() {
+            Ok(Some(t)) => t.min(CLOSE_TIMEOUT),
+            _ => CLOSE_TIMEOUT,
+        };
+        let _ = self.set_timeout(Some(shorter));
         let seq = self.next_sequence();
         let integrity = self.next_integrity(Counter::Set);
         let pdu = pdu::delete_object(seq, self.session, self.session, integrity);

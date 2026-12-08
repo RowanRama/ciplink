@@ -13,8 +13,9 @@
 //!
 //! The width letter picks the default type (X BOOL, B BYTE, W WORD, D DWORD) and the start byte; a `:TYPE`
 //! suffix gives another type, whose size then decides how many bytes are read (`DB1.DBB0:STRING[20]`,
-//! `DB1.DBD8:LREAL`). `{count}` reads an array of consecutive values (BOOLs: consecutive bits). Examples:
-//! `DB1.DBX0.0`, `DB1.DBW2:INT`, `DB1.DBD4:REAL{10}`, `MW10`, `I0.1`, `Q1.0`, `MB20:STRING[8]`, `T5`, `C3`.
+//! `DB1.DBD8:LREAL`). `{count}` reads a list of consecutive values (BOOLs: consecutive bits), `{1}` a list of
+//! one. Examples: `DB1.DBX0.0`, `DB1.DBW2:INT`, `DB1.DBD4:REAL{10}`, `MW10`, `I0.1`, `Q1.0`, `MB20:STRING[8]`,
+//! `T5`, `C3`.
 //!
 //! Types: BOOL, BYTE, WORD, DWORD, LWORD, SINT, USINT, INT, UINT, DINT, UDINT, LINT, ULINT, REAL, LREAL, CHAR,
 //! WCHAR, STRING[n], WSTRING[n], DATE, TIME, TIME_OF_DAY (TOD), S5TIME, DATE_AND_TIME (DT), DTL. Values map as
@@ -35,5 +36,10 @@ pub use driver::{CpuInfo, DEFAULT_PORT, S7Driver, S7Options};
 pub mod wire {
     pub use super::pdu::*;
     pub use super::plan::*;
-    pub use super::value::{decode, encode};
+    pub use super::value::encode;
+
+    /// [`decode`](super::value::decode) with an invalid value (a DTL of month 13) as its raw bytes.
+    pub fn decode(address: &super::Address, bytes: &[u8]) -> crate::Value {
+        super::value::decode(address, bytes).unwrap_or_else(|_| crate::Value::Bytes(bytes.to_vec()))
+    }
 }

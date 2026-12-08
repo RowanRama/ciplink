@@ -3,20 +3,19 @@
 
 use super::address::{Address, S7Type};
 use crate::s7plus::values::{
-    DATE_EPOCH_1990, bad_value, bcd, dt_bytes, dt_string, dtl_bytes, dtl_string, fmt_date,
-    fmt_time, int_in, latin1, parse_date, parse_time, s5time_ms, s5time_word, text, to_bcd,
+    DATE_EPOCH_1990, bad_value, bcd, date_days, dt_bytes, dt_string, dtl_bytes, dtl_string,
+    fmt_date, int_in, latin1, parse_time, real, s5time_ms, s5time_word, text, to_bcd, tod_string,
 };
 use crate::{TagError, Value};
 
-/// 2168-12-31, the last S7 DATE, in days since 1970-01-01.
-const DATE_LAST: i64 = DATE_EPOCH_1990 + 65_378;
-
-/// The value of `address` from its bytes (exactly [`Address::byte_len`] of them).
-pub fn decode(address: &Address, bytes: &[u8]) -> Value {
+/// The value of `address` from its bytes (exactly [`Address::byte_len`] of them). A DATE_AND_TIME, DTL or
+/// TIME_OF_DAY the CPU holds that is not a valid one (a DTL of month 13, an all-zero DT) is an error (`BadValue`),
+/// not a plausible but wrong date.
+pub fn decode(address: &Address, bytes: &[u8]) -> Result<Value, TagError> {
     if let (S7Type::Bool, Some(first)) = (address.data_type, address.bit) {
         let bit = |i: usize| bytes.get(i / 8).is_some_and(|b| b >> (i % 8) & 1 != 0);
         let first = usize::from(first);
-        return match address.count {
+        return Ok(match address.count {
             // a single BOOL is read as one bit: its byte is 0 or 1
             1 => Value::Bool(bytes.first().is_some_and(|b| *b & 1 != 0)),
             n => Value::Array(
@@ -24,23 +23,23 @@ pub fn decode(address: &Address, bytes: &[u8]) -> Value {
                     .map(|i| Value::Bool(bit(i)))
                     .collect(),
             ),
-        };
+        });
     }
     let size = address.data_type.size();
     let mut values = bytes
         .chunks_exact(size)
         .map(|b| decode_one(address.data_type, b));
     match address.count {
-        1 => values.next().unwrap_or(Value::Bytes(Vec::new())),
-        _ => Value::Array(values.collect()),
+        1 => values.next().unwrap_or(Ok(Value::Bytes(Vec::new()))),
+        _ => values.collect::<Result<_, _>>().map(Value::Array),
     }
 }
 
-fn decode_one(t: S7Type, b: &[u8]) -> Value {
+fn decode_one(t: S7Type, b: &[u8]) -> Result<Value, TagError> {
     let u16_at = |i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
     let u32_at = || u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
     let u64_at = || u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-    match t {
+    Ok(match t {
         S7Type::Bool => Value::Bool(b[0] & 1 != 0),
         S7Type::Byte | S7Type::USInt => Value::USInt(b[0]),
         S7Type::SInt => Value::SInt(b[0] as i8),
@@ -64,12 +63,12 @@ fn decode_one(t: S7Type, b: &[u8]) -> Value {
             Value::String(String::from_utf16_lossy(&units))
         }
         S7Type::Date => Value::String(fmt_date(DATE_EPOCH_1990 + i64::from(u16_at(0)))),
-        S7Type::TimeOfDay => Value::String(fmt_time(u64::from(u32_at()) * 1_000_000, 3)),
+        S7Type::TimeOfDay => Value::String(tod_string(u32_at())?),
         S7Type::S5Time | S7Type::Timer => Value::DInt(s5time_ms(u16_at(0))),
         S7Type::Counter => Value::Int((bcd(b[0] & 0x0F) * 100 + bcd(b[1])) as i16),
-        S7Type::DateAndTime => dt_string(b).map_or_else(|| Value::Bytes(b.to_vec()), Value::String),
-        S7Type::Dtl => dtl_string(b).map_or_else(|| Value::Bytes(b.to_vec()), Value::String),
-    }
+        S7Type::DateAndTime => Value::String(dt_string(b)?),
+        S7Type::Dtl => Value::String(dtl_string(b)?),
+    })
 }
 
 /// The bytes of a write of `value` to `address` (BOOLs: one byte, 0 or 1, per bit; a STRING / WSTRING: its
@@ -117,7 +116,7 @@ fn encode_one(name: &str, t: S7Type, value: &Value) -> Result<Vec<u8>, TagError>
         S7Type::DInt | S7Type::Time => int_in::<i32>(name, value)?.to_be_bytes().to_vec(),
         S7Type::LWord | S7Type::ULInt => int_in::<u64>(name, value)?.to_be_bytes().to_vec(),
         S7Type::LInt => int_in::<i64>(name, value)?.to_be_bytes().to_vec(),
-        S7Type::Real => (float()? as f32).to_be_bytes().to_vec(),
+        S7Type::Real => real(name, value)?.to_be_bytes().to_vec(),
         S7Type::LReal => float()?.to_be_bytes().to_vec(),
         S7Type::Char => {
             let s = text(name, value)?;
@@ -157,13 +156,7 @@ fn encode_one(name: &str, t: S7Type, value: &Value) -> Result<Vec<u8>, TagError>
             out.extend(units.iter().flat_map(|u| u.to_be_bytes()));
             out
         }
-        S7Type::Date => {
-            let days = parse_date(text(name, value)?).ok_or_else(|| bad("expected YYYY-MM-DD"))?;
-            if !(DATE_EPOCH_1990..=DATE_LAST).contains(&days) {
-                return Err(bad("DATE holds 1990-01-01 to 2168-12-31"));
-            }
-            ((days - DATE_EPOCH_1990) as u16).to_be_bytes().to_vec()
-        }
+        S7Type::Date => date_days(name, value)?.to_be_bytes().to_vec(),
         S7Type::TimeOfDay => {
             let ns = parse_time(text(name, value)?).ok_or_else(|| bad("expected HH:MM:SS.mmm"))?;
             ((ns / 1_000_000) as u32).to_be_bytes().to_vec()
@@ -191,6 +184,10 @@ mod tests {
 
     fn a(s: &str) -> Address {
         Address::parse(s).expect("address")
+    }
+
+    fn decode(address: &Address, bytes: &[u8]) -> Value {
+        super::decode(address, bytes).expect("a valid value")
     }
 
     fn round_trip(address: &str, bytes: &[u8], value: Value) {
@@ -286,6 +283,55 @@ mod tests {
             encode("t", &a("MB0:DATE"), &Value::String("2168-12-31".into())).expect("date"),
             [0xFF, 0x62]
         );
+        // the last DATE an S7-1500 accepts: all 16 bits
+        assert_eq!(
+            encode("t", &a("MB0:DATE"), &Value::String("2169-06-06".into())).expect("date"),
+            [0xFF, 0xFF]
+        );
+        assert_eq!(
+            decode(&a("MW0:DATE"), &[0xFF, 0xFF]),
+            Value::String("2169-06-06".into())
+        );
+    }
+
+    #[test]
+    fn invalid_dates_and_times_from_the_cpu_are_errors() {
+        for (address, bytes, why) in [
+            (
+                "MB0:DTL",
+                &[0x07, 0xEA, 13, 7, 2, 12, 34, 56, 0, 0, 0, 0][..],
+                "invalid DTL from the PLC: month 13",
+            ),
+            ("MB0:DTL", &[0; 12][..], "invalid DTL from the PLC: year 0"),
+            (
+                "MB0:DT",
+                &[0; 8][..],
+                "invalid DATE_AND_TIME from the PLC: month 0",
+            ),
+            ("MB0:DT", &[0x99; 8][..], "month 99"),
+            (
+                "MD0:TOD",
+                &[0xFF; 4][..],
+                "invalid TIME_OF_DAY from the PLC",
+            ),
+        ] {
+            let e = super::decode(&a(address), bytes).expect_err(address);
+            assert_eq!(e.kind, ErrorKind::BadValue, "{address}");
+            assert!(e.message.contains(why), "{address}: {}", e.message);
+        }
+        // one invalid element fails the list
+        let e = super::decode(
+            &a("MB0:DT{2}"),
+            &[
+                0x24, 0x03, 0x15, 0x13, 0x45, 0x30, 0x12, 0x36, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        )
+        .expect_err("list");
+        assert!(e.message.contains("month 0"), "{}", e.message);
+        assert_eq!(
+            decode(&a("MD0:TOD"), &86_399_999u32.to_be_bytes()),
+            Value::String("23:59:59.999".into())
+        );
     }
 
     #[test]
@@ -299,10 +345,27 @@ mod tests {
             ("MW0:INT{2}", Value::Array(vec![Value::Int(1)])),
             ("C0", Value::Int(1000)),
             ("MW0:DATE", Value::String("1989-12-31".into())),
-            ("MW0:DATE", Value::String("2169-01-01".into())),
+            ("MW0:DATE", Value::String("2169-06-07".into())),
+            ("MD0:REAL", Value::LReal(1e39)),
+            ("MD0:REAL", Value::LReal(-1e39)),
+            (
+                "MB0:DTL",
+                Value::String("2262-04-11T23:47:16.854775808".into()),
+            ),
+            ("MB0:DTL", Value::String("2554-07-21T23:34:33".into())),
         ] {
             let e = encode("t", &a(address), &value).expect_err(address);
             assert_eq!(e.kind, ErrorKind::BadValue, "{address}");
         }
+        // NaN and infinity are written as asked
+        for v in [f64::NAN, f64::INFINITY, f64::from(f32::MAX)] {
+            encode("t", &a("MD0:REAL"), &Value::LReal(v)).expect("REAL");
+        }
+        encode(
+            "t",
+            &a("MB0:DTL"),
+            &Value::String("2262-04-11T23:47:16.854775807".into()),
+        )
+        .expect("the last DTL");
     }
 }

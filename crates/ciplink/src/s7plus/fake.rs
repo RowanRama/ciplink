@@ -18,7 +18,8 @@ use super::browse::{SymbolTree, type_infos};
 use super::codec::{Blob, Payload, Scalar, Struct, WireValue, dt};
 use super::cotp::{self, CotpStream};
 use super::pdu::{
-    self, ExploreReply, GetMultiReply, MAX_PDU, Object, Request, SetMultiReply, function, ids,
+    self, ExploreReply, GetMultiReply, ItemAddress, MAX_PDU, Object, Request, SetMultiReply,
+    function, ids,
 };
 use super::tls::{Fingerprint, fingerprint};
 
@@ -48,6 +49,10 @@ pub(crate) struct State {
     pub connections: usize,
     /// Answer the system-limits read with a negative return value and no items.
     pub refuse_limits: bool,
+    /// Answer reads and writes of data blocks with a negative return value and no items.
+    pub refuse_requests: bool,
+    /// Refuse every non-zero CRC on an array element (a CPU that does not check elements that way).
+    pub refuse_element_crcs: bool,
     /// Hold the next Explore: send on the first channel once it arrived, answer it once the second receives.
     pub hold_explore: Option<(Sender<()>, Receiver<()>)>,
 }
@@ -145,6 +150,17 @@ impl State {
             .filter(|s| s.crc != 0)
             .map(|s| (s.access, s.crc))
             .collect();
+    }
+
+    /// A real CPU's check (spec 11.7): CRC 0 passes; else the path's CRC, where an element of an elementary
+    /// array carries its array's.
+    fn crc_ok(&self, a: &ItemAddress) -> bool {
+        let access = a.access();
+        let array = access.rsplit_once('.').map(|(array, _)| array.to_string());
+        a.crc == 0
+            || self.crcs.get(&access) == Some(&a.crc)
+            || (!self.refuse_element_crcs
+                && array.is_some_and(|array| self.crcs.get(&array) == Some(&a.crc)))
     }
 
     fn tree(&self) -> SymbolTree {
@@ -368,12 +384,21 @@ fn answer(
                 integrity: 0,
             }),
         ),
+        Request::SetMulti { .. } if s.refuse_requests => (
+            2,
+            0x34,
+            0x8027_8000_0000_FF01,
+            pdu::set_multi_body(&SetMultiReply {
+                errors: vec![],
+                integrity,
+            }),
+        ),
         Request::SetMulti { fields, values, .. } => {
             let addresses = pdu::split_addresses(fields, values.len()).unwrap_or_default();
             let mut errors = Vec::new();
             for (i, (a, (_, v))) in addresses.iter().zip(values).enumerate() {
                 let access = a.access();
-                if a.crc != 0 && s.crcs.get(&access) != Some(&a.crc) {
+                if !s.crc_ok(a) {
                     errors.push((i as u32 + 1, CRC_MISMATCH));
                 } else if let Some(slot) = s.values.get_mut(&access) {
                     *slot = v.clone();
@@ -394,7 +419,8 @@ fn answer(
             )
         }
         Request::GetMulti { items, .. }
-            if s.refuse_limits && items.iter().any(|a| a.area == ids::OBJECT_ROOT) =>
+            if (s.refuse_limits && items.iter().any(|a| a.area == ids::OBJECT_ROOT))
+                || (s.refuse_requests && items.iter().all(|a| a.lids != [1])) =>
         {
             let reply = GetMultiReply {
                 values: vec![],
@@ -430,7 +456,7 @@ fn answer(
                         }
                         None => reply.errors.push((n, LID_MISSING)),
                     }
-                } else if a.crc != 0 && s.crcs.get(&access) != Some(&a.crc) {
+                } else if !s.crc_ok(a) {
                     reply.errors.push((n, CRC_MISMATCH));
                 } else if let Some(v) = s.values.get(&access) {
                     reply.values.push((n, v.clone()));

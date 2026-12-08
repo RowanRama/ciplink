@@ -5,13 +5,15 @@
 //!
 //! On a TCP connection it answers:
 //!
-//! - the COTP connection request with a CC (or a DR when [`S7Fault::RefuseConnections`] is set or the called TSAP
-//!   is not the configured `remote_tsap`), confirming the TPDU size asked for up to its own `tpdu`;
+//! - the COTP connection request with a CC (or a DR when [`S7Fault::RefuseConnections`] is set; a called TSAP
+//!   other than the configured `remote_tsap` closes the connection without a reply, as an S7-1500 resets it),
+//!   confirming the TPDU size asked for up to its own `tpdu`;
 //! - setup communication, negotiating the smaller PDU size and AmQ of the request and its config;
 //! - Read Var and Write Var of the I, Q, M, DB, timer and counter areas, with bit, byte (and the other
 //!   elementary transport sizes), timer and counter items; item return codes 0x05 (out of range), 0x06 (transport
 //!   size not valid for the area), 0x07 (write data length not the item's), 0x0A (no such area or DB);
-//! - Read SZL 0x0111 (indexes 1, 6, 7) and 0x011C (indexes 1, 2, 3, 5, 7), one record each.
+//! - Read SZL 0x0111 (indexes 1, 6, 7) and 0x011C (indexes 1, 2, 3, 5, 7), one record each (or an error for
+//!   every one with `read_szl` false).
 //!
 //! Requests (or replies) longer than the negotiated PDU size are answered with error class 0x85 code 0x00 in the
 //! header (the simulator's choice; see the notes), and with `put_get` false Read / Write Var with 0x81 0x04. A
@@ -94,11 +96,15 @@ pub struct S7SimConfig {
     pub tpdu: u16,
     /// Largest AmQ it negotiates. Default 3.
     pub max_amq: u16,
-    /// The only called TSAP it accepts (a connection to any other gets a DR); None accepts any.
+    /// The only called TSAP it accepts (a connection to any other is closed without a reply, as an S7-1500 resets
+    /// it); None accepts any.
     pub remote_tsap: Option<u16>,
     /// Read Var and Write Var allowed; false answers them with error 0x8104, as a CPU without PUT/GET. Default
     /// true.
     pub put_get: bool,
+    /// Read SZL served; false answers every Read SZL with an error (return code 0x0A), as a LOGO! or an S7-200
+    /// may. Default true.
+    pub read_szl: bool,
     /// Order number (SZL 0x0111 index 1), at most 20 characters.
     pub order_number: String,
     /// Firmware major, minor, patch (SZL 0x0111 index 7).
@@ -135,6 +141,7 @@ impl Default for S7SimConfig {
             max_amq: 3,
             remote_tsap: None,
             put_get: true,
+            read_szl: true,
             order_number: "6ES7 000-0SIM0-0AB0".to_owned(),
             firmware: [3, 2, 6],
             module_type: "CPU SIM-2 PN/DP".to_owned(),
@@ -608,7 +615,11 @@ impl Device {
         };
         let id = u16::from_be_bytes([*i0, *i1]);
         let index = u16::from_be_bytes([*x0, *x1]);
-        let record = self.szl_record(id, index);
+        let record = self
+            .config
+            .read_szl
+            .then(|| self.szl_record(id, index))
+            .flatten();
         let error: u16 = if record.is_some() { 0 } else { 0xD401 };
         let mut reply_param = vec![
             0x00, 0x01, 0x12, 0x08, 0x12, 0x84, 0x01, *sequence, 0x00, 0x00,
@@ -960,7 +971,8 @@ impl S7Simulator {
         Ok(())
     }
 
-    /// Answers the CR: a CC echoing the TSAPs with the TPDU size, or a DR. None: not connected.
+    /// Answers the CR: a CC echoing the TSAPs with the TPDU size, a DR, or nothing (another called TSAP than
+    /// `remote_tsap`). None: not connected.
     fn accept(&self, stream: &mut TcpStream) -> io::Result<Option<Conn>> {
         let Some(cr) = read_tpkt(stream)? else {
             return Ok(None);
@@ -994,7 +1006,10 @@ impl S7Simulator {
                 d.config.remote_tsap,
             )
         };
-        let refused = refuse || wanted.is_some_and(|w| called != Some(w));
+        if wanted.is_some_and(|w| called != Some(w)) {
+            return Ok(None);
+        }
+        let refused = refuse;
         let src = [cr[9], cr[10]];
         let tpdu = tpdu.min(own_tpdu.clamp(128, 1024));
         let reply = if refused {
