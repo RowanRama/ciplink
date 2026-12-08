@@ -1065,9 +1065,14 @@ fn subscription_with_deadband_delivers_only_big_changes() {
 
         // each poll is one request per area
         rig.sim.record(true);
-        std::thread::sleep(Duration::from_millis(150));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut spans = Vec::new();
+        while spans.len() < 4 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            spans.extend(rig.spans());
+        }
         sub.close();
-        let spans = rig.spans();
+        spans.extend(rig.spans());
         assert!(spans.len() >= 4, "{spans:?}");
         assert!(
             spans.iter().all(|s| [(1, 0, 1), (3, 40, 2)].contains(s)),

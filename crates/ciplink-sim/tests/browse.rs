@@ -139,18 +139,20 @@ fn a_scan_probes_the_port_from_several_connections_and_can_stop_early() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].route, "2/10.1.2.40");
 
-    // streamed as they answer, stopping at the first device
-    let mut seen = 0;
+    // streamed as they answer, stopping at the first device (which may answer last)
     let mut first = None;
+    let mut after_stop = 0;
     driver
         .scan_port("", 2, None, 8, &mut |node| {
-            seen += 1;
-            first = node.identity.map(|i| i.product_name);
+            if first.is_some() {
+                after_stop += 1;
+            }
+            first = first.take().or(node.identity.map(|i| i.product_name));
             first.is_none()
         })
         .unwrap();
     assert_eq!(first.as_deref(), Some("2198-H008-ERS2"));
-    assert!(seen < 254, "the scan went on after the stop: {seen}");
+    assert_eq!(after_stop, 0, "the scan went on after the stop");
 
     // the driver's own connection is free meanwhile and after
     assert_eq!(driver.identity_at("").unwrap().product_name, "1756-SIM/A");
