@@ -10,6 +10,7 @@
 
 use crate::CommKind;
 use std::collections::VecDeque;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -237,12 +238,17 @@ struct Ticks {
 }
 
 impl Ticks {
-    fn elapsed_us(&mut self, ticks: u32) -> u64 {
+    /// A real clock takes 2^25 wraps (over half a million years) to leave the range; ticks that keep going back
+    /// in an upload reply get there sooner.
+    fn elapsed_us(&mut self, ticks: u32) -> Result<u64> {
+        let out_of_range = || Error::data("Trend clock out of range");
         if ticks < self.last {
-            self.high += 1 << 32;
+            self.high = self.high.checked_add(1 << 32).ok_or_else(out_of_range)?;
         }
         self.last = ticks;
-        (self.high | u64::from(ticks)) * TICK_US
+        (self.high | u64::from(ticks))
+            .checked_mul(TICK_US)
+            .ok_or_else(out_of_range)
     }
 }
 
@@ -264,7 +270,7 @@ fn decode(data: &[u8], pens: &[Pen], start_us: u64, ticks: &mut Ticks) -> Result
                 "Trend sample of unknown driver {driver}"
             )));
         }
-        let elapsed_us = ticks.elapsed_us(r.u32()?);
+        let elapsed_us = ticks.elapsed_us(r.u32()?)?;
         let mut values = Vec::with_capacity(pens.len());
         for pen in pens {
             values.push(pen.kind.value(r.u32()? & pen.mask));
@@ -476,7 +482,7 @@ impl Trend {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(worker) = worker {
-            // the worker catches nothing that can panic; a panic is reported as an error below
+            // the worker turns its own panics into the trend's error; this reports any it missed
             if worker.join().is_err() {
                 self.shared.lock().error.get_or_insert_with(|| {
                     Error::comm(CommKind::Internal, "Trend worker panicked")
@@ -499,6 +505,12 @@ impl Drop for Trend {
     }
 }
 
+/// Runs a step of the worker, a panic in it becoming its error, so that the trend still cleans up and ends.
+fn unpanic(step: impl FnOnce() -> Result<()>) -> Result<()> {
+    panic::catch_unwind(AssertUnwindSafe(step))
+        .unwrap_or_else(|_| Err(Error::comm(CommKind::Internal, "Trend worker panicked")))
+}
+
 /// The worker: uploads until stopped or the deadline, then cleans up.
 fn run(
     mut session: Session,
@@ -507,7 +519,7 @@ fn run(
     poll: Duration,
     deadline: Option<Instant>,
 ) {
-    let result = (|| -> Result<()> {
+    let result = unpanic(|| {
         let mut more = false;
         loop {
             let stopping = {
@@ -540,8 +552,8 @@ fn run(
                 return Ok(());
             }
         }
-    })();
-    let cleaned = session.cleanup();
+    });
+    let cleaned = unpanic(|| session.cleanup());
     let mut state = shared.lock();
     if let Some(err) = result.err().or(cleaned.err()) {
         state.error.get_or_insert(err);
@@ -610,7 +622,8 @@ impl LogixDriver {
         let start_time_us = session.start_us;
         let shared = Arc::new(Shared::default());
         shared.lock().running = true;
-        let deadline = options.duration.map(|d| Instant::now() + d);
+        // a duration too long for the clock never ends
+        let deadline = options.duration.and_then(|d| Instant::now().checked_add(d));
         let worker = {
             let shared = Arc::clone(&shared);
             let capacity = options.capacity;
@@ -781,8 +794,38 @@ mod tests {
     #[test]
     fn elapsed_time_continues_across_tick_wraps() {
         let mut ticks = Ticks::default();
-        assert_eq!(ticks.elapsed_us(u32::MAX), u64::from(u32::MAX) * TICK_US);
-        assert_eq!(ticks.elapsed_us(1), ((1u64 << 32) + 1) * TICK_US);
+        assert_eq!(
+            ticks.elapsed_us(u32::MAX),
+            Ok(u64::from(u32::MAX) * TICK_US)
+        );
+        assert_eq!(ticks.elapsed_us(1), Ok(((1u64 << 32) + 1) * TICK_US));
+    }
+
+    #[test]
+    fn elapsed_time_past_the_clock_range_is_an_error() {
+        // issue #6: after 2^25 backward steps the microseconds overflowed
+        let mut ticks = Ticks {
+            last: 0,
+            high: (1 << 57) - (1 << 32),
+        };
+        assert_eq!(ticks.elapsed_us(u32::MAX), Ok(((1u64 << 57) - 1) * TICK_US));
+        assert!(ticks.elapsed_us(0).is_err());
+        let mut ticks = Ticks {
+            last: 1,
+            high: u64::MAX << 32,
+        };
+        assert!(ticks.elapsed_us(0).is_err());
+    }
+
+    #[test]
+    fn a_worker_panic_becomes_the_trend_error() {
+        // issue #6: a panic left the trend running with no error and no cleanup
+        let err = unpanic(|| panic!("upload"));
+        assert_eq!(
+            err.map_err(|e| e.comm_kind()),
+            Err(Some(CommKind::Internal))
+        );
+        assert_eq!(unpanic(|| Ok(())), Ok(()));
     }
 
     #[test]
