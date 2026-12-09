@@ -807,7 +807,8 @@ fn packed_member(
             let count = usize::try_from(m.layout.total()).ok()?;
             (0..count)
                 .map(|i| {
-                    let sub = data.get(off.checked_add(i.checked_mul(size)?)?..)?;
+                    let start = off.checked_add(i.checked_mul(size)?)?;
+                    let sub = data.get(start..start.saturating_add(size).min(data.len()))?;
                     if rid == DTL_RID {
                         return checked(bad, dtl_string(sub.get(..12)?));
                     }
@@ -820,7 +821,10 @@ fn packed_member(
     }
 }
 
-/// A packed struct's members by name, from the struct's own type; None if a member cannot be placed.
+/// A packed struct's members by name, from the struct's own type. A member that cannot be decoded (a type the
+/// browse has no type information for, a softdatatype the driver does not know) is its raw bytes, up to the next
+/// member's offset, so the other members still decode. None if the type is unknown or a member starts past the
+/// data (the data does not fit the type).
 fn decode_packed(
     tree: &SymbolTree,
     rid: u32,
@@ -833,13 +837,38 @@ fn decode_packed(
         return None;
     }
     let t = tree.types.get(&rid)?;
+    let offset = |m: &Member| {
+        (if classic {
+            m.layout.classic
+        } else {
+            m.layout.optimized
+        }) as usize
+    };
     t.members
         .iter()
         .map(|m| {
-            Some((
-                m.name.clone(),
-                packed_member(tree, m, data, classic, depth, bad)?,
-            ))
+            let start = offset(m);
+            if start >= data.len() {
+                return None;
+            }
+            // the member's bytes end where the next member starts (the last: where the struct's data ends)
+            let end = t
+                .members
+                .iter()
+                .map(offset)
+                .filter(|&o| o > start)
+                .min()
+                .map_or(data.len(), |o| o.min(data.len()));
+            let value = packed_member(tree, m, &data[..end], classic, depth, bad).unwrap_or_else(|| {
+                log::debug!(
+                    "S7comm-plus: {} of type 0x{rid:08X} (softdatatype {}, type 0x{:08X}) not decoded: raw bytes",
+                    m.name,
+                    m.softdatatype,
+                    m.layout.relation.unwrap_or(0)
+                );
+                Value::Bytes(data[start..end].to_vec())
+            });
+            Some((m.name.clone(), value))
         })
         .collect()
 }
@@ -1464,7 +1493,7 @@ mod tests {
             "Line1.Conveyor",
             "0017 92010005 000000000000000b 02 06 01 00 3fc00000",
         );
-        assert_eq!(t, "0x92010005");
+        assert_eq!(t, "Line1_Conveyor_Struct");
         let Value::Struct(m) = v else {
             panic!("struct")
         };
@@ -1510,18 +1539,78 @@ mod tests {
             );
             assert_eq!(v["Grid"], Value::Array((1..=6).map(Value::Int).collect()));
         }
-        // too short for the last array: no struct, never a panic
+        // too short for the last array: that member is its bytes, never a panic
+        let v = decode_packed(
+            &tree,
+            0x9100_0002,
+            &data[..25],
+            false,
+            0,
+            &Invalid::default(),
+        )
+        .expect("udt");
+        assert_eq!(v["Count"], Value::Int(7));
+        assert_eq!(v["Grid"], Value::Bytes(data[14..25].to_vec()));
+        // a member past the end: the data does not fit the type
         assert!(
             decode_packed(
                 &tree,
                 0x9100_0002,
-                &data[..25],
+                &data[..10],
                 false,
                 0,
                 &Invalid::default()
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_member_that_cannot_be_decoded_is_its_bytes_and_the_others_decode() {
+        use crate::s7plus::browse::tests::{element, type_object};
+        // Head INT; Inner a STRUCT of type 0x9101_0002 { A INT; B DINT }; Tail INT
+        let inner = type_object(
+            0x9101_0002,
+            "",
+            13,
+            vec![
+                element("A", 1, sdt::INT, 1, 0, &[0, 0]),
+                element("B", 2, sdt::DINT, 1, 0, &[2, 2]),
+            ],
+        );
+        let outer = type_object(
+            0x9100_0002,
+            "",
+            13,
+            vec![
+                element("Head", 1, sdt::INT, 1, 0, &[0, 0]),
+                // offset info type 5: two u16, optimized and classic offset, relation ID
+                element("Inner", 2, sdt::STRUCT, 5, 0, &[0, 2, 2, 0x9101_0002]),
+                element("Tail", 3, sdt::INT, 1, 0, &[8, 8]),
+            ],
+        );
+        let data = hex("0001 0005 00000007 0009");
+        let mut tree = sample_tree();
+        for t in crate::s7plus::browse::type_infos(&[inner, outer.clone()]) {
+            tree.types.insert(t.rid, t);
+        }
+        let v =
+            decode_packed(&tree, 0x9100_0002, &data, false, 0, &Invalid::default()).expect("udt");
+        let Value::Struct(inner) = &v["Inner"] else {
+            panic!("a nested structure: {v:?}")
+        };
+        assert_eq!(inner["B"], Value::DInt(7));
+        assert_eq!(v["Tail"], Value::Int(9));
+        // the same with no type information for the STRUCT: its bytes, the rest still decoded
+        let mut tree = sample_tree();
+        for t in crate::s7plus::browse::type_infos(&[outer]) {
+            tree.types.insert(t.rid, t);
+        }
+        let v =
+            decode_packed(&tree, 0x9100_0002, &data, false, 0, &Invalid::default()).expect("udt");
+        assert_eq!(v["Head"], Value::Int(1));
+        assert_eq!(v["Inner"], Value::Bytes(hex("0005 00000007")));
+        assert_eq!(v["Tail"], Value::Int(9));
     }
 
     /// Two types as a CPU 1516 (V3.1, PLCSIM Advanced V7) sent them, in an optimized and a standard DB.
@@ -1807,8 +1896,8 @@ mod tests {
         let data = hex("0005 07ea0b1e0410222e05f5e100"); // November 30
         assert!(decode_packed(&tree2, 0x9100_0007, &data, false, 0, &bad).is_some());
         assert!(bad.take().is_none());
-        let data = hex("0005 07ea0b1f0410222e05f5e100"); // November 31
-        assert!(decode_packed(&tree2, 0x9100_0007, &data, false, 0, &bad).is_none());
+        let data = hex("0005 07ea0b1f0410222e05f5e100"); // November 31: noted, so the tag fails (read_value)
+        decode_packed(&tree2, 0x9100_0007, &data, false, 0, &bad);
         assert!(
             bad.take()
                 .expect("noted")
@@ -2016,9 +2105,9 @@ mod tests {
         }
         let data = hex("3fc00000 00000001");
         for classic in [false, true] {
-            assert!(
-                decode_packed(&tree, 0x9100_0008, &data, classic, 0, &Invalid::default()).is_none()
-            );
+            let v = decode_packed(&tree, 0x9100_0008, &data, classic, 0, &Invalid::default())
+                .expect("udt");
+            assert_eq!(v["Parts"], Value::Bytes(data.clone()));
         }
     }
 
