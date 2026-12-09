@@ -1,5 +1,16 @@
 # Release History
 
+## Unreleased
+
+- :sparkles: S7comm-plus: a STRUCT declared inline in a UDT or data block (not as a UDT of its own) has a type name
+  from where it is, `MyUdt_Inner_Struct` (`MyUdt_Inner_Deep_Struct` for one inside it, `MyDB_Loose_Struct` in a
+  data block), and a data block's own type has the block's name, instead of type IDs such as `0x91010002`. This
+  shows in `data_types`, member types and a result's type. (#3)
+- :bug: S7comm-plus: a member of a struct the driver cannot decode reads as its raw bytes and the struct's other
+  members still decode; before, the whole struct read as raw bytes. (#3)
+- Tag server: `dump-tags` names a data block's type after the block (`Line1`), as the driver now does, not
+  `DB_Line1`.
+
 ## ciplink 0.4.0
 
 - :boom: Upgrading from 0.3.7: most of this release is new (classic S7 and OPC UA drivers, MQTT and Sparkplug in
