@@ -106,9 +106,7 @@ request that needs it). Then, without further I/O:
 - `tags` holds the data blocks and the I, Q and M PLC tags, `data_types` the structure types they use. A data
   block's comment is its tag's `description` (None without one; member comments are not read). A PLC data type
   (UDT) has its TIA name, taken from the PLC's block list; if any of the list's UDTs cannot be matched to a type
-  for sure, all UDTs keep their type IDs (`0x91000005`), as do FB interfaces. A data block's own type has the block's
-  name, and a STRUCT declared inline (not as a UDT) is named after where it is: `MyUdt_Inner_Struct`,
-  `MyUdt_Inner_Deep_Struct` for one inside it, `MyDB_Loose_Struct` for one in a data block;
+  for sure, all UDTs keep their type IDs (`0x91000005`), as do STRUCT members and FB interfaces;
 - `tag_list()` is the flat list an HMI tag browser shows: every member of every structure, elementary arrays as
   one entry, with type, dimensions, access path, CRC and the HMI flags (visible, accessible, read-only). The flags
   are reported, not enforced: a write to a member TIA marks read-only for HMIs is sent like any other;
@@ -142,7 +140,7 @@ version and project name, the protection level and the read / write item limits.
 | DATE, TIME_OF_DAY, LTOD, DATE_AND_TIME, LDT, DTL | ISO 8601 string in the PLC's clock: `"2026-11-18T16:34:46.100000000"` |
 | ANY | bytes |
 | HW_ANY, HW_IO, ..., DB_ANY | unsigned integer |
-| structure, UDT, FB instance, IEC_TIMER, system types | dict of the members (a member the driver cannot decode is its raw bytes; the others still decode) |
+| structure, UDT, FB instance, IEC_TIMER, system types | dict of the members |
 | arrays | list (a BOOL array as one bool per element, a STRING or date array as one string per element) |
 
 A result's type is the S7 type name: `"WORD"`, `"DTL"`, `"REAL[50]"`, `"STRING[2]"`, `"DINT[4,16]"`.
