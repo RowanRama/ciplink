@@ -1,5 +1,20 @@
 # Release History
 
+## Unreleased
+
+- :bug: Logix: a structure type with no stored members and size 0, as an array element or a member, let one read
+  reply decode into billions of values until memory ran out. A structure value now takes at least one byte; a
+  zero-size one is an error. Only a misbehaving device sends such a template. (#4)
+- :bug: Logix: a STRING or whole-structure write allocated the structure size the controller sent, up to 4 GiB. A
+  structure makeup over 16 MiB (no Logix tag comes near it) now fails to parse, and a write of a larger type (from
+  a tag cache file, say) is refused before anything is allocated. (#5)
+- :bug: Logix trends: a panic in the worker left `running()` true with no `error()`, and the trend in the
+  controller. It is now the trend's error (an internal comm error), and the cleanup still runs. Upload replies whose
+  ticks keep going back far enough to overflow the clock are an error, not a wrong `elapsed_us` (or a panic in a
+  debug build). (#6)
+- :bug: Logix trends: `trend()` with a `duration` too long for the clock (`Duration::MAX`) panicked after the trend
+  started in the controller, leaving it there. Such a duration now means no deadline. (#7)
+
 ## ciplink 0.4.0
 
 - :boom: Upgrading from 0.3.7: most of this release is new (classic S7 and OPC UA drivers, MQTT and Sparkplug in
