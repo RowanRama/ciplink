@@ -113,6 +113,10 @@ fn read_symbol(r: &mut Reader<'_>, revision_major: u32) -> Result<Symbol> {
 
 // ------------------------------------------------------------------------------------------------ templates
 
+/// The largest structure size accepted from a controller: Logix keeps a tag under about 2 MB, so a larger
+/// size comes from a bad template, and a write of the structure would allocate it.
+pub const MAX_STRUCTURE_SIZE: u32 = 16 * 1024 * 1024;
+
 /// The structure makeup of a template (Template Object attributes 4, 5, 2 and 1). JSON: an object of these fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct TemplateMakeup {
@@ -140,6 +144,9 @@ pub fn parse_structure_makeup(data: &[u8]) -> Result<TemplateMakeup> {
         let member_count = r.u16()?;
         r.skip(4);
         let structure_handle = r.u16()?;
+        if structure_size > MAX_STRUCTURE_SIZE {
+            return Err(Error::data("structure size too large"));
+        }
         Ok(TemplateMakeup {
             object_definition_size,
             structure_size,
@@ -1128,7 +1135,19 @@ impl TypeClass {
     /// Encodes a value: a struct takes a `Value::Struct` with every public member, an array at least its length
     /// of values (or the characters of a string, the bytes of `Bytes`).
     pub fn encode(&self, value: &Value) -> Result<Vec<u8>> {
+        // the buffer of a string or structure is its full size, which comes from the controller
+        let too_large = |size: usize| {
+            Error::Data(format!(
+                "Structure size {size} is larger than any Logix tag"
+            ))
+        };
         match self {
+            TypeClass::String(fs) if fs.size > MAX_STRUCTURE_SIZE as usize => {
+                Err(too_large(fs.size))
+            }
+            TypeClass::Struct(dt) if dt.template.structure_size > MAX_STRUCTURE_SIZE => {
+                Err(too_large(dt.template.structure_size as usize))
+            }
             TypeClass::Elementary(e) => e.encode(value).map_err(|_| {
                 Error::Data(format!("Error packing {} as {}", value.py_repr(), e.name()))
             }),
@@ -1151,6 +1170,14 @@ impl TypeClass {
 
 fn decode_struct(dt: &DataType, r: &mut Reader<'_>) -> Result<Value> {
     let size = (dt.template.structure_size as usize).min(r.remaining());
+    // a value of no bytes would let arrays and members of it decode a reply into endless values
+    if size == 0 {
+        return Err(if r.is_empty() {
+            Error::BufferEmpty
+        } else {
+            Error::data("structure of size 0")
+        });
+    }
     let raw = &r.rest()[..size];
     r.skip(size);
     let mut sub = Reader::new(raw);
@@ -1613,5 +1640,113 @@ mod tests {
         assert_eq!(member_elementary(0x20C4), Some(Elementary::DInt));
         assert_eq!(member_elementary(0x8000), Some(Elementary::LogixString));
         assert_eq!(member_elementary(0x8101), None);
+    }
+
+    fn structure(structure_size: u32, members: Vec<StructMember>) -> Arc<DataType> {
+        Arc::new(DataType {
+            name: None,
+            internal_tags: IndexMap::new(),
+            attributes: Vec::new(),
+            template: TemplateMakeup {
+                object_definition_size: 0,
+                structure_size,
+                member_count: 0,
+                structure_handle: 0,
+            },
+            string: None,
+            members,
+            bit_members: IndexMap::new(),
+            private_members: IndexSet::new(),
+        })
+    }
+
+    fn member(name: &str, type_class: TypeClass) -> StructMember {
+        StructMember {
+            name: name.to_owned(),
+            type_class,
+            offset: 0,
+        }
+    }
+
+    fn array_of(len: usize, dt: &Arc<DataType>) -> TypeClass {
+        TypeClass::Array(len, Box::new(TypeClass::Struct(Arc::clone(dt))))
+    }
+
+    #[test]
+    fn zero_size_structures_cannot_multiply_a_reply_into_endless_values() {
+        // issue #4: nested arrays of a member-less zero-size structure decoded an empty reply into
+        // len² values; plain members multiply the same way
+        let s0 = structure(0, vec![]);
+        let s1 = structure(0, vec![member("A", array_of(1000, &s0))]);
+        let s2 = structure(0, vec![member("A", array_of(1000, &s1))]);
+        assert!(TypeClass::Struct(s2).decode(&mut Reader::new(&[])).is_err());
+        let wide = |inner: &Arc<DataType>| {
+            let members = (0..1000)
+                .map(|i| member(&format!("M{i}"), TypeClass::Struct(Arc::clone(inner))))
+                .collect();
+            structure(0, members)
+        };
+        let wide2 = wide(&wide(&s0));
+        assert!(
+            TypeClass::Struct(wide2)
+                .decode(&mut Reader::new(&[0; 64]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_structure_value_takes_at_least_one_byte() {
+        let empty = TypeClass::Struct(structure(4, vec![]));
+        assert_eq!(
+            empty.decode(&mut Reader::new(&[1, 2, 3, 4])),
+            Ok(Value::Struct(IndexMap::new()))
+        );
+        assert_eq!(empty.decode(&mut Reader::new(&[])), Err(Error::BufferEmpty));
+        let zero = TypeClass::Struct(structure(0, vec![]));
+        assert!(zero.decode(&mut Reader::new(&[1])).is_err());
+    }
+
+    #[test]
+    fn writes_refuse_a_structure_size_no_tag_can_have() -> Result<()> {
+        // issue #5: a struct or STRING write allocated the controller's structure_size, up to 4 GiB
+        let empty = Value::Struct(IndexMap::new());
+        let too_big = TypeClass::Struct(structure(MAX_STRUCTURE_SIZE + 1, vec![]));
+        assert!(too_big.encode(&empty).is_err());
+        assert!(encode_value(&empty, 1, None, Some(&too_big)).is_err());
+        let string = TypeClass::String(FixedString {
+            size: MAX_STRUCTURE_SIZE as usize + 1,
+            max_len: 82,
+        });
+        assert!(string.encode(&Value::String("x".into())).is_err());
+        let at_limit = TypeClass::Struct(structure(MAX_STRUCTURE_SIZE, vec![]));
+        assert_eq!(at_limit.encode(&empty)?.len(), MAX_STRUCTURE_SIZE as usize);
+        Ok(())
+    }
+
+    #[test]
+    fn makeups_with_a_structure_size_no_tag_can_have_fail_to_parse() -> Result<()> {
+        let makeup = |structure_size: u32| {
+            let mut data = 4u16.to_le_bytes().to_vec();
+            for (attribute, value) in [(4u16, 10u32), (5, structure_size)] {
+                data.extend(attribute.to_le_bytes());
+                data.extend([0, 0]);
+                data.extend(value.to_le_bytes());
+            }
+            for (attribute, value) in [(2u16, 1u16), (1, 0x1234)] {
+                data.extend(attribute.to_le_bytes());
+                data.extend([0, 0]);
+                data.extend(value.to_le_bytes());
+            }
+            parse_structure_makeup(&data)
+        };
+        let parsed = makeup(88)?;
+        assert_eq!(
+            (parsed.structure_size, parsed.structure_handle),
+            (88, 0x1234)
+        );
+        assert!(makeup(MAX_STRUCTURE_SIZE).is_ok());
+        assert!(makeup(MAX_STRUCTURE_SIZE + 1).is_err());
+        assert!(makeup(u32::MAX).is_err());
+        Ok(())
     }
 }

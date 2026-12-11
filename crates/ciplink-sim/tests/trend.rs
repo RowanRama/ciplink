@@ -232,6 +232,26 @@ fn a_trend_stops_after_its_duration_and_keeps_its_samples() {
 }
 
 #[test]
+fn a_duration_too_long_for_the_clock_means_no_deadline() {
+    // issue #7: `Instant + Duration::MAX` panicked after the trend was started in the controller
+    let sim = sim();
+    let plc = driver(&sim, false);
+    let trend = plc
+        .trend(
+            &["dint"],
+            TrendOptions {
+                duration: Some(Duration::MAX),
+                ..options(5)
+            },
+        )
+        .unwrap();
+    assert!(collect(&trend, 2).len() >= 2);
+    assert!(trend.running());
+    trend.close().unwrap();
+    assert_eq!(instances(&sim), 0);
+}
+
+#[test]
 fn unsupported_pens_fail_before_a_trend_is_created() {
     let sim = sim();
     let plc = driver(&sim, false);
