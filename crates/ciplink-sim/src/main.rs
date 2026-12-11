@@ -303,7 +303,9 @@ fn command(sim: &Simulator, line: &str) -> Result<Json, String> {
             logix(sim, |plc| plc.tag_table_version()).map(|v| json!([v.0, v.1, v.2, v.3, v.4]))
         }
         "fault" => {
-            sim.inject(fault(request.get("fault").unwrap_or(&Json::Null))?);
+            sim.inject(
+                Fault::from_json(request.get("fault").unwrap_or(&Json::Null)).map_err(|e| e.0)?,
+            );
             Ok(Json::Null)
         }
         "clear_faults" => {
@@ -313,48 +315,6 @@ fn command(sim: &Simulator, line: &str) -> Result<Json, String> {
         "requests" => Ok(Json::from(sim.requests())),
         other => Err(format!("unknown command {other:?}")),
     }
-}
-
-fn fault(spec: &Json) -> Result<Fault, String> {
-    let status = |spec: &Json| -> Result<(u8, Option<u16>), String> {
-        Ok((field(spec, "status")?, field::<Option<u16>>(spec, "ext")?))
-    };
-    if let Some(n) = spec.get("drop_replies") {
-        return Ok(Fault::DropReplies(
-            n.as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or("drop_replies is a count")?,
-        ));
-    }
-    if let Some(ms) = spec.get("delay_ms") {
-        return Ok(Fault::Delay(Duration::from_millis(
-            ms.as_u64().ok_or("delay_ms is a count")?,
-        )));
-    }
-    if spec.get("refuse_connections").is_some() {
-        return Ok(Fault::RefuseConnections);
-    }
-    if spec.get("close_connections").is_some() {
-        return Ok(Fault::CloseConnections);
-    }
-    if let Some(t) = spec.get("tag_status") {
-        let (status, ext) = status(t)?;
-        return Ok(Fault::TagStatus {
-            tag: field(t, "tag")?,
-            status,
-            ext,
-        });
-    }
-    if let Some(s) = spec.get("service_status") {
-        let (status, ext) = status(s)?;
-        return Ok(Fault::ServiceStatus {
-            service: field(s, "service")?,
-            class: field(s, "class")?,
-            status,
-            ext,
-        });
-    }
-    Err(format!("unknown fault {spec}"))
 }
 
 fn modbus_command(sim: &ModbusSim, line: &str) -> Result<Json, String> {

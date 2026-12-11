@@ -1,5 +1,15 @@
 # Release History
 
+## Unreleased
+
+- :sparkles: `ciplink.sim.LogixSim`: the Logix simulator served from a Python process, its requests answered by the
+  host against a byte image of controller memory it owns (`service(image)` returns the ranges clients wrote), with
+  placed tags, explicit layouts, the identity status and the clock under the host's control. For emulators that
+  should look like a ControlLogix to HMI and tag clients. See [the simulator](simulator.md#from-python).
+- :sparkles: ciplink-sim: `Simulator::wait_pending` sleeps until a deferred request waits, `Simulator::shutdown`
+  stops without answering anything more (never from the simulator's own memory), and `Fault::from_json` builds a
+  fault from the binary's JSON.
+
 ## ciplink 0.4.0
 
 - :boom: Upgrading from 0.3.7: most of this release is new (classic S7 and OPC UA drivers, MQTT and Sparkplug in

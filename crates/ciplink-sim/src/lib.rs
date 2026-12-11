@@ -71,7 +71,7 @@ use encap::{Device, Inner, Outcome, Session};
 use serde_json::Value as Json;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 
 /// A handled request: its session back, what to send and the delay to wait first.
@@ -87,42 +87,58 @@ struct Job {
 /// The requests of a deferred simulator, in arrival order.
 #[derive(Default)]
 pub(crate) struct Deferred {
-    queue: Mutex<(bool, VecDeque<Job>)>,
+    queue: Mutex<Queue>,
     count: AtomicUsize,
+    /// Signalled when a frame is queued, deferring is switched off or the simulator shuts down.
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    /// Requests wait for [`Simulator::service`].
+    on: bool,
+    /// [`Simulator::shutdown`] ran: no request is answered any more.
+    closed: bool,
+    jobs: VecDeque<Job>,
 }
 
 impl Deferred {
-    fn queue(&self) -> MutexGuard<'_, (bool, VecDeque<Job>)> {
+    fn queue(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Queues a frame when deferred (the answer comes on the receiver), else gives the session back for the
-    /// caller to handle the frame at once.
+    /// caller to handle the frame at once. Shut down, the receiver is already disconnected: the connection
+    /// closes without an answer.
     pub(crate) fn push(
         &self,
         session: Session,
         frame: &[u8],
     ) -> Result<mpsc::Receiver<Answer>, Session> {
         let mut queue = self.queue();
-        if !queue.0 {
+        if queue.closed {
+            return Ok(mpsc::channel().1);
+        }
+        if !queue.on {
             return Err(session);
         }
         let (answer, receiver) = mpsc::channel();
-        queue.1.push_back(Job {
+        queue.jobs.push_back(Job {
             session,
             frame: frame.to_vec(),
             answer,
         });
         self.count.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_all();
         Ok(receiver)
     }
 
     /// Takes up to `max` queued jobs, oldest first.
     fn take(&self, max: usize) -> Vec<Job> {
         let mut queue = self.queue();
-        let n = max.min(queue.1.len());
+        let n = max.min(queue.jobs.len());
         self.count.fetch_sub(n, Ordering::SeqCst);
-        queue.1.drain(..n).collect()
+        queue.jobs.drain(..n).collect()
     }
 }
 
@@ -169,6 +185,61 @@ pub enum Fault {
         /// Extended status word.
         ext: Option<u16>,
     },
+}
+
+impl Fault {
+    /// A fault from its JSON form, as the binary's `{"cmd": "fault", "fault": ...}` takes it:
+    /// `{"drop_replies": n}`, `{"delay_ms": n}`, `{"refuse_connections": true}`, `{"close_connections": true}`,
+    /// `{"tag_status": {"tag", "status", "ext"}}` or `{"service_status": {"service", "class", "status", "ext"}}`
+    /// (`class` and `ext` may be null or left out).
+    pub fn from_json(spec: &Json) -> Result<Fault, ConfigError> {
+        fn field<T: serde::de::DeserializeOwned>(
+            spec: &Json,
+            name: &str,
+        ) -> Result<T, ConfigError> {
+            serde_json::from_value(spec.get(name).cloned().unwrap_or(Json::Null))
+                .map_err(|e| ConfigError::new(format!("{name}: {e}")))
+        }
+        let status = |spec: &Json| -> Result<(u8, Option<u16>), ConfigError> {
+            Ok((field(spec, "status")?, field(spec, "ext")?))
+        };
+        if let Some(n) = spec.get("drop_replies") {
+            let n = n.as_u64().and_then(|n| u32::try_from(n).ok());
+            return Ok(Fault::DropReplies(
+                n.ok_or_else(|| ConfigError::new("drop_replies is a count"))?,
+            ));
+        }
+        if let Some(ms) = spec.get("delay_ms") {
+            let ms = ms
+                .as_u64()
+                .ok_or_else(|| ConfigError::new("delay_ms is a count"))?;
+            return Ok(Fault::Delay(Duration::from_millis(ms)));
+        }
+        if spec.get("refuse_connections").is_some() {
+            return Ok(Fault::RefuseConnections);
+        }
+        if spec.get("close_connections").is_some() {
+            return Ok(Fault::CloseConnections);
+        }
+        if let Some(t) = spec.get("tag_status") {
+            let (status, ext) = status(t)?;
+            return Ok(Fault::TagStatus {
+                tag: field(t, "tag")?,
+                status,
+                ext,
+            });
+        }
+        if let Some(s) = spec.get("service_status") {
+            let (status, ext) = status(s)?;
+            return Ok(Fault::ServiceStatus {
+                service: field(s, "service")?,
+                class: field(s, "class")?,
+                status,
+                ext,
+            });
+        }
+        Err(ConfigError::new(format!("unknown fault {spec}")))
+    }
 }
 
 /// A simulated device, shared by every connection to it; clones refer to the same device.
@@ -257,21 +328,68 @@ impl Simulator {
     /// in-memory transport's `send` queues the request and returns at once and its `receive` waits for the
     /// answer (so run such a client on its own thread, not the one calling `service`); a TCP connection
     /// waits too. UDP ListIdentity is still answered at once. Switching it off answers every request
-    /// waiting, from the simulator's own memory.
+    /// waiting, from the simulator's own memory (a host that lends its own memory to `service` ends with
+    /// [`Simulator::shutdown`] instead).
     pub fn set_deferred(&self, on: bool) {
         let mut inner = self.lock();
         let jobs = {
             let mut queue = self.deferred.queue();
-            queue.0 = on;
+            queue.on = on;
             self.deferred.count.store(0, Ordering::SeqCst);
-            queue.1.drain(..).collect()
+            queue.jobs.drain(..).collect()
         };
+        self.deferred.changed.notify_all();
         answer(&mut inner, jobs);
+    }
+
+    /// Requests wait for [`Simulator::service`] (see [`Simulator::set_deferred`]).
+    pub fn is_deferred(&self) -> bool {
+        self.deferred.queue().on
     }
 
     /// Some request waits for [`Simulator::service`].
     pub fn pending(&self) -> bool {
         self.deferred.count.load(Ordering::SeqCst) > 0
+    }
+
+    /// Waits until some request waits for [`Simulator::service`], at most `timeout` (None: no limit), and
+    /// says whether one does. It returns false at once when the simulator is not deferring or is shut down,
+    /// and early when either happens while it waits.
+    pub fn wait_pending(&self, timeout: Option<Duration>) -> bool {
+        let waiting = |q: &mut Queue| q.jobs.is_empty() && q.on && !q.closed;
+        let queue = self.deferred.queue();
+        let changed = &self.deferred.changed;
+        let queue = match timeout {
+            None => changed
+                .wait_while(queue, waiting)
+                .unwrap_or_else(PoisonError::into_inner),
+            Some(timeout) => {
+                changed
+                    .wait_timeout_while(queue, timeout, waiting)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+        };
+        !queue.jobs.is_empty()
+    }
+
+    /// Stops answering, for good: every request waiting for [`Simulator::service`] is dropped without an
+    /// answer, and every later request, deferred or not, on any connection, too. The connection of a dropped
+    /// request closes (over TCP the socket closes, in memory `receive` fails), so a client never gets an
+    /// answer from the simulator's own memory after a host that lent its memory to `service` stops (as
+    /// `set_deferred(false)` would give it). This is done under one lock, so no request slips in between.
+    /// UDP ListIdentity is still answered until its [`UdpServer`] is dropped; drop the servers after this.
+    /// A `service` call already running finishes with the memory it was lent.
+    pub fn shutdown(&self) {
+        let jobs = {
+            let mut queue = self.deferred.queue();
+            queue.closed = true;
+            self.deferred.count.store(0, Ordering::SeqCst);
+            std::mem::take(&mut queue.jobs)
+        };
+        self.deferred.changed.notify_all();
+        // dropping a job drops its answer's sender: its connection sees the request fail
+        drop(jobs);
     }
 
     /// Answers up to `max_frames` waiting requests, oldest first, with `mem` lent as the Logix memory (it

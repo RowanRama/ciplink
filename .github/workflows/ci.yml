@@ -43,6 +43,8 @@ jobs:
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo clippy (ciplink.sim, the wheel's sim feature)
+        run: cargo clippy -p ciplink-py --features sim --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --workspace
 

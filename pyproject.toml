@@ -39,4 +39,4 @@ Documentation = "https://rowanrama.github.io/ciplink/"
 manifest-path = "crates/ciplink-py/Cargo.toml"
 python-source = "python"
 module-name = "ciplink._core"
-features = ["extension-module"]
+features = ["extension-module", "sim"]

@@ -13,12 +13,12 @@ use ciplink::packets::{
 use ciplink::transport::{TcpTransport, Transport};
 use ciplink::{Driver, Value};
 use ciplink_sim::{
-    LogixConfig, MemberConfig, MemberLayout, ProgramConfig, Serviced, Simulator, TagConfig,
+    Fault, LogixConfig, MemberConfig, MemberLayout, ProgramConfig, Serviced, Simulator, TagConfig,
     TypeConfig, TypeLayout,
 };
 use common::{Client, data, read, write};
 use serde_json::json;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Memory of 16 bytes: `word` DINT at 0, `alias` a DINT alias of it, `low` its low SINT, `flag` bit 3 of
 /// its low byte, `b` a standalone BOOL at 8.
@@ -464,4 +464,167 @@ fn json_configs_take_the_new_fields() {
     .unwrap();
     assert_eq!(sim.with_logix(|l| l.memory_len()), Some(8));
     assert_eq!(sim.value("t").unwrap(), json!({"x": 0}));
+}
+
+#[test]
+fn wait_pending_wakes_when_a_request_is_queued_and_times_out_otherwise() {
+    let sim = Simulator::new(placed()).unwrap();
+    let mut client = Client::connected(&sim, 4000);
+    // not deferring: nothing can ever wait, so it says so at once
+    let start = Instant::now();
+    assert!(!sim.wait_pending(Some(Duration::from_secs(5))));
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    sim.set_deferred(true);
+    assert!(sim.is_deferred());
+    let start = Instant::now();
+    assert!(!sim.wait_pending(Some(Duration::from_millis(50))));
+    assert!(start.elapsed() >= Duration::from_millis(50));
+
+    let waiter = {
+        let sim = sim.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            (sim.wait_pending(None), start.elapsed())
+        })
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    send_unit(&mut client, &read("word", 1));
+    let (woke, waited) = waiter.join().unwrap();
+    assert!(woke);
+    assert!(waited >= Duration::from_millis(40));
+    // already pending: at once
+    assert!(sim.wait_pending(Some(Duration::ZERO)));
+    let mut memory = vec![0u8; 16];
+    assert_eq!(sim.service(&mut memory, 10).unwrap().requests, 1);
+    assert_eq!(data(&receive_unit(&mut client)), [0xC4, 0, 0, 0, 0, 0]);
+
+    // switching deferring off wakes a waiter, with nothing pending
+    let waiter = {
+        let sim = sim.clone();
+        std::thread::spawn(move || sim.wait_pending(None))
+    };
+    std::thread::sleep(Duration::from_millis(20));
+    sim.set_deferred(false);
+    assert!(!waiter.join().unwrap());
+    assert!(!sim.is_deferred());
+}
+
+#[test]
+fn shutdown_drops_every_queued_and_later_request_unanswered() {
+    let sim = Simulator::new(placed()).unwrap();
+    let mut a = Client::connected(&sim, 4000);
+    let mut b = Client::connected(&sim, 4000);
+    sim.set_deferred(true);
+    send_unit(&mut a, &read("word", 1));
+    let mut memory = vec![0u8; 16];
+    memory[0] = 7;
+    assert_eq!(sim.service(&mut memory, 10).unwrap().requests, 1);
+    assert_eq!(data(&receive_unit(&mut a)), [0xC4, 0, 7, 0, 0, 0]);
+    send_unit(&mut b, &read("word", 1));
+    assert!(sim.pending());
+    sim.shutdown();
+    assert!(!sim.pending());
+    // b's request is never answered, from the sim's own memory or at all: its connection closed
+    assert!(b.transport.receive().is_err());
+    assert!(b.transport.send(&[0; 24]).is_err());
+    // a later request, deferred or not, on an old or a new connection, is not answered either
+    send_unit(&mut a, &read("word", 1));
+    assert!(a.transport.receive().is_err());
+    sim.set_deferred(false);
+    let mut c = sim.transport();
+    let encap = Encap {
+        session: 0,
+        context: [0; 8],
+        option: 0,
+    };
+    c.send(&register_session_request(&encap, 1, 0)).unwrap();
+    assert!(c.receive().is_err());
+    assert!(!sim.wait_pending(Some(Duration::from_secs(5))));
+    assert_eq!(sim.service(&mut memory, 10).unwrap().requests, 0);
+}
+
+#[test]
+fn shutdown_wakes_a_host_waiting_for_requests() {
+    let sim = Simulator::new(placed()).unwrap();
+    sim.set_deferred(true);
+    let waiter = {
+        let sim = sim.clone();
+        std::thread::spawn(move || sim.wait_pending(None))
+    };
+    std::thread::sleep(Duration::from_millis(20));
+    sim.shutdown();
+    assert!(!waiter.join().unwrap());
+}
+
+#[test]
+fn shutdown_closes_a_deferred_tcp_connection_without_an_answer() {
+    let sim = Simulator::new(placed()).unwrap();
+    let server = sim.serve("127.0.0.1:0").unwrap();
+    sim.set_deferred(true);
+    let port = server.port();
+    let client = std::thread::spawn(move || {
+        let mut tcp =
+            TcpTransport::connect("127.0.0.1", port, Some(Duration::from_secs(5))).unwrap();
+        let encap = Encap {
+            session: 0,
+            context: [0; 8],
+            option: 0,
+        };
+        tcp.send(&register_session_request(&encap, 1, 0)).unwrap();
+        tcp.receive()
+    });
+    assert!(sim.wait_pending(Some(Duration::from_secs(5))));
+    sim.shutdown();
+    assert!(client.join().unwrap().is_err());
+    drop(server);
+}
+
+#[test]
+fn faults_are_built_from_json() {
+    let cases = [
+        (json!({"drop_replies": 2}), Fault::DropReplies(2)),
+        (
+            json!({"delay_ms": 30}),
+            Fault::Delay(Duration::from_millis(30)),
+        ),
+        (
+            json!({"refuse_connections": true}),
+            Fault::RefuseConnections,
+        ),
+        (json!({"close_connections": true}), Fault::CloseConnections),
+        (
+            json!({"tag_status": {"tag": "word", "status": 4}}),
+            Fault::TagStatus {
+                tag: "word".into(),
+                status: 4,
+                ext: None,
+            },
+        ),
+        (
+            json!({"service_status": {"service": 0x4C, "class": null, "status": 8, "ext": 1}}),
+            Fault::ServiceStatus {
+                service: 0x4C,
+                class: None,
+                status: 8,
+                ext: Some(1),
+            },
+        ),
+    ];
+    for (spec, fault) in cases {
+        assert_eq!(Fault::from_json(&spec).unwrap(), fault, "{spec}");
+    }
+    for bad in [
+        json!({"drop_replies": -1}),
+        json!({"delay_ms": "x"}),
+        json!({"tag_status": {"status": 4}}),
+        json!({"nothing": 1}),
+    ] {
+        assert!(Fault::from_json(&bad).is_err(), "{bad}");
+    }
+    // an injected fault built this way acts
+    let sim = Simulator::new(placed()).unwrap();
+    sim.inject(Fault::from_json(&json!({"tag_status": {"tag": "word", "status": 4}})).unwrap());
+    let mut client = Client::connected(&sim, 4000);
+    assert_eq!(general(&client.unit(&read("word", 1))), 4);
 }

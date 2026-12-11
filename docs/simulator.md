@@ -106,6 +106,8 @@ ciplink's driver.
 | `Logix::type_layout` | the layout the simulator stores, to compare with what a driver decoded |
 | `Logix::swap_memory`, `Logix::memory_len` | lend the test's own bytes as the controller memory, or take a copy |
 | `Simulator::set_deferred`, `pending`, `service` | hold requests until the test answers them, and report the bytes each write changed |
+| `Simulator::wait_pending`, `shutdown` | sleep until a request waits; stop without answering anything more |
+| `Fault::from_json` | a fault from the JSON the binary's `fault` command takes |
 | `Logix::set_clock_us` | a fixed controller clock |
 | `Simulator::set_identity_status` | the identity status word (mode, key and fault bits) and the ListIdentity state |
 | `LogixConfig::trends` | `false` answers every trend request with 0x08 (service not supported) |
@@ -175,8 +177,14 @@ assert_eq!(writes, [(0, 4)]);                  // a read-modify-write of the DIN
 assert_eq!(memory[0], 0xAD);                   // only bit 3 changed
 ```
 
-`sim.pending()` says whether a request is waiting, and `set_deferred(false)` answers every waiting request from
+`sim.pending()` says whether a request is waiting, and `sim.wait_pending(timeout)` sleeps until one does (it
+returns false at once when the simulator is not deferring). `set_deferred(false)` answers every waiting request from
 the simulator's own memory. TCP connections are deferred too; UDP ListIdentity is answered at once.
+
+A host that lends its own memory for good (an emulator serving its tags) stops with `sim.shutdown()`, never with
+`set_deferred(false)`: under one lock it drops every waiting request without an answer and makes every later
+request, deferred or not, on any connection, close its connection unanswered. So no client is ever answered from
+the simulator's own memory, which is not the host's. It is final; drop the servers after it.
 
 ### Clock and identity
 
@@ -184,6 +192,37 @@ the simulator's own memory. TCP connections are deferred too; UDP ListIdentity i
 and a `set_plc_time` moves it to the value set; `None` goes back to the host clock.
 `sim.set_identity_status(status, state)` sets the identity status word, whose bytes the driver decodes into the
 keyswitch position (`0x3060` is REMOTE RUN, `0x2070` PROG), and the state byte of ListIdentity.
+
+### From Python
+
+`ciplink.sim.LogixSim` is the same simulator in a Python process, for a Python host that emulates a controller
+(its own tag storage and logic) and wants HMI and tag clients to see a ControlLogix. The config is the JSON above,
+as a dict, JSON text or a file path. Deferred by default, every request waits until the host calls `service(image)`,
+where `image` is a writable buffer (`bytearray`, `memoryview`, numpy, `mmap`) of exactly `memory_len` bytes that the
+host owns. Requests read it, the ranges they write are copied back into it, and `service` returns them:
+
+```python
+from ciplink.sim import LogixSim, REMOTE_RUN
+
+with LogixSim(config) as sim:                       # config: placed tags, explicit layouts, memory_len
+    sim.serve("127.0.0.1", 44818)                   # udp=True also answers ListIdentity over UDP
+    sim.set_identity_status(*REMOTE_RUN)
+    image = bytearray(sim.memory_len)
+    while running:
+        if sim.wait_pending(0.05):                  # sleeps without the GIL until a request waits
+            encode_tags(image)
+            sim.set_clock_us(host_clock_us())
+            done = sim.service(image)               # {"requests", "writes": [(offset, len)], "clock_set_us"}
+            for offset, length in done["writes"]:
+                decode_tags(image, offset, length)
+```
+
+`tag_region(name, program)` and `type_layout(name)` report where the simulator placed a tag and how it laid out a
+type, to check against the host's own layout. `service` and `wait_pending` release the GIL; a client in the same
+process (`ciplink.LogixDriver`) runs on another thread. `stop()` (also the end of the `with`) calls `shutdown`, so a
+request waiting when the host stops is never answered from the simulator's own memory. `value`, `set_value`,
+`inject` and `clear_faults` are the binary's commands. The wheels include it; a source build needs the `sim`
+feature of `crates/ciplink-py`. `crates/ciplink-py/tests/test_sim.py` shows each part.
 
 ## Modbus
 

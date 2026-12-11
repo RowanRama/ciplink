@@ -15,13 +15,17 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 ciplink = { path = "../ciplink", features = ["opcua"] }
 ciplink-server = { path = "../ciplink-server" }
+ciplink-sim = { path = "../ciplink-sim", optional = true }
 indexmap = "2"
 log = "0.4"
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
+serde_json = { version = "1", optional = true }
 
 [build-dependencies]
 pyo3-build-config = "0.30"
 
 [features]
 extension-module = ["pyo3/extension-module"]
+# ciplink.sim: the simulated Logix controller served from a Python host
+sim = ["dep:ciplink-sim", "dep:serde_json"]
 default = ["extension-module"]

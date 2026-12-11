@@ -12,6 +12,8 @@ mod s7;
 mod s7plus;
 mod server;
 mod session;
+#[cfg(feature = "sim")]
+mod sim;
 
 use ciplink::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2005,6 +2007,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<server::PyTagServer>()?;
     m.add_class::<adapter::PyAdapter>()?;
     m.add_class::<modbus::PyModbusDriver>()?;
+    #[cfg(feature = "sim")]
+    m.add_class::<sim::PyLogixSim>()?;
     m.add_function(wrap_pyfunction!(server::server_main, m)?)?;
     m.add_function(wrap_pyfunction!(status_tables, m)?)?;
     m.add_function(wrap_pyfunction!(service_status_text, m)?)?;
