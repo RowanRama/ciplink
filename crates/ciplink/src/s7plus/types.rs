@@ -60,8 +60,9 @@ pub struct S7Tag {
 #[non_exhaustive]
 pub struct S7Type {
     /// The type-info name when the PLC gives one, else the PLC data type's name from the block list when it
-    /// matches the type unambiguously, else `"DTL"`, `"IEC_TIMER"` ... for known system types, else the type
-    /// RID as `"0x91000005"`.
+    /// matches the type unambiguously, else `"DTL"`, `"IEC_TIMER"` ... for known system types, else for a data
+    /// block's own type the block's name and for an inline STRUCT `Owner_Member_Struct` (`"MyUdt_Inner_Struct"`),
+    /// else the type RID as `"0x91000005"`.
     pub name: String,
     /// The type RID.
     pub rid: u32,

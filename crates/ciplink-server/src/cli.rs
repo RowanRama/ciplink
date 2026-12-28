@@ -323,9 +323,13 @@ mod tests {
         plc.open().unwrap();
         let file = structured(&plc.catalog());
         plc.close();
-        assert_eq!(file["tags"], json!({"Line1": "DB_Line1"}));
         assert_eq!(
-            file["types"]["DB_Line1"],
+            file["tags"],
+            json!({"Line1": "Line1"}),
+            "a data block's own type is named after it"
+        );
+        assert_eq!(
+            file["types"]["Line1"],
             json!({"Speed": "REAL", "Grid": "INT[6]", "Recipe": "Recipe", "W": "STRING"})
         );
         let dir = crate::testing::TempDir::new();

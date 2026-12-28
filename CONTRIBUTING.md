@@ -185,7 +185,7 @@ Do not change the reference driver to make a test pass: it records the behaviour
 
 `.github/workflows/ci.yml` runs on pull requests, on pushes to `main` and by hand (Run workflow): `cargo fmt --check`,
 clippy with `-D warnings` and `cargo test --workspace` on Linux and Windows (MSVC); the Python suites against a
-`maturin develop` build on Python 3.13 (Linux, Windows and macOS) and 3.9 (Linux); the C++ suite with g++ on Linux (also under
+`maturin develop` build on Python 3.13 (Linux and Windows) and 3.9 (Linux); the C++ suite with g++ on Linux (also under
 AddressSanitizer and UBSan, `SANITIZE=1`) and with MSVC through CMake on Windows; `dotnet test` on Linux and
 Windows; `go vet` and `go test` of the Go binding at its `go.mod` minimum on Linux (with `-race`) and Windows; the Java
 binding's `mvn verify` with the release profile (tests and javadoc) on Linux and Windows; the Node.js binding

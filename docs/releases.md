@@ -1,7 +1,21 @@
 # Release History
 
-## Unreleased
+## ciplink 0.4.1
 
+- :sparkles: S7comm-plus: a STRUCT declared inline in a UDT or data block (not as a UDT of its own) has a type name
+  from where it is, `MyUdt_Inner_Struct` (`MyUdt_Inner_Deep_Struct` for one inside it, `MyDB_Loose_Struct` in a
+  data block), and a data block's own type has the block's name, instead of type IDs such as `0x91010002`. This
+  shows in `data_types`, member types and a result's type. (#3)
+- :bug: S7comm-plus: a member of a struct the driver cannot decode reads as its raw bytes and the struct's other
+  members still decode; before, the whole struct read as raw bytes. (#3)
+- :bug: S7comm-plus: an array of UDTs in a data block without optimized access reads whole and by element; before,
+  the PLC dropped the connection for many UDTs (error 10054). The array is one byte-range read, so it is about as fast
+  as in an optimized block. Tested on PLCSIM Advanced V8 (S7-1200 G2 and S7-1500). (#3)
+- :sparkles: S7comm-plus: a whole structure or UDT, or one element of an array of them (`Line1.Axes[2]`), can be
+  written with a dict of every member, and so can one element of an array of DTL. They were refused. Tested on
+  PLCSIM Advanced V8, not yet on a real CPU. (#3)
+- Tag server: `dump-tags` names a data block's type after the block (`Line1`), as the driver now does, not
+  `DB_Line1`.
 - :bug: Logix: a structure type with no stored members and size 0, as an array element or a member, let one read
   reply decode into billions of values until memory ran out. A structure value now takes at least one byte; a
   zero-size one is an error. Only a misbehaving device sends such a template. (#4)

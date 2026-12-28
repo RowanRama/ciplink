@@ -504,6 +504,26 @@ pub(crate) fn read_value(
     })
 }
 
+/// The bytes read for the whole array of structures `a` of a standard DB, as the packed value a CPU sends for one.
+pub(crate) fn standard_array(a: &Address, v: &WireValue) -> WireValue {
+    match (
+        v.as_scalar(),
+        a.leaf.layout.relation,
+        a.leaf.layout.struct_size,
+    ) {
+        (Some(Scalar::Blob(b)), Some(id), Some((size, _))) => {
+            WireValue::scalar(Scalar::Struct(Box::new(Struct::Packed {
+                id,
+                timestamp: 0,
+                flags: 0x403,
+                element_size: Some(size),
+                data: b.data.clone(),
+            })))
+        }
+        _ => v.clone(),
+    }
+}
+
 fn decode_array(tree: &SymbolTree, leaf: &Member, v: &WireValue, bad: &Invalid) -> Option<Value> {
     // a whole array of structs: one packed struct holding the elements back to back (codec.rs)
     if let Some(Scalar::Struct(s)) = v.as_scalar()
@@ -807,7 +827,8 @@ fn packed_member(
             let count = usize::try_from(m.layout.total()).ok()?;
             (0..count)
                 .map(|i| {
-                    let sub = data.get(off.checked_add(i.checked_mul(size)?)?..)?;
+                    let start = off.checked_add(i.checked_mul(size)?)?;
+                    let sub = data.get(start..start.saturating_add(size).min(data.len()))?;
                     if rid == DTL_RID {
                         return checked(bad, dtl_string(sub.get(..12)?));
                     }
@@ -820,7 +841,10 @@ fn packed_member(
     }
 }
 
-/// A packed struct's members by name, from the struct's own type; None if a member cannot be placed.
+/// A packed struct's members by name, from the struct's own type. A member that cannot be decoded (a type the
+/// browse has no type information for, a softdatatype the driver does not know) is its raw bytes, up to the next
+/// member's offset, so the other members still decode. None if the type is unknown or a member starts past the
+/// data (the data does not fit the type).
 fn decode_packed(
     tree: &SymbolTree,
     rid: u32,
@@ -833,13 +857,38 @@ fn decode_packed(
         return None;
     }
     let t = tree.types.get(&rid)?;
+    let offset = |m: &Member| {
+        (if classic {
+            m.layout.classic
+        } else {
+            m.layout.optimized
+        }) as usize
+    };
     t.members
         .iter()
         .map(|m| {
-            Some((
-                m.name.clone(),
-                packed_member(tree, m, data, classic, depth, bad)?,
-            ))
+            let start = offset(m);
+            if start >= data.len() {
+                return None;
+            }
+            // the member's bytes end where the next member starts (the last: where the struct's data ends)
+            let end = t
+                .members
+                .iter()
+                .map(offset)
+                .filter(|&o| o > start)
+                .min()
+                .map_or(data.len(), |o| o.min(data.len()));
+            let value = packed_member(tree, m, &data[..end], classic, depth, bad).unwrap_or_else(|| {
+                log::debug!(
+                    "S7comm-plus: {} of type 0x{rid:08X} (softdatatype {}, type 0x{:08X}) not decoded: raw bytes",
+                    m.name,
+                    m.softdatatype,
+                    m.layout.relation.unwrap_or(0)
+                );
+                Value::Bytes(data[start..end].to_vec())
+            });
+            Some((m.name.clone(), value))
         })
         .collect()
 }
@@ -1086,8 +1135,216 @@ fn encode_one(
     }
 }
 
-/// Encodes a write value for its address (spec 17.3). Whole structs (except DTL) and whole BOOL arrays are
-/// refused (`BadRequest`); a value that does not fit is `BadValue`.
+/// The type of the whole STRUCT or UDT `a` names (also one element of an array of them), which [`encode_struct`]
+/// writes. Not the system types: a DTL goes through [`encode`], a timer is written by its members.
+pub(crate) fn struct_to_write(a: &Address) -> Option<u32> {
+    let l = &a.leaf.layout;
+    let whole = l.is_struct() && !l.is_fb_instance() || l.is_struct_array() && a.element;
+    l.relation
+        .filter(|_| whole && a.leaf.softdatatype == sdt::STRUCT)
+}
+
+/// Encodes a whole STRUCT or UDT of type `rid` into `now`, the packed value just read from the same address: a
+/// write takes the type, the timestamp, the flags and the size of a read (spec 17.3). `value` holds every member.
+pub(crate) fn encode_struct(
+    tree: &SymbolTree,
+    name: &str,
+    rid: u32,
+    value: &Value,
+    mut now: WireValue,
+) -> Result<WireValue, TagError> {
+    let Payload::Scalar(Scalar::Struct(s)) = &mut now.payload else {
+        return Err(not_packable(name));
+    };
+    let Struct::Packed {
+        flags,
+        element_size: None,
+        data,
+        ..
+    } = s.as_mut()
+    else {
+        return Err(not_packable(name));
+    };
+    let classic = *flags & 1 != 0;
+    pack_struct(tree, name, rid, value, data, classic, 0)?;
+    Ok(now)
+}
+
+fn not_packable(name: &str) -> TagError {
+    TagError::new(
+        format!("{name} cannot be written as part of a whole structure: write the members"),
+        ErrorKind::BadRequest,
+    )
+}
+
+fn pack_struct(
+    tree: &SymbolTree,
+    name: &str,
+    rid: u32,
+    value: &Value,
+    data: &mut [u8],
+    classic: bool,
+    depth: usize,
+) -> Result<(), TagError> {
+    let t = tree
+        .types
+        .get(&rid)
+        .filter(|_| depth <= 16)
+        .ok_or_else(|| not_packable(name))?;
+    let Value::Struct(given) = value else {
+        return Err(bad_value(name, value, "expected a structure"));
+    };
+    let bad =
+        |why: String| TagError::new(format!("Cannot write {name}: {why}"), ErrorKind::BadValue);
+    if let Some(m) = t.members.iter().find(|m| !given.contains_key(&m.name)) {
+        return Err(bad(format!("member {} is missing", m.name)));
+    }
+    if let Some(k) = given
+        .keys()
+        .find(|k| t.members.iter().all(|m| m.name != **k))
+    {
+        return Err(bad(format!("no member {k}")));
+    }
+    t.members.iter().try_for_each(|m| {
+        let path = format!("{name}.{}", m.name);
+        pack_member(tree, &path, m, &given[&m.name], data, classic, depth)
+    })
+}
+
+/// Puts one member into a packed struct: the reverse of [`packed_member`].
+fn pack_member(
+    tree: &SymbolTree,
+    name: &str,
+    m: &Member,
+    value: &Value,
+    data: &mut [u8],
+    classic: bool,
+    depth: usize,
+) -> Result<(), TagError> {
+    let l = &m.layout;
+    let off = if classic { l.classic } else { l.optimized } as usize;
+    let data = data.get_mut(off..).ok_or_else(|| not_packable(name))?;
+    if !l.is_array() {
+        return match l.kind {
+            1 if m.is_bool() => {
+                let bit = (m.softdatatype != sdt::BBOOL || classic).then(|| usize::from(m.bit()));
+                pack_bool(name, value, data, bit)
+            }
+            _ => pack_one(tree, name, m, value, data, classic, depth),
+        };
+    }
+    let Value::Array(items) = value else {
+        return Err(bad_value(name, value, "expected a list"));
+    };
+    if items.len() as u64 != l.total() {
+        let why = format!("expected {} elements", l.total());
+        return Err(bad_value(name, value, &why));
+    }
+    for (i, item) in items.iter().enumerate() {
+        let name = format!("{name}[element {i}]");
+        if m.is_bool() {
+            // a byte per slot in the optimized layout, a bit per slot in the classic one
+            let slot = bool_slot(&l.counts, i).ok_or_else(|| not_packable(&name))?;
+            let (byte, bit) = if classic {
+                (slot / 8, Some(slot % 8))
+            } else {
+                (slot, None)
+            };
+            let at = data.get_mut(byte..).ok_or_else(|| not_packable(&name))?;
+            pack_bool(&name, item, at, bit)?;
+            continue;
+        }
+        let size = match (m.softdatatype, l.struct_size) {
+            (_, Some((c, o))) => Some(if classic { c } else { o } as usize),
+            (sdt::STRING, _) => l.string_length.map(|n| {
+                let n = usize::from(n) + 2;
+                if classic { n.next_multiple_of(2) } else { n }
+            }),
+            (sdt::WSTRING, _) => l.string_length.map(|n| 2 * (usize::from(n) + 2)),
+            (code, _) => scalar_size(code),
+        };
+        let at = size
+            .filter(|&n| n > 0)
+            .and_then(|n| i.checked_mul(n))
+            .and_then(|start| data.get_mut(start..))
+            .ok_or_else(|| not_packable(&name))?;
+        pack_one(tree, &name, m, item, at, classic, depth)?;
+    }
+    Ok(())
+}
+
+/// A BOOL at the start of `data`: a whole byte, or one bit of it.
+fn pack_bool(
+    name: &str,
+    value: &Value,
+    data: &mut [u8],
+    bit: Option<usize>,
+) -> Result<(), TagError> {
+    let on = value
+        .as_bool()
+        .ok_or_else(|| bad_value(name, value, "expected a BOOL"))?;
+    let byte = data.first_mut().ok_or_else(|| not_packable(name))?;
+    *byte = match bit {
+        None => u8::from(on),
+        Some(bit) => *byte & !(1 << bit) | u8::from(on) << bit,
+    };
+    Ok(())
+}
+
+/// One value that is not a BOOL (a member, or an element of an array member) at the start of `data`.
+fn pack_one(
+    tree: &SymbolTree,
+    name: &str,
+    m: &Member,
+    value: &Value,
+    data: &mut [u8],
+    classic: bool,
+    depth: usize,
+) -> Result<(), TagError> {
+    let bytes = match (m.softdatatype, m.layout.relation) {
+        (sdt::DTL, _) | (_, Some(DTL_RID)) => dtl_bytes(name, value)?,
+        (_, Some(rid)) => {
+            return pack_struct(tree, name, rid, value, data, classic, depth + 1);
+        }
+        _ => {
+            let wire = encode_one(tree, name, m, value)?;
+            let mut out = Vec::new();
+            let scalars = match &wire.payload {
+                Payload::Scalar(s) => std::slice::from_ref(s),
+                Payload::Array(items) => items.as_slice(),
+                _ => return Err(not_packable(name)),
+            };
+            for s in scalars {
+                out.extend(memory_bytes(s).ok_or_else(|| not_packable(name))?);
+            }
+            out
+        }
+    };
+    data.get_mut(..bytes.len())
+        .ok_or_else(|| not_packable(name))?
+        .copy_from_slice(&bytes);
+    Ok(())
+}
+
+/// The bytes of one scalar in a memory image (big endian).
+fn memory_bytes(s: &Scalar) -> Option<Vec<u8>> {
+    Some(match s {
+        Scalar::USInt(v) | Scalar::Byte(v) => vec![*v],
+        Scalar::SInt(v) => v.to_be_bytes().to_vec(),
+        Scalar::UInt(v) | Scalar::Word(v) => v.to_be_bytes().to_vec(),
+        Scalar::Int(v) => v.to_be_bytes().to_vec(),
+        Scalar::UDInt(v) | Scalar::DWord(v) => v.to_be_bytes().to_vec(),
+        Scalar::DInt(v) => v.to_be_bytes().to_vec(),
+        Scalar::Real(v) => v.to_be_bytes().to_vec(),
+        Scalar::LReal(v) => v.to_be_bytes().to_vec(),
+        Scalar::ULInt(v) | Scalar::LWord(v) | Scalar::Timestamp(v) => v.to_be_bytes().to_vec(),
+        Scalar::LInt(v) | Scalar::Timespan(v) => v.to_be_bytes().to_vec(),
+        _ => return None,
+    })
+}
+
+/// Encodes a write value for its address (spec 17.3), but not a whole STRUCT or UDT ([`encode_struct`]). Whole
+/// BOOL arrays are refused (`BadRequest`); a value that does not fit is `BadValue`.
 pub(crate) fn encode(
     tree: &SymbolTree,
     name: &str,
@@ -1096,7 +1353,7 @@ pub(crate) fn encode(
 ) -> Result<WireValue, TagError> {
     let leaf = &address.leaf;
     if !leaf.layout.is_array() || address.element {
-        if address.element && leaf.layout.is_struct_array() {
+        if address.element && leaf.layout.is_struct_array() && leaf.softdatatype != sdt::DTL {
             return Err(TagError::new(
                 format!("{name} is a structure: write its members"),
                 ErrorKind::BadRequest,
@@ -1464,7 +1721,7 @@ mod tests {
             "Line1.Conveyor",
             "0017 92010005 000000000000000b 02 06 01 00 3fc00000",
         );
-        assert_eq!(t, "0x92010005");
+        assert_eq!(t, "Line1_Conveyor_Struct");
         let Value::Struct(m) = v else {
             panic!("struct")
         };
@@ -1510,18 +1767,78 @@ mod tests {
             );
             assert_eq!(v["Grid"], Value::Array((1..=6).map(Value::Int).collect()));
         }
-        // too short for the last array: no struct, never a panic
+        // too short for the last array: that member is its bytes, never a panic
+        let v = decode_packed(
+            &tree,
+            0x9100_0002,
+            &data[..25],
+            false,
+            0,
+            &Invalid::default(),
+        )
+        .expect("udt");
+        assert_eq!(v["Count"], Value::Int(7));
+        assert_eq!(v["Grid"], Value::Bytes(data[14..25].to_vec()));
+        // a member past the end: the data does not fit the type
         assert!(
             decode_packed(
                 &tree,
                 0x9100_0002,
-                &data[..25],
+                &data[..10],
                 false,
                 0,
                 &Invalid::default()
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_member_that_cannot_be_decoded_is_its_bytes_and_the_others_decode() {
+        use crate::s7plus::browse::tests::{element, type_object};
+        // Head INT; Inner a STRUCT of type 0x9101_0002 { A INT; B DINT }; Tail INT
+        let inner = type_object(
+            0x9101_0002,
+            "",
+            13,
+            vec![
+                element("A", 1, sdt::INT, 1, 0, &[0, 0]),
+                element("B", 2, sdt::DINT, 1, 0, &[2, 2]),
+            ],
+        );
+        let outer = type_object(
+            0x9100_0002,
+            "",
+            13,
+            vec![
+                element("Head", 1, sdt::INT, 1, 0, &[0, 0]),
+                // offset info type 5: two u16, optimized and classic offset, relation ID
+                element("Inner", 2, sdt::STRUCT, 5, 0, &[0, 2, 2, 0x9101_0002]),
+                element("Tail", 3, sdt::INT, 1, 0, &[8, 8]),
+            ],
+        );
+        let data = hex("0001 0005 00000007 0009");
+        let mut tree = sample_tree();
+        for t in crate::s7plus::browse::type_infos(&[inner, outer.clone()]) {
+            tree.types.insert(t.rid, t);
+        }
+        let v =
+            decode_packed(&tree, 0x9100_0002, &data, false, 0, &Invalid::default()).expect("udt");
+        let Value::Struct(inner) = &v["Inner"] else {
+            panic!("a nested structure: {v:?}")
+        };
+        assert_eq!(inner["B"], Value::DInt(7));
+        assert_eq!(v["Tail"], Value::Int(9));
+        // the same with no type information for the STRUCT: its bytes, the rest still decoded
+        let mut tree = sample_tree();
+        for t in crate::s7plus::browse::type_infos(&[outer]) {
+            tree.types.insert(t.rid, t);
+        }
+        let v =
+            decode_packed(&tree, 0x9100_0002, &data, false, 0, &Invalid::default()).expect("udt");
+        assert_eq!(v["Head"], Value::Int(1));
+        assert_eq!(v["Inner"], Value::Bytes(hex("0005 00000007")));
+        assert_eq!(v["Tail"], Value::Int(9));
     }
 
     /// Two types as a CPU 1516 (V3.1, PLCSIM Advanced V7) sent them, in an optimized and a standard DB.
@@ -1807,8 +2124,8 @@ mod tests {
         let data = hex("0005 07ea0b1e0410222e05f5e100"); // November 30
         assert!(decode_packed(&tree2, 0x9100_0007, &data, false, 0, &bad).is_some());
         assert!(bad.take().is_none());
-        let data = hex("0005 07ea0b1f0410222e05f5e100"); // November 31
-        assert!(decode_packed(&tree2, 0x9100_0007, &data, false, 0, &bad).is_none());
+        let data = hex("0005 07ea0b1f0410222e05f5e100"); // November 31: noted, so the tag fails (read_value)
+        decode_packed(&tree2, 0x9100_0007, &data, false, 0, &bad);
         assert!(
             bad.take()
                 .expect("noted")
@@ -2016,9 +2333,9 @@ mod tests {
         }
         let data = hex("3fc00000 00000001");
         for classic in [false, true] {
-            assert!(
-                decode_packed(&tree, 0x9100_0008, &data, classic, 0, &Invalid::default()).is_none()
-            );
+            let v = decode_packed(&tree, 0x9100_0008, &data, classic, 0, &Invalid::default())
+                .expect("udt");
+            assert_eq!(v["Parts"], Value::Bytes(data.clone()));
         }
     }
 

@@ -300,6 +300,16 @@ pub(crate) struct Address {
     pub hmi_read_only: bool,
     /// Member CRCs of the path (to extend it).
     crcs: Vec<u32>,
+    /// In a standard (non-optimized) DB: where the leaf starts.
+    pub standard: Option<StandardOffset>,
+}
+
+/// A place in a standard DB's byte image (spec 11.6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StandardOffset {
+    /// The DB's type RID.
+    pub db_type: u32,
+    pub offset: u32,
 }
 
 /// What identifies a tree's content: type RIDs with interface timestamps, (name, number, type) per DB, and the
@@ -321,6 +331,8 @@ pub(crate) struct SymbolTree {
     pub udt_names: HashMap<u32, String>,
     /// Block comments by DB number.
     pub comments: HashMap<u32, String>,
+    /// Names of data blocks' own types and of inline STRUCTs (see `name_structs`).
+    pub struct_names: HashMap<u32, String>,
 }
 
 /// The first non-empty text of a block comment (attribute 4288: a sparse WString array keyed by a number whose
@@ -511,6 +523,7 @@ struct Walk {
     visible: bool,
     accessible: bool,
     read_only: bool,
+    standard: Option<StandardOffset>,
 }
 
 impl Walk {
@@ -523,6 +536,7 @@ impl Walk {
             visible: true,
             accessible: true,
             read_only: false,
+            standard: None,
         }
     }
 
@@ -536,10 +550,17 @@ impl Walk {
             visible: a.hmi_visible,
             accessible: a.hmi_accessible,
             read_only: a.hmi_read_only,
+            standard: a.standard,
         }
     }
 
     fn enter(&mut self, m: &Member) {
+        // a DB member's bit-offset info says if the DB is a standard one (spec 11.8); an FB instance has a layout of
+        // its own
+        if (self.lids.is_empty() && m.bit_info & 0x08 == 0) || m.layout.is_fb_instance() {
+            self.standard = None;
+        }
+        self.advance(Some(m.layout.classic));
         self.lids.push(m.lid);
         self.crcs.push(m.crc);
         self.visible &= m.hmi_visible();
@@ -547,16 +568,30 @@ impl Walk {
         self.read_only |= m.hmi_read_only();
     }
 
+    /// Moves the place in a standard DB on by `by` bytes; it is lost if that is unknown.
+    fn advance(&mut self, by: Option<u32>) {
+        self.standard = self.standard.and_then(|s| {
+            Some(StandardOffset {
+                offset: s.offset.checked_add(by?)?,
+                ..s
+            })
+        });
+    }
+
     /// Element `linear` of array member `m`, whose own LID was entered last (spec 11.6). An element of an array
-    /// of structures takes the literal LID 1 before its members (`deeper`); a whole element of a system type
-    /// (DTL, IEC_TIMER) is addressed without it, as `tag_list` lists it (unverified). Returns the type of the
-    /// element's members.
+    /// of structures takes the literal LID 1 before its members (`deeper`), and only there: a CPU drops the link
+    /// when a whole element in a standard DB is read with it. Returns the type of the element's members.
     fn element(&mut self, m: &Member, linear: u32, deeper: bool) -> Option<u32> {
         self.lids.push(linear);
         if !m.layout.is_struct_array() {
             return None;
         }
-        if !is_system(m.layout.relation) || deeper {
+        self.advance(
+            m.layout
+                .struct_size
+                .and_then(|(size, _)| size.checked_mul(linear)),
+        );
+        if deeper {
             self.lids.push(1);
         }
         m.layout.relation
@@ -595,6 +630,7 @@ impl Walk {
             hmi_accessible: self.accessible,
             hmi_read_only: self.read_only,
             crcs: self.crcs,
+            standard: self.standard,
         }
     }
 }
@@ -618,10 +654,77 @@ impl SymbolTree {
             })
             .collect();
         let types = types.into_iter().map(|t| (t.rid, t)).collect();
-        SymbolTree {
+        let mut tree = SymbolTree {
             dbs,
             types,
             ..SymbolTree::default()
+        };
+        tree.name_structs();
+        tree
+    }
+
+    /// Names the types that have no name of their own: a data block's own type after the block (when no other
+    /// block shares the type), and an inline STRUCT (or array of STRUCT) after where it is declared, as
+    /// `Owner_Member_Struct` with the member path from the named UDT or data block (`Udt_Inner_Deep_Struct`). A
+    /// name that another type already has is not used: that type keeps its RID name.
+    fn name_structs(&mut self) {
+        self.struct_names.clear();
+        let mut taken: std::collections::HashSet<String> = self
+            .types
+            .values()
+            .map(|t| t.name.to_ascii_uppercase())
+            .chain(self.udt_names.values().map(|n| n.to_ascii_uppercase()))
+            .chain(["DTL".to_string(), "IEC_TIMER".to_string()])
+            .collect();
+        // a PLC data type whose name the block list did not give keeps its RID name: it is not inline
+        let unnamed = |tree: &Self, rid: u32| {
+            tree.types.contains_key(&rid)
+                && tree.named(rid).is_none()
+                && system_type_name(rid).is_none()
+                && !ids::UDT_RID_FORMS.contains(&(rid & 0xFFFF_0000))
+        };
+        // roots: the named types (UDTs), then each data block's own type
+        let mut roots: Vec<(u32, String)> = self
+            .types
+            .keys()
+            .filter_map(|&rid| self.named(rid).map(|n| (rid, n)))
+            .collect();
+        roots.sort_unstable();
+        for db in &self.dbs {
+            let shared = self
+                .dbs
+                .iter()
+                .filter(|d| d.type_rid == db.type_rid)
+                .count()
+                > 1;
+            if !shared && unnamed(self, db.type_rid) && taken.insert(db.name.to_ascii_uppercase()) {
+                self.struct_names.insert(db.type_rid, db.name.clone());
+                roots.push((db.type_rid, db.name.clone()));
+            }
+        }
+        let mut stack = roots;
+        while let Some((rid, stem)) = stack.pop() {
+            let Some(t) = self.types.get(&rid) else {
+                continue;
+            };
+            let mut found = Vec::new();
+            for m in &t.members {
+                if let Some(r) = m.layout.relation
+                    && (m.layout.is_struct() || m.layout.is_struct_array())
+                    && matches!(m.softdatatype, sdt::STRUCT | sdt::NONE)
+                    && !self.struct_names.contains_key(&r)
+                    && unnamed(self, r)
+                {
+                    found.push((r, format!("{stem}_{}", m.name)));
+                }
+            }
+            for (r, stem) in found {
+                let name = format!("{stem}_Struct");
+                if taken.insert(name.to_ascii_uppercase()) {
+                    self.struct_names.insert(r, name);
+                }
+                stack.push((r, stem));
+            }
         }
     }
 
@@ -662,7 +765,7 @@ impl SymbolTree {
             log::debug!(
                 "S7comm-plus: UDT objects do not map onto type RIDs; UDTs keep their RID names"
             );
-            return;
+            udts.clear();
         }
         for (n, name) in &udts {
             let shared = udts
@@ -680,6 +783,7 @@ impl SymbolTree {
                 self.udt_names.insert(*n, name.clone());
             }
         }
+        self.name_structs();
     }
 
     /// The tree's identity for change detection: type RIDs and interface timestamps, and the DB list.
@@ -751,7 +855,11 @@ impl SymbolTree {
                     ErrorKind::BadRequest,
                 ));
             }
-            let walk = Walk::new(ids::DB_AREA_BASE + db.number, ids::DB_VALUE_ACTUAL);
+            let mut walk = Walk::new(ids::DB_AREA_BASE + db.number, ids::DB_VALUE_ACTUAL);
+            walk.standard = Some(StandardOffset {
+                db_type: db.type_rid,
+                offset: 0,
+            });
             return Ok((walk, db.type_rid, &segments[k..]));
         }
         let (tag, _, _) =
@@ -800,6 +908,28 @@ impl SymbolTree {
         Ok(walk.address(leaf, element))
     }
 
+    /// The bytes of a whole array of structures in a standard DB, as (item, DB type RID): LID 3 of a DB is its byte
+    /// image, and two more LIDs take a part of it (offset, length; spec 11.6). None for anything else.
+    pub fn standard_block(&self, a: &Address) -> Option<(ItemAddress, u32)> {
+        if a.element || !a.leaf.layout.is_struct_array() {
+            return None;
+        }
+        let at = a.standard?;
+        let (size, _) = a.leaf.layout.struct_size?;
+        let len = u32::try_from(a.leaf.layout.total())
+            .ok()?
+            .checked_mul(size)?;
+        let lids = vec![ids::DB_IMAGE_LID, at.offset, len];
+        (len > 0).then(|| {
+            let item = ItemAddress {
+                crc: 0,
+                lids,
+                ..a.item.clone()
+            };
+            (item, at.db_type)
+        })
+    }
+
     /// The address of element `linear` of the whole one-dimensional array `a` names.
     pub fn element_of(&self, a: &Address, linear: u32) -> Address {
         let mut walk = Walk::of(a);
@@ -834,10 +964,12 @@ impl SymbolTree {
         {
             return Some(t.name.clone());
         }
-        if ids::UDT_RID_FORMS.contains(&(rid & 0xFFFF_0000)) {
-            return self.udt_names.get(&(rid & 0xFFFF)).cloned();
+        if ids::UDT_RID_FORMS.contains(&(rid & 0xFFFF_0000))
+            && let Some(name) = self.udt_names.get(&(rid & 0xFFFF))
+        {
+            return Some(name.clone());
         }
-        None
+        self.struct_names.get(&rid).cloned()
     }
 
     /// The name of a structure type.
@@ -1060,7 +1192,7 @@ impl SymbolTree {
                 for i in 0..total {
                     let label = format!("{name}[{}]", index_label(&m.layout, i));
                     let mut element = walk.clone();
-                    element.element(m, i, false);
+                    element.element(m, i, !is_system(Some(rid)));
                     if is_system(Some(rid)) {
                         out.push(self.listed(&label, m, &element, true));
                     } else {
@@ -1416,7 +1548,7 @@ pub(crate) mod tests {
         let names = tree.resolve("Line1.Names[1]").expect("names");
         assert_eq!(names.leaf.layout.string_length, Some(24));
         assert_eq!(tree.tags().len(), 2);
-        let db = &tree.data_types()["0x92000005"];
+        let db = &tree.data_types()["Line1"];
         assert_eq!(db.members["Names"].string_length, Some(24));
         assert_eq!(db.members["Items"].string_length, None, "not a string");
         assert_eq!(db.members["Grid"].string_length, None);
@@ -1436,7 +1568,36 @@ pub(crate) mod tests {
         let month = tree.resolve("Line1.Stamps[1].MONTH").expect("member");
         assert_eq!(month.item.access(), "8A0E0005.16.1.1.A");
         let part = tree.resolve("Line1.Parts[2]").expect("user struct element");
-        assert_eq!(part.item.access(), "8A0E0005.13.2.1");
+        assert_eq!(part.item.access(), "8A0E0005.13.2");
+        let weight = tree.resolve("Line1.Parts[2].Weight").expect("member");
+        assert_eq!(weight.item.access(), "8A0E0005.13.2.1.B");
+    }
+
+    #[test]
+    fn a_struct_array_of_a_standard_block_is_a_byte_range() {
+        let mut tree = sample_tree();
+        let whole = |tree: &SymbolTree| {
+            let a = tree.resolve("Line1.Parts").expect("array");
+            tree.standard_block(&a).map(|(item, rid)| (item.lids, rid))
+        };
+        assert_eq!(whole(&tree), None, "an optimized block has no byte image");
+        let rid = tree.db("Line1").expect("block").type_rid;
+        let t = tree.types.get_mut(&rid).expect("type");
+        for m in &mut t.members {
+            m.bit_info |= 0x08;
+        }
+        let parts = t.member("Parts").expect("member").layout.clone();
+        let (size, _) = parts.struct_size.expect("element size");
+        assert_eq!(
+            whole(&tree),
+            Some((vec![3, parts.classic, size * parts.total() as u32], rid))
+        );
+        let element = tree.resolve("Line1.Parts[2]").expect("element");
+        assert_eq!(tree.standard_block(&element), None);
+        assert_eq!(
+            element.standard.map(|s| s.offset),
+            Some(parts.classic + 2 * size)
+        );
     }
 
     #[test]
@@ -1575,6 +1736,71 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn inline_structs_and_data_blocks_are_named_after_where_they_are() {
+        // UDT Rec { Inner : STRUCT { Deep : STRUCT { B } } }; DB Db7 { Loose : STRUCT { Z }; Arr : ARRAY OF STRUCT;
+        // R : Rec }; a UDT that already has the name Loose would get; two instance DBs of one FB interface
+        let st = |name: &str, lid: u32, rid: u32| {
+            element(name, lid, sdt::STRUCT, 5, HMI, &[0, 0, 0, rid])
+        };
+        let int = |name: &str, lid: u32| element(name, lid, sdt::INT, 1, HMI, &[0, 0]);
+        let types = type_infos(&[
+            type_object(
+                0x9100_0002,
+                "Rec",
+                1,
+                vec![int("Head", 1), st("Inner", 2, 0x9101_0002)],
+            ),
+            type_object(
+                0x9101_0002,
+                "",
+                1,
+                vec![int("A", 1), st("Deep", 2, 0x9102_0002)],
+            ),
+            type_object(0x9102_0002, "", 1, vec![int("B", 1)]),
+            type_object(0x9100_0009, "Db7_Loose_Struct", 1, vec![int("Q", 1)]),
+            type_object(
+                0x9200_0007,
+                "",
+                1,
+                vec![
+                    st("Loose", 1, 0x9201_0007),
+                    element(
+                        "Arr",
+                        2,
+                        sdt::STRUCT,
+                        13,
+                        HMI,
+                        &[0, 2, 2, 0, 2, 2, 2, 0x9202_0007],
+                    ),
+                    st("R", 3, 0x9100_0002),
+                ],
+            ),
+            type_object(0x9201_0007, "", 1, vec![int("Z", 1)]),
+            type_object(0x9202_0007, "", 1, vec![int("K", 1)]),
+            type_object(0x9300_0001, "", 1, vec![int("X", 1)]),
+        ]);
+        let db_types = HashMap::from([(7, 0x9200_0007), (8, 0x9300_0001), (9, 0x9300_0001)]);
+        let dbs = vec![("Db7".into(), 7), ("InstA".into(), 8), ("InstB".into(), 9)];
+        let tree = SymbolTree::new(dbs, &db_types, types);
+        assert_eq!(tree.type_name_of(0x9101_0002), "Rec_Inner_Struct");
+        assert_eq!(tree.type_name_of(0x9102_0002), "Rec_Inner_Deep_Struct");
+        assert_eq!(tree.type_name_of(0x9200_0007), "Db7");
+        assert_eq!(tree.type_name_of(0x9202_0007), "Db7_Arr_Struct");
+        // the name is taken: the RID stays; a type two blocks share is not named after either
+        assert_eq!(tree.type_name_of(0x9201_0007), "0x92010007");
+        assert_eq!(tree.type_name_of(0x9300_0001), "0x93000001");
+        let types = tree.data_types();
+        assert_eq!(types["Db7"].members["R"].type_name, "Rec");
+        assert_eq!(types["Rec"].members["Inner"].type_name, "Rec_Inner_Struct");
+        assert_eq!(
+            types["Rec_Inner_Struct"].members["Deep"].type_name,
+            "Rec_Inner_Deep_Struct"
+        );
+        let deep = tree.resolve("Db7.R.Inner.Deep").expect("deep");
+        assert_eq!(tree.data_type(&deep), "Rec_Inner_Deep_Struct");
+    }
+
+    #[test]
     fn tags_and_data_types() {
         let tree = sample_tree();
         let tags = tree.tags();
@@ -1583,13 +1809,19 @@ pub(crate) mod tests {
             vec!["Line1", "StartButton"]
         );
         assert_eq!(tags["Line1"].kind, S7Kind::DataBlock);
-        assert_eq!(tags["Line1"].type_name, "0x92000005");
+        assert_eq!(
+            tags["Line1"].type_name, "Line1",
+            "a data block's own type: named after it"
+        );
         assert_eq!(tags["StartButton"].type_name, "BOOL");
         let types = tree.data_types();
         assert!(types.contains_key("DTL"));
-        assert!(types.contains_key("0x92010005"));
+        assert!(
+            types.contains_key("Line1_Conveyor_Struct"),
+            "an inline STRUCT: named after where it is"
+        );
         assert_eq!(types["DTL"].members.len(), 8);
-        let db = &types["0x92000005"];
+        let db = &types["Line1"];
         assert_eq!(db.members["Stamp"].type_name, "DTL");
         assert_eq!(db.members["Recipe"].string_length, Some(10));
         assert_eq!(db.members["Recipe"].kind, S7Kind::String);
@@ -1674,7 +1906,7 @@ pub(crate) mod tests {
         assert_eq!(types["Part"].rid, 0x9100_0001, "the struct form wins");
         assert!(!types.contains_key("0x91FD0001"));
         assert_eq!(tree.tags()["OnePart"].type_name, "Part");
-        assert_eq!(types["0x92000005"].members["Parts"].type_name, "Part");
+        assert_eq!(types["Line1"].members["Parts"].type_name, "Part");
         let parts = tree.resolve("Line1.Parts").expect("parts");
         assert_eq!(tree.data_type(&parts), "Part[3]");
         // a name two UDT objects share: the RID name stays

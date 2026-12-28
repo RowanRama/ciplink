@@ -106,7 +106,9 @@ request that needs it). Then, without further I/O:
 - `tags` holds the data blocks and the I, Q and M PLC tags, `data_types` the structure types they use. A data
   block's comment is its tag's `description` (None without one; member comments are not read). A PLC data type
   (UDT) has its TIA name, taken from the PLC's block list; if any of the list's UDTs cannot be matched to a type
-  for sure, all UDTs keep their type IDs (`0x91000005`), as do STRUCT members and FB interfaces;
+  for sure, all UDTs keep their type IDs (`0x91000005`), as do FB interfaces. A data block's own type has the block's
+  name, and a STRUCT declared inline (not as a UDT) is named after where it is: `MyUdt_Inner_Struct`,
+  `MyUdt_Inner_Deep_Struct` for one inside it, `MyDB_Loose_Struct` for one in a data block;
 - `tag_list()` is the flat list an HMI tag browser shows: every member of every structure, elementary arrays as
   one entry, with type, dimensions, access path, CRC and the HMI flags (visible, accessible, read-only). The flags
   are reported, not enforced: a write to a member TIA marks read-only for HMIs is sent like any other;
@@ -140,7 +142,7 @@ version and project name, the protection level and the read / write item limits.
 | DATE, TIME_OF_DAY, LTOD, DATE_AND_TIME, LDT, DTL | ISO 8601 string in the PLC's clock: `"2026-11-18T16:34:46.100000000"` |
 | ANY | bytes |
 | HW_ANY, HW_IO, ..., DB_ANY | unsigned integer |
-| structure, UDT, FB instance, IEC_TIMER, system types | dict of the members |
+| structure, UDT, FB instance, IEC_TIMER, system types | dict of the members (a member the driver cannot decode is its raw bytes; the others still decode) |
 | arrays | list (a BOOL array as one bool per element, a STRING or date array as one string per element) |
 
 A result's type is the S7 type name: `"WORD"`, `"DTL"`, `"REAL[50]"`, `"STRING[2]"`, `"DINT[4,16]"`.
@@ -149,8 +151,10 @@ A value the PLC holds that its type cannot (a DTL of month 13 or an all-zero DAT
 or member by member; a TIME_OF_DAY past midnight) is that tag's `BadValue` error, such as `invalid DTL from the
 PLC: month 13`, rather than a date that looks right.
 
-Writes take the same forms. Not writable: whole structures (except DTL), whole arrays of structures, of STRING,
-WSTRING, DATE_AND_TIME or DTL, and whole BOOL arrays; write their members or elements instead. A value that does
+Writes take the same forms. A whole structure or UDT, or one element of an array of them, takes a dict with every
+member; the driver reads it first, to send the PLC's own type and version back, so it costs one more request. Not
+writable: timers and FB instances (write their members), whole arrays of structures, of STRING, WSTRING,
+DATE_AND_TIME or DTL, and whole BOOL arrays (write their elements). A value that does
 not fit the type is that tag's `BadValue` error; the other tags of the call are still written. DATE holds
 1990-01-01 to 2169-06-06, DATE_AND_TIME 1990 to 2089, DTL and LDT 1970-01-01 to 2262-04-11T23:47:16.854775807. A
 REAL takes NaN and infinity, but a finite number beyond its range is `BadValue`, not infinity.

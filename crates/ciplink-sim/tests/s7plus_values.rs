@@ -161,3 +161,109 @@ fn a_dtl_the_plc_holds_that_is_not_a_date_fails_its_tag() {
     assert_eq!(r[0].value, None);
     assert_eq!(r[1].value, Some(Value::Int(44)));
 }
+
+/// A PLC data type with STRUCT members declared inline (not as their own PLC data types), in an optimized and a
+/// standard block, as issue #3 asks for: a STRUCT inside a STRUCT, an array of STRUCT, and a UDT holding one.
+fn inline_config() -> String {
+    let members = r#"{
+      "Rec": "UdtInline",
+      "Loose": {"type": "STRUCT", "members": {
+        "P": {"type": "INT", "value": 11},
+        "Sub": {"type": "STRUCT", "members": {"Z": {"type": "REAL", "value": 0.5}}},
+        "U": "InlineLeaf"}},
+      "LArr": {"type": "ARRAY[0..2] OF STRUCT", "members": {"K": "INT", "On": "BOOL"}},
+      "Recs": "ARRAY[0..1] OF UdtInline",
+      "Tail": {"type": "INT", "value": 77}}"#;
+    format!(
+        r#"{{"s7plus": {{
+          "types": {{
+            "InlineLeaf": {{"members": {{
+              "Code": "INT",
+              "Note": {{"type": "STRUCT", "members": {{"Lvl": "INT", "On": "BOOL"}}}}}}}},
+            "UdtInline": {{"members": {{
+              "Head": "INT",
+              "Inner": {{"type": "STRUCT", "members": {{
+                "A": "INT", "R": "ARRAY[0..2] OF REAL", "F": "BOOL", "S": "STRING[8]",
+                "Deep": {{"type": "STRUCT", "members": {{"B": "BOOL", "D": "DINT"}}}}}}}},
+              "Arr": {{"type": "ARRAY[0..1] OF STRUCT", "members": {{"X": "INT", "Y": "REAL"}}}},
+              "Leaf": "InlineLeaf",
+              "Tail": "INT"}}}}}},
+          "dbs": [
+            {{"name": "Opt", "number": 1, "members": {members}}},
+            {{"name": "Std", "number": 2, "optimized": false, "members": {members}}}]}}}}"#
+    )
+}
+
+#[test]
+fn inline_structs_in_udts_and_blocks_read_as_nested_structures() {
+    let sim = S7PlusSimulator::from_json(&inline_config()).expect("config");
+    let server = sim.serve("127.0.0.1:0").expect("serve");
+    let d = open(&server);
+    let json = |v: &Value| serde_json::to_value(v).expect("json");
+    // (the simulator gives a UDT's members no start values: zeros)
+    let leaf = serde_json::json!({"Code": 0, "Note": {"Lvl": 0, "On": false}});
+    let udt = serde_json::json!({
+        "Head": 0,
+        "Inner": {"A": 0, "R": [0.0, 0.0, 0.0], "F": false, "S": "", "Deep": {"B": false, "D": 0}},
+        "Arr": [{"X": 0, "Y": 0.0}, {"X": 0, "Y": 0.0}],
+        "Leaf": leaf,
+        "Tail": 0});
+    for db in ["Opt", "Std"] {
+        let at = |m: &str| format!("{db}.{m}");
+        assert_eq!(json(&read(&d, &at("Rec")).0), udt, "{db}");
+        assert_eq!(
+            json(&read(&d, &at("Loose")).0),
+            serde_json::json!({"P": 11, "Sub": {"Z": 0.5}, "U": leaf}),
+            "{db}"
+        );
+        assert_eq!(
+            json(&read(&d, &at("LArr")).0),
+            serde_json::json!([{"K": 0, "On": false}, {"K": 0, "On": false}, {"K": 0, "On": false}]),
+            "{db}"
+        );
+        assert_eq!(
+            json(&read(&d, &at("Recs")).0),
+            serde_json::json!([udt, udt]),
+            "{db}"
+        );
+        // members and elements below an inline STRUCT, and a write to one read back in its whole UDT
+        assert_eq!(read(&d, &at("Rec.Inner.Deep.D")).0, Value::DInt(0), "{db}");
+        assert_eq!(
+            read(&d, &at("Recs[1].Inner.R[2]")).0,
+            Value::Real(0.0),
+            "{db}"
+        );
+        let r = d
+            .write(&[(at("Rec.Inner.Deep.D").as_str(), Value::DInt(42))])
+            .expect("write")
+            .remove(0);
+        assert!(r.error.is_none(), "{db}: {:?}", r.error);
+        assert_eq!(
+            json(&read(&d, &at("Rec.Inner")).0)["Deep"],
+            serde_json::json!({"B": false, "D": 42}),
+            "{db}"
+        );
+    }
+    // every inline STRUCT is a type of its own, named after where it is declared; a data block's type after it
+    let types = d.data_types();
+    let names: Vec<&String> = types.keys().collect();
+    for name in [
+        "UdtInline_Inner_Struct",
+        "UdtInline_Inner_Deep_Struct",
+        "UdtInline_Arr_Struct",
+        "InlineLeaf_Note_Struct",
+        "Opt",
+        "Opt_Loose_Struct",
+        "Opt_Loose_Sub_Struct",
+        "Opt_LArr_Struct",
+        "Std_Loose_Struct",
+    ] {
+        assert!(types.contains_key(name), "{name}: {names:?}");
+    }
+    assert!(!names.iter().any(|n| n.starts_with("0x")), "{names:?}");
+    assert_eq!(
+        read(&d, "Opt.Rec.Inner.Deep").1,
+        "UdtInline_Inner_Deep_Struct"
+    );
+    assert_eq!(read(&d, "Std.LArr").1, "Std_LArr_Struct[3]");
+}

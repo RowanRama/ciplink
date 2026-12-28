@@ -512,7 +512,9 @@ fn per_item_errors_leave_the_other_items_alone() {
     assert!(w[1].is_ok(), "{:?}", w[1].error);
     assert_eq!(w[2].error_kind(), Some(ErrorKind::BadValue));
     assert_eq!(w[3].error_kind(), Some(ErrorKind::BadValue));
-    assert_eq!(w[4].error_kind(), Some(ErrorKind::BadRequest));
+    assert_eq!(w[4].error_kind(), Some(ErrorKind::BadValue));
+    let message = &w[4].error.as_ref().expect("error").message;
+    assert!(message.contains("member Speed is missing"), "{message}");
     assert_eq!(w[5].error_kind(), Some(ErrorKind::BadRequest));
     assert_eq!(w[6].error_kind(), Some(ErrorKind::BadValue));
     assert_eq!(w[7].error_kind(), Some(ErrorKind::NotFound));
@@ -1011,6 +1013,162 @@ fn a_large_array_of_structures_is_read_element_by_element() {
     let e = r[0].error.as_ref().expect("an error");
     assert_eq!(e.kind, ErrorKind::Device);
     assert!(e.message.contains("Plant.Parts[3]"), "{}", e.message);
+    d.close().expect("close");
+}
+
+/// The same value with every leaf changed.
+fn varied(v: &Value) -> Value {
+    match v {
+        Value::Struct(m) => Value::Struct(m.iter().map(|(k, v)| (k.clone(), varied(v))).collect()),
+        Value::Array(items) => Value::Array(items.iter().map(varied).collect()),
+        Value::Bool(b) => Value::Bool(!b),
+        Value::Int(i) => Value::Int(i + 21),
+        Value::Real(r) => Value::Real(r + 0.5),
+        Value::String(t) if t.contains('T') => s("2027-03-04T05:06:07.000000008"),
+        Value::String(t) => s(&format!("{t}ab")),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn whole_structures_are_written_in_both_block_kinds() {
+    let members = r#"{"Unit": "Unit", "Units": "ARRAY[0..2] OF Unit", "Stamps": "ARRAY[0..1] OF DTL",
+        "Loose": {"type": "STRUCT", "members": {"A": "BOOL", "B": "BOOL", "N": "INT", "Bits": "ARRAY[0..8] OF BOOL"}}}"#;
+    let (sim, server) = start(&format!(
+        r#"{{"s7plus": {{
+        "types": {{"Axis": {{"members": {{"Pos": "INT", "Ready": "BOOL"}}}},
+                  "Unit": {{"members": {{"On": "BOOL", "Axes": "ARRAY[1..2] OF Axis", "Names": "ARRAY[0..1] OF STRING[5]",
+                      "Wide": "WSTRING[4]", "At": "DTL", "Speeds": "ARRAY[0..1, 0..1] OF REAL"}}}}}},
+        "dbs": [{{"name": "Opt", "number": 1, "members": {members}}},
+                {{"name": "Std", "number": 2, "optimized": false, "members": {members}}}]
+    }}}}"#
+    ));
+    for db in ["Opt", "Std"] {
+        for name in [
+            "Unit.At",
+            "Units[0].At",
+            "Units[1].At",
+            "Units[2].At",
+            "Stamps[0]",
+            "Stamps[1]",
+        ] {
+            sim.set_value(&format!("{db}.{name}"), &json!("2026-11-18T16:34:46"))
+                .expect("a date");
+        }
+    }
+    let d = open(&server);
+    for db in ["Opt", "Std"] {
+        for name in ["Unit", "Units[1]", "Loose"] {
+            let tag = format!("{db}.{name}");
+            let before = value(&d, &format!("{db}.Units"));
+            let new = varied(&value(&d, &tag));
+            let w = d.write(&[(tag.as_str(), new.clone())]).expect("write");
+            assert!(w[0].is_ok(), "{tag}: {:?}", w[0].error);
+            assert_eq!(value(&d, &tag), new, "{tag}");
+            let (Value::Array(before), Value::Array(after)) =
+                (before, value(&d, &format!("{db}.Units")))
+            else {
+                panic!("an array")
+            };
+            assert_eq!((&after[0], &after[2]), (&before[0], &before[2]), "{tag}");
+        }
+        assert_eq!(value(&d, &format!("{db}.Unit.Axes[2].Pos")), Value::Int(21));
+        assert_eq!(value(&d, &format!("{db}.Loose.Bits[8]")), Value::Bool(true));
+        // one element of an array of DTL
+        let (tag, at) = (
+            format!("{db}.Stamps[1]"),
+            s("2027-03-04T05:06:07.000000008"),
+        );
+        let w = d.write(&[(tag.as_str(), at.clone())]).expect("write");
+        assert!(w[0].is_ok(), "{tag}: {:?}", w[0].error);
+        assert_eq!(value(&d, &tag), at);
+    }
+    // members missing, unknown or out of range: nothing is written, and the error names the member
+    let Value::Struct(unit) = value(&d, "Std.Unit") else {
+        panic!("a struct")
+    };
+    let mut short = unit.clone();
+    short.shift_remove("At");
+    let mut extra = unit.clone();
+    extra.insert("Nope".into(), Value::Int(1));
+    let mut long = unit.clone();
+    long.insert("Names".into(), Value::Array(vec![s("ok"), s("too long")]));
+    for (bad, why) in [
+        (short, "member At is missing"),
+        (extra, "no member Nope"),
+        (long, "Std.Unit.Names[element 1]"),
+    ] {
+        let w = d.write(&[("Std.Unit", Value::Struct(bad))]).expect("write");
+        let e = w[0].error.as_ref().expect("refused");
+        assert_eq!(e.kind, ErrorKind::BadValue);
+        assert!(e.message.contains(why), "{}", e.message);
+    }
+    assert_eq!(value(&d, "Std.Unit"), Value::Struct(unit.clone()));
+    // the type changed in the PLC: browsed again, then written
+    let version = d.tags_version();
+    assert!(sim.change_type("Unit"));
+    let new = varied(&Value::Struct(unit));
+    let w = d.write(&[("Std.Unit", new.clone())]).expect("write");
+    assert!(w[0].is_ok(), "{:?}", w[0].error);
+    assert_eq!(d.tags_version(), version + 1);
+    assert_eq!(value(&d, "Std.Unit"), new);
+    d.close().expect("close");
+}
+
+#[test]
+fn an_array_of_structures_in_a_standard_block_is_one_byte_range() {
+    let (sim, server) = start(
+        r#"{"s7plus": {
+        "types": {"Axis": {"members": {"Pos": "INT", "Ready": "BOOL"}},
+                  "Unit": {"members": {"Id": "INT", "Axes": "ARRAY[1..3] OF Axis"}}},
+        "dbs": [{"name": "Std", "number": 4, "optimized": false, "members": {
+            "Id": "INT", "Axes": "ARRAY[1..20] OF Axis", "Timers": "ARRAY[0..1] OF IEC_TIMER", "Units": "ARRAY[0..1] OF Unit"}}]
+    }}"#,
+    );
+    sim.set_value("Std.Axes[20]", &json!({"Pos": -7, "Ready": true}))
+        .expect("set");
+    sim.set_value("Std.Units[1].Axes[3].Pos", &json!(33))
+        .expect("set");
+    let d = open(&server);
+    sim.record(true);
+    let tags = ["Std.Axes", "Std.Units[1].Axes", "Std.Axes[20]"];
+    let r = d.read(&tags).expect("read");
+    let sizes: Vec<u32> = requests(&sim, function::GET_MULTI_VARIABLES)
+        .iter()
+        .map(|p| item_count(p))
+        .collect();
+    assert_eq!(sizes, vec![4], "one item per tag and the timestamp");
+    let Some(Value::Array(axes)) = &r[0].value else {
+        panic!("Axes: {:?}", r[0].error)
+    };
+    assert_eq!(axes.len(), 20);
+    assert_eq!(Some(&axes[19]), r[2].value.as_ref());
+    let Value::Struct(last) = &axes[19] else {
+        panic!("a struct")
+    };
+    assert_eq!(
+        (&last["Pos"], &last["Ready"]),
+        (&Value::Int(-7), &Value::Bool(true))
+    );
+    let Some(Value::Array(nested)) = &r[1].value else {
+        panic!("Units[1].Axes: {:?}", r[1].error)
+    };
+    let Value::Struct(third) = &nested[2] else {
+        panic!("a struct")
+    };
+    assert_eq!(third["Pos"], Value::Int(33));
+    // a download is noticed by the timestamp: browsed again, then read
+    let version = d.tags_version();
+    sim.change_program();
+    assert_eq!(value(&d, "Std.Axes"), Value::Array(axes.clone()));
+    assert_eq!(d.tags_version(), version + 1);
+    // an injected fault on the array hits its byte range
+    sim.inject(S7PlusFault::ItemError {
+        tag: "Std.Axes".into(),
+        code: 0x8104_8800_0000_FF80,
+    });
+    let r = d.read(&["Std.Axes"]).expect("read");
+    assert_eq!(r[0].error.as_ref().map(|e| e.kind), Some(ErrorKind::Device));
     d.close().expect("close");
 }
 

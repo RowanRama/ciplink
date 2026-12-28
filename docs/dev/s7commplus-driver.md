@@ -25,7 +25,7 @@ committed; every example on this page is invented.
 | Batching | At most `max_read` items per GetMultiVariables and `max_write` per SetMultiVariables, both read from system limits LIDs 1000 / 1001 at connect (100 on the bench CPU; 100 if the limits read fails). Writes are also capped at 60,000 encoded bytes per request (one frame, spec 5). |
 | Reads merge | `merges_reads()` is true: item failures are per item, so one caller's bad tag never fails another's. |
 | Values | Onto the existing `Value` enum; no new variant. BYTE/WORD/DWORD/LWORD as `USInt`/`UInt`/`UDInt`/`ULInt`, TIME and S5TIME as `DInt` ms, LTIME as `LInt` ns, every date/time-of-day type as an ISO 8601 `String`, STRING/WSTRING/CHAR/WCHAR as `String`, whole structs as `Struct`, arrays as `Array`. `data_type` carries the S7 type name (`"WORD"`, `"DTL"`, `"REAL[50]"`). |
-| Writes | Scalars, strings, date/time types, DTL, array elements and whole elementary arrays (not BOOL arrays). Whole structs and whole BOOL arrays are refused locally (`BadRequest`, "write the members / elements"): both are untested on a CPU (spec 17.3). |
+| Writes | Scalars, strings, date/time types, DTL, array elements and whole elementary arrays (not BOOL arrays). A whole STRUCT / UDT, or an element of an array of them, is read first and written back with its type, timestamp, flags and size (spec 17.3); every member must be given. Whole BOOL arrays are refused locally (`BadRequest`, "write the elements"): untested on a CPU. |
 | TLS | rustls 0.23, `ring` provider, TLS 1.3 only, AES-256-GCM and AES-128-GCM, no SNI (IP server name), no ALPN, no resumption. Chain and name checks off; the TLS 1.3 CertificateVerify signature is still checked. The certificate's SHA-256 fingerprint is exposed; option `tls_fingerprint` pins it (mismatch fails `open`). |
 | Browse | On `open` by default (`init_tags`, as Logix): DB list (filtered Explore), DB type RIDs (LID 1 reads), all type info (Explore RID 537), the three captured requests byte for byte. With `init_tags = false`, the first request that needs a name browses. |
 | Reconnect | Full new link (COTP, InitSsl, TLS, session). The symbol table is kept unless the session's ServerSessionVersion changed. Item errors that mean "program changed" (CRC mismatch -17, LID missing -255) re-browse once (at most once a minute) and send the failed items again once, reads and writes alike. A request refused whole (a negative return value without item errors) fails each of its items and keeps the link. |
@@ -399,7 +399,7 @@ the counts.
 2. Walk members by name in the current type. For `[i]` or `[i,j,..]` on an array member: check the bounds against
    `lower_bounds` / `dims` (outside: `NotFound`, nothing sent), then add **one** LID = the zero-based linear index
    (last dimension varies fastest, spec 11.6 [R] for n > 1). An element of an array of structures then gets the
-   literal LID `1` before its member LID (spec 11.6).
+   literal LID `1` before its member LID, but not when the whole element is read (spec 11.6).
 3. Address: area (0x8A0E0000 + DB number, or 80 / 81 / 82), sub-area (2550 for a DB, 3736 for an area), LIDs.
 4. CRC (spec 11.7): if no segment has an index, CRC-32 (poly 0xF4ACFB13, init 0, MSB first, no final XOR) over
    member CRC 1 as 4 bytes LE, then for each further segment `89` + its member CRC LE. The member CRCs come from
@@ -438,7 +438,7 @@ A whole-call `Err` (link lost, malformed reply) fails every caller of a merged r
 write(items):
   browse first if needed; resolve each name
   encode each value for its leaf type (values.rs); a value that does not fit: BadValue, not sent;
-      whole struct (except DTL) or whole BOOL array: BadRequest, not sent
+      whole timer, FB instance or BOOL array: BadRequest, not sent
   chunk by max_write items and 60,000 encoded bytes
   per chunk: SetMultiVariables (object ID 0, addresses, then values numbered 1..n, fill 00, qualifier,
              set-integrity); response error list -> TagError per failed item
@@ -495,7 +495,7 @@ integer type, any number for REAL / LREAL, `Bool` or 0 / 1 for BOOL; out of rang
 | Item error -17 (CRC mismatch) | `TableChanged` (a read retries once after a browse) |
 | Any other item error | `Device`, message `"S7 item error 0x814E88000962FF01 (-255)"` style; `status`/`ext` None (they are CIP fields) |
 | Name not in the tree, index outside the bounds | `NotFound`, not sent |
-| Bad name syntax; whole-struct or whole-BOOL-array write | `BadRequest`, not sent |
+| Bad name syntax; whole-timer or whole-BOOL-array write | `BadRequest`, not sent |
 | Value does not fit the type | `BadValue`, not sent |
 | COTP DR on connect | `open` returns Ok(false) |
 | Pin mismatch | `Error::Comm`, link not made |
@@ -812,8 +812,8 @@ Done after the bench run, from the spec only and tested against the simulator (n
 
 - **Arrays of structures refused whole (-47).** Spec 11.6: a whole array of structs in an optimized DB gave item
   error 0x800989000C18FFD1 while its elements read. When a read item fails with low word -47 and names a whole
-  one-dimensional array of structures, the driver reads its elements (element LID, then the literal `1`, as any
-  element) in requests of `max_read`, and returns the array as usual; one failing element fails the array, with
+  one-dimensional array of structures, the driver reads its elements (array LID, then the element's index) in
+  requests of `max_read`, and returns the array as usual; one failing element fails the array, with
   the element in the message. The simulator refuses whole struct arrays above `max_struct_array_bytes`.
 - **FB instances (offset-info type 15).** The bench saw a whole FB instance come back as a normal struct of
   element IDs, which the driver could only return generically. No guess is made about those element IDs: a name
