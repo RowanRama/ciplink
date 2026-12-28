@@ -1,6 +1,6 @@
 # Release History
 
-## Unreleased
+## ciplink 0.4.1
 
 - :sparkles: S7comm-plus: a STRUCT declared inline in a UDT or data block (not as a UDT of its own) has a type name
   from where it is, `MyUdt_Inner_Struct` (`MyUdt_Inner_Deep_Struct` for one inside it, `MyDB_Loose_Struct` in a
