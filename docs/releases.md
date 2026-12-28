@@ -14,6 +14,12 @@
   debug build). (#6)
 - :bug: Logix trends: `trend()` with a `duration` too long for the clock (`Duration::MAX`) panicked after the trend
   started in the controller, leaving it there. Such a duration now means no deadline. (#7)
+- :sparkles: Logix: `read_planned(*tags, together=[...])` reads a structure once instead of several of its members (or a
+  range instead of several elements) when that is cheaper at the connection's size; `together` names structures whose
+  members must come from one reply, else they get an error. In every binding. It is the tag server's read planner, now
+  in the core. See [Planned reads](reading-writing.md#planned-reads).
+- :bug: Tag server: `LEN` or `DATA` of a string inside a structure made the read planner read the structure for
+  nothing, then its members one by one.
 
 ## ciplink 0.4.0
 

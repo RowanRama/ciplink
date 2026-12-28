@@ -281,6 +281,9 @@ class LogixTest {
             assertFalse(plc.checkTagTable());
             assertEquals("dint1.@Description", plc.getTagDescription("dint1").name());
             assertEquals(2, plc.getTagDescriptions("dint1", "int1").size());
+            List<String> tags = List.of("udt1.dint", "udt1.real");
+            assertEquals(plc.read("udt1.dint", "udt1.real"), plc.readPlanned(tags));
+            assertEquals(plc.read("udt1.dint", "udt1.real"), plc.readPlanned(tags, "udt1"));
             assertNotNull(plc.authenticateMetadata());
         }
     }

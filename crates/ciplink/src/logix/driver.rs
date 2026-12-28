@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
@@ -25,6 +25,7 @@ use crate::codes::{class, general_status, service};
 use crate::epath::{LogicalValue, Segment};
 use crate::identity::{ListIdentity, ModuleIdentity};
 use crate::logix::aoi::AppliedProbes;
+use crate::logix::planned::Plans;
 use crate::logix::types::{
     DataType, MemberInfo, ModuleInfo, ProgramInfo, ScopeInfo, Symbol, TagDef, TagInfo,
     TemplateMakeup, split_tag_name, tag_info, tag_key,
@@ -1055,23 +1056,25 @@ pub struct LogixDriver {
     pub(crate) session: Session<Logix>,
     definitions: Arc<AtomicU64>,
     link: Arc<LinkFlags>,
+    /// The plans of [`read_planned`](LogixDriver::read_planned).
+    pub(super) plans: Mutex<Plans>,
 }
 
 /// What [`LogixDriver`]'s accessors read without waiting for the request in flight: published by the session
 /// after every request (and by the setters), so they never wait for I/O such as a reconnect or an upload.
 pub(crate) struct LogixFacts {
-    connection_size: u16,
+    pub(super) connection_size: u16,
     socket_timeout: Option<Duration>,
     info: ControllerInfo,
     micro800: bool,
     use_instance_ids: bool,
     tag_table_version: Option<TagTableVersion>,
     /// `definitions` at the time `tags`, `data_types` and `probes` were taken.
-    definitions: u64,
+    pub(super) definitions: u64,
     tags_generation: u64,
-    tags: Arc<IndexMap<String, TagDef>>,
+    pub(super) tags: Arc<IndexMap<String, TagDef>>,
     data_types: Arc<IndexMap<Option<String>, Arc<DataType>>>,
-    probes: Arc<AppliedProbes>,
+    pub(super) probes: Arc<AppliedProbes>,
 }
 
 impl Protocol for Logix {
@@ -1225,6 +1228,7 @@ impl LogixDriver {
         Ok(LogixDriver {
             definitions: Arc::clone(&state.definitions),
             link: state.conn.link(),
+            plans: Mutex::default(),
             session: Session::new(state, session),
         })
     }

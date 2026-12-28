@@ -322,6 +322,10 @@ public sealed class LogixInfoTests
         Assert.False(plc.CheckTagTable());
         Assert.Equal("dint1.@Description", plc.GetTagDescription("dint1").Name);
         Assert.Equal(2, plc.GetTagDescriptions(new[] { "dint1", "int1" }).Count);
+        var tags = new[] { "udt1.dint", "udt1.real" };
+        Assert.Equal(plc.Read(tags).Select(t => t.Value), plc.ReadPlanned(tags).Select(t => t.Value));
+        Assert.Equal(plc.Read(tags).Select(t => t.Value), plc.ReadPlanned(tags, "udt1").Select(t => t.Value));
+        Assert.NotNull(plc.ReadPlanned(new[] { "dint1" }, "dint1")[0].Error);
         Assert.NotNull(plc.AuthenticateMetadata());
     }
 }

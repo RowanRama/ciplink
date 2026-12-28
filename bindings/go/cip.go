@@ -390,6 +390,23 @@ func (d *LogixDriver) TagTableVersion() ([]int64, error) {
 	})
 }
 
+// ReadPlanned reads tags like Read, but reads a structure (or a range of an array) once instead of several of its
+// members when that is cheaper at the connection's size. together names structures whose requested members must come
+// from one reply, whatever it costs; if they cannot, those tags get an error.
+func (d *LogixDriver) ReadPlanned(tags []string, together ...string) ([]Tag, error) {
+	arr, n, release := cStrings(tags)
+	defer release()
+	whole, wholeN, releaseWhole := cStrings(together)
+	defer releaseWhole()
+	text, err := d.callJSON(func(h *C.CiplinkDriver, out **C.char) C.enum_CiplinkStatus {
+		return C.ciplink_read_planned(h, arr, n, whole, wholeN, out)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return parseTags(text)
+}
+
 // TagDescriptions reads the Descriptions of tags; each Tag's Value is the text. language is the language code
 // (0x7F for the project default); encoding "" for utf-8, or "ascii", "latin-1" or "cp1252".
 func (d *LogixDriver) TagDescriptions(tags []string, language uint16, encoding string) ([]Tag, error) {

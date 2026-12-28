@@ -112,6 +112,30 @@ number of elements, counted across all dimensions of a multi-dimensional array i
 
 A whole structure can be read as long as none of its members has External Access *None*.
 
+### Planned reads
+
+`read` requests exactly the tags you name. `read_planned` returns the same results but chooses the requests: several
+members of one structure, or elements of one array, are read through one read of the structure or range when that is
+cheaper.
+
+```python
+plc.read_planned("Line1.Motor.Speed", "Line1.Motor.Current", "Line1.Ready")
+plc.read_planned("Tank.Level", "Tank.Setpoint", together=["Tank"])   # always from one reply
+```
+
+- **The choice.** A read costs about as much time as 450 reply bytes. A structure is read whole when it adds at most
+  that many bytes for each read it saves, and never when the call would then need more packets of the
+  `connection_size` in use.
+- **`together`** names structures (`Tank`, `Line1.Motor`, `Tanks[3]`) whose requested members must come from one reply,
+  whatever it costs. If they cannot (the structure is bigger than a reply, holds an AOI with local tags, or a member the
+  controller does not let out), those tags get an error, never values from different replies.
+- **One reply is not one scan.** The controller may answer in the middle of a program scan. If the values must be from
+  the same scan, have the program copy them to a buffer structure with a handshake.
+- A structure the controller refuses to read whole is read by its members, and not tried whole again until the tag
+  definitions change. With `lazy_tags`, the first call reads tags it does not know yet one by one.
+
+It is on the Logix driver in every language ([API overview](api.md)).
+
 ## Write
 
 Write a tag and its value, or several pairs at once. Integers and floats are range-checked against the tag's type

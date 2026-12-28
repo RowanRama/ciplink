@@ -239,6 +239,9 @@ internal static partial class Native
     [LibraryImport(Lib)]
     internal static partial int ciplink_tag_table_version(DriverHandle handle, out IntPtr json);
 
+    [LibraryImport(Lib)]
+    internal static partial int ciplink_read_planned(DriverHandle handle, IntPtr[] tags, nuint count, IntPtr[] together, nuint togetherCount, out IntPtr json);
+
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int ciplink_get_tag_descriptions(DriverHandle handle, IntPtr[] tags, nuint count, ushort language, string? encoding, out IntPtr json);
 

@@ -1769,6 +1769,23 @@ impl PyLogixDriver {
         session::write(py, &self.inner, items)
     }
 
+    fn read_planned<'py>(
+        &self,
+        py: Python<'py>,
+        tags: Vec<String>,
+        together: Vec<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        sync_log_level(py);
+        let results = py
+            .detach(|| {
+                let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+                let together: Vec<&str> = together.iter().map(String::as_str).collect();
+                self.inner.read_planned(&tags, &together)
+            })
+            .py()?;
+        tag_results(py, &results)
+    }
+
     #[pyo3(signature = (tag_names, language=DEFAULT_LANGUAGE, encoding="utf-8"))]
     fn get_tag_descriptions<'py>(
         &self,

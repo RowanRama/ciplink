@@ -33,6 +33,7 @@ and the CIP drivers' connection settings, generic messages and browsing (`connec
 | `OpcUaDriver(url, **options)` | `OpcUaDriver::new(url, OpcUaOptions)` (feature `opcua`) | `new OpcUaDriver(url, OpcUaOptions)` | `new OpcUaDriver(url, OpcUaOptions)` | `ciplink::OpcUa(url, options_json)` | `ciplink_opcua_new` (see [OPC UA](#opc-ua-c-c-and-c)) |
 | `open()`, `close()` | `open()`, `close()` | `Open()`, `Close()` | `open()`, `disconnect()` / `close()` | `open()`, `close()` | `ciplink_open`, `ciplink_close` |
 | `read(*tags)` | `read(&[tags])` | `Read(params tags)` | `read(tags...)` | `read({tags})`, `read_tag` | `ciplink_read` |
+| `read_planned(*tags, together=)` | `read_planned(&[tags], &[together])` | `ReadPlanned(tags, params together)` | `readPlanned(tags, together...)` | `read_planned({tags}, {together})` | `ciplink_read_planned` |
 | `write(*(tag, value))` | `write(&[(tag, Value)])` | `Write(params (tag, value))` | `write(Map.entry(tag, value)...)` | `write({{tag, value}})`, `write_tag` | `ciplink_write` |
 | `tags`, `data_types`, `info` | `tags()`, `data_types()`, `info()` (a `ControllerInfo`) | `Tags()`, `DataTypes()`, `Info()` | `tags()`, `dataTypes()`, `info()` | `tags_json()`, `data_types_json()`, `info_json()` | `ciplink_tags`, `ciplink_data_types`, `ciplink_info` |
 | `get_tag_list(program)` | `get_tag_list(program, cache, filter)` | `TagList(program)` | `tagList(program, cache, filter)` | `tag_list_json(program)` | `ciplink_tag_list` |
