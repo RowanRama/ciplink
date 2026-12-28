@@ -7,6 +7,7 @@ mod cache_file;
 pub mod descriptions;
 pub mod driver;
 pub mod metadata;
+mod planned;
 pub mod rw;
 pub mod tag_cache;
 pub mod trend;

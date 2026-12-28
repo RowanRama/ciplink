@@ -187,6 +187,16 @@ describe('values', () => {
     await plc.close()
   })
 
+  test('a planned read gives what a read gives', async () => {
+    const plc = await openPlc()
+    const tags = ['udt1.dint', 'udt1.real']
+    const plain = await plc.read(tags)
+    assert.deepEqual(await plc.readPlanned(tags), plain)
+    assert.deepEqual(await plc.readPlanned(tags, ['udt1']), plain)
+    assert.equal((await plc.readPlanned(['dint1'], ['dint1']))[0].ok, false)
+    await plc.close()
+  })
+
   test('metadata authentication with caller credentials', async () => {
     const fixture = JSON.parse(
       readFileSync(join(repo, 'crates', 'ciplink', 'tests', 'fixtures', 'logix_descriptions.json'), 'utf8'),

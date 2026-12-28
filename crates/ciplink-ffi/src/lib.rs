@@ -1353,6 +1353,31 @@ fn text_encoding(name: Option<&str>) -> FfiResult<TextEncoding> {
     }
 }
 
+/// Reads `count` tags as [`ciplink_read`] does, but chooses what to request (Logix `read_planned`): members of one
+/// structure, or elements of one atomic array, are read through one read when that is cheaper at the connection's
+/// size. `together` names `together_count` structures (NULL and 0 for none) whose requested members must come from one
+/// reply, whatever it costs; if they cannot, those tags get an error.
+///
+/// # Safety
+/// `tags` points to `count` and `together` to `together_count` NUL-terminated strings; `out_json` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ciplink_read_planned(
+    handle: *const CiplinkDriver,
+    tags: *const *const c_char,
+    count: usize,
+    together: *const *const c_char,
+    together_count: usize,
+    out_json: *mut *mut c_char,
+) -> CiplinkStatus {
+    with_handle(handle, |h| {
+        check_out(out_json)?;
+        let names = arg_names(tags, count)?;
+        let together = arg_names(together, together_count)?;
+        let results = logix(h, "read_planned")?.read_planned(&names, &together)?;
+        put_string(out_json, to_json(&results))
+    })
+}
+
 /// Reads the Descriptions of `count` tags (Logix `get_tag_descriptions`) into a JSON array of tag results whose
 /// value is the Description text. `language` is the language code (0x7F for the project default); `encoding` is
 /// NULL for utf-8, or `ascii`, `latin-1` or `cp1252`.

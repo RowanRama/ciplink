@@ -44,6 +44,19 @@ def plc(sim):
         yield plc
 
 
+# ---- planned reads
+
+
+def test_read_planned_gives_what_read_gives(plc):
+    tags = ("udt1.dint", "udt1.dint.3", "udt1.real", "dint1")
+    assert plc.read_planned(*tags) == plc.read(*tags)
+    assert plc.read_planned(*tags, together=["udt1"]) == plc.read(*tags)
+    assert plc.read_planned("udt1.dint", together="udt1") == plc.read("udt1.dint")
+    assert plc.read_planned() == []
+    refused = plc.read_planned("dint1", together=["dint1"])
+    assert refused.value is None and "in one reply" in refused.error
+
+
 # ---- asyncio reads and writes
 
 

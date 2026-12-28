@@ -18,6 +18,8 @@ pub mod modbus;
 #[cfg(feature = "opcua")]
 pub mod opcua;
 pub mod packets;
+#[doc(hidden)]
+pub mod planner;
 pub mod reader;
 pub mod s7;
 pub mod s7plus;
@@ -26,6 +28,8 @@ pub mod slc;
 pub mod status;
 #[allow(missing_docs, unreachable_patterns)]
 mod tables;
+#[doc(hidden)]
+pub mod tagpath;
 pub mod transport;
 pub mod types;
 mod value;

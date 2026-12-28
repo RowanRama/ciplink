@@ -661,6 +661,15 @@ public sealed class LogixDriver : Driver
         }
     }
 
+    /// <summary>Reads tags like Read, but reads a structure (or a range of an array) once instead of several of its
+    /// members when that is cheaper at the connection's size.</summary>
+    /// <param name="tags">The tags.</param>
+    /// <param name="together">Structures whose requested members must come from one reply, whatever it costs; if they
+    /// cannot, those tags get an error.</param>
+    public IReadOnlyList<Tag> ReadPlanned(string[] tags, params string[] together) =>
+        WithNames(tags, ptrs => WithNames(together, whole => Values.ParseTags(Native.CallJson((out IntPtr j) =>
+            Native.ciplink_read_planned(Handle, ptrs, (nuint)ptrs.Length, whole, (nuint)whole.Length, out j)))));
+
     /// <summary>Reads the Description of one tag; the value is the text.</summary>
     public Tag GetTagDescription(string tag, ushort language = 0x7F, string encoding = "utf-8") =>
         GetTagDescriptions(new[] { tag }, language, encoding)[0];

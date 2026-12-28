@@ -248,6 +248,15 @@ export class LogixDriver extends CipCommon {
     )
   }
 
+  /**
+   * Reads tags like `read`, but reads a structure (or a range of an array) once instead of several of its members when
+   * that is cheaper at the connection's size. `together` names structures whose requested members must come from one
+   * reply, whatever it costs; if they cannot, those tags get an error.
+   */
+  readPlanned(tags: string[], together: string[] = []): Promise<Tag[]> {
+    return call(() => this.native.readPlanned(tags, together))
+  }
+
   /** Reads the Description of one tag; the value is the text. */
   async getTagDescription(tag: string, language = 0x7f, encoding = 'utf-8'): Promise<Tag> {
     return (await this.getTagDescriptions([tag], language, encoding))[0]

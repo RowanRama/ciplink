@@ -402,6 +402,20 @@ enum CiplinkStatus ciplink_check_tag_table(const struct CiplinkDriver *handle,
 enum CiplinkStatus ciplink_tag_table_version(const struct CiplinkDriver *handle,
                                              char **out_json);
 
+// Reads `count` tags as [`ciplink_read`] does, but chooses what to request (Logix `read_planned`): members of one
+// structure, or elements of one atomic array, are read through one read when that is cheaper at the connection's
+// size. `together` names `together_count` structures (NULL and 0 for none) whose requested members must come from one
+// reply, whatever it costs; if they cannot, those tags get an error.
+//
+// # Safety
+// `tags` points to `count` and `together` to `together_count` NUL-terminated strings; `out_json` is writable.
+enum CiplinkStatus ciplink_read_planned(const struct CiplinkDriver *handle,
+                                        const char *const *tags,
+                                        size_t count,
+                                        const char *const *together,
+                                        size_t together_count,
+                                        char **out_json);
+
 // Reads the Descriptions of `count` tags (Logix `get_tag_descriptions`) into a JSON array of tag results whose
 // value is the Description text. `language` is the language code (0x7F for the project default); `encoding` is
 // NULL for utf-8, or `ascii`, `latin-1` or `cp1252`.
