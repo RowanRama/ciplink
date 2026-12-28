@@ -400,11 +400,10 @@ impl Device {
 
     /// An `item_error` fault on this address.
     fn item_fault(&self, address: &Address) -> Option<u64> {
-        self.faults.items.iter().find_map(|(tag, code)| {
-            let a = self.model.address(tag).ok()?;
-            (a.area == address.area && a.sub_area == address.sub_area && a.lids == address.lids)
-                .then_some(*code)
-        })
+        self.faults
+            .items
+            .iter()
+            .find_map(|(tag, code)| self.model.names(tag, address).then_some(*code))
     }
 
     fn items_reply(

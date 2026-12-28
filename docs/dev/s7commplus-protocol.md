@@ -911,6 +911,19 @@ The time zone of DT, DTL and LDT values (PLC local time or UTC) is not stated on
   for 10 elements: padded to 8) on the simulator, where the CPU above sent bytes.
 * **Multi-dimensional arrays of structs** (offset-info type 7 in a struct, 14 in a DB) [S]: as one-dimensional ones;
   an element is the array LID, the linear index, the literal LID `1`, then the member LID.
+* **Whole element of an array of structs**: array LID, element index, **without** the literal LID `1` (`.C.0`). It
+  returns a plain packed struct (flags 2 or 3), in optimized and standard blocks. [S, PLCSIM Advanced V8] With the
+  literal `1` (`.C.0.1`) many CPUs answer in the array form below, but PLCSIM Advanced V8 (S7-1200 G2 and S7-1500)
+  resets the connection when the block is a standard one and the struct is larger in the optimized layout than in
+  the classic one (several BOOLs, a BOOL array, an array of padded structs). A whole-array read (`.C`) of such a
+  struct in a standard block resets it too. The size rule fits every type tried; it is not proven. A client must
+  not send either.
+* **Byte range of a standard block** [S, PLCSIM Advanced V8]: LID `3` of a DB is its byte image (a Blob), and
+  `3.<offset>.<length>` is a part of it: `8A0E0008.3.4.38` returned the 0x38 bytes from byte 4 on. One LID after the
+  `3` returns a single byte as USInt. A range past the end gives an item error (-61), and so does a range of an
+  optimized block, whose LID `3` is empty. The bytes are in the classic layout (11.8). Nothing in the address checks
+  the program: read LID `6` in the same request, the DB's interface timestamp (attribute 529 of the DB's type), and
+  compare it with the browsed one. ciplink reads a whole array of structs in a standard block this way.
 * **Element or whole array of structs** [C]: the value has flags `10` (array) and datatype `17`, but no
   element count: one packed struct follows whose transport flags have bit 0x400 (0x402 optimized, 0x403 classic),
   then the element size and the total byte count, then the elements back to back. An element read

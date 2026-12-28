@@ -58,6 +58,10 @@ pub mod ids {
     pub const OBJECT_ROOT: u32 = 201;
     pub const SYSTEM_LIMITS: u32 = 1037;
     pub const DB_VALUE_ACTUAL: u32 = 2550;
+    /// LID of a standard DB's byte image; two more LIDs (offset, length) take a part of it.
+    pub const DB_IMAGE_LID: u32 = 3;
+    /// LID of a DB's interface timestamp.
+    pub const DB_TIMESTAMP_LID: u32 = 6;
     pub const CONTROLLER_AREA_VALUE_ACTUAL: u32 = 3736;
     pub const DB_AREA_BASE: u32 = 0x8A0E_0000;
     pub const AREA_I: u32 = 80;

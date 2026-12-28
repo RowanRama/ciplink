@@ -1015,6 +1015,63 @@ fn a_large_array_of_structures_is_read_element_by_element() {
 }
 
 #[test]
+fn an_array_of_structures_in_a_standard_block_is_one_byte_range() {
+    let (sim, server) = start(
+        r#"{"s7plus": {
+        "types": {"Axis": {"members": {"Pos": "INT", "Ready": "BOOL"}},
+                  "Unit": {"members": {"Id": "INT", "Axes": "ARRAY[1..3] OF Axis"}}},
+        "dbs": [{"name": "Std", "number": 4, "optimized": false, "members": {
+            "Id": "INT", "Axes": "ARRAY[1..20] OF Axis", "Timers": "ARRAY[0..1] OF IEC_TIMER", "Units": "ARRAY[0..1] OF Unit"}}]
+    }}"#,
+    );
+    sim.set_value("Std.Axes[20]", &json!({"Pos": -7, "Ready": true}))
+        .expect("set");
+    sim.set_value("Std.Units[1].Axes[3].Pos", &json!(33))
+        .expect("set");
+    let d = open(&server);
+    sim.record(true);
+    let tags = ["Std.Axes", "Std.Units[1].Axes", "Std.Axes[20]"];
+    let r = d.read(&tags).expect("read");
+    let sizes: Vec<u32> = requests(&sim, function::GET_MULTI_VARIABLES)
+        .iter()
+        .map(|p| item_count(p))
+        .collect();
+    assert_eq!(sizes, vec![4], "one item per tag and the timestamp");
+    let Some(Value::Array(axes)) = &r[0].value else {
+        panic!("Axes: {:?}", r[0].error)
+    };
+    assert_eq!(axes.len(), 20);
+    assert_eq!(Some(&axes[19]), r[2].value.as_ref());
+    let Value::Struct(last) = &axes[19] else {
+        panic!("a struct")
+    };
+    assert_eq!(
+        (&last["Pos"], &last["Ready"]),
+        (&Value::Int(-7), &Value::Bool(true))
+    );
+    let Some(Value::Array(nested)) = &r[1].value else {
+        panic!("Units[1].Axes: {:?}", r[1].error)
+    };
+    let Value::Struct(third) = &nested[2] else {
+        panic!("a struct")
+    };
+    assert_eq!(third["Pos"], Value::Int(33));
+    // a download is noticed by the timestamp: browsed again, then read
+    let version = d.tags_version();
+    sim.change_program();
+    assert_eq!(value(&d, "Std.Axes"), Value::Array(axes.clone()));
+    assert_eq!(d.tags_version(), version + 1);
+    // an injected fault on the array hits its byte range
+    sim.inject(S7PlusFault::ItemError {
+        tag: "Std.Axes".into(),
+        code: 0x8104_8800_0000_FF80,
+    });
+    let r = d.read(&["Std.Axes"]).expect("read");
+    assert_eq!(r[0].error.as_ref().map(|e| e.kind), Some(ErrorKind::Device));
+    d.close().expect("close");
+}
+
+#[test]
 fn udt_names_and_block_comments_come_from_the_block_list() {
     let (_sim, server) = start(PROGRAM);
     let d = open(&server);

@@ -504,6 +504,26 @@ pub(crate) fn read_value(
     })
 }
 
+/// The bytes read for the whole array of structures `a` of a standard DB, as the packed value a CPU sends for one.
+pub(crate) fn standard_array(a: &Address, v: &WireValue) -> WireValue {
+    match (
+        v.as_scalar(),
+        a.leaf.layout.relation,
+        a.leaf.layout.struct_size,
+    ) {
+        (Some(Scalar::Blob(b)), Some(id), Some((size, _))) => {
+            WireValue::scalar(Scalar::Struct(Box::new(Struct::Packed {
+                id,
+                timestamp: 0,
+                flags: 0x403,
+                element_size: Some(size),
+                data: b.data.clone(),
+            })))
+        }
+        _ => v.clone(),
+    }
+}
+
 fn decode_array(tree: &SymbolTree, leaf: &Member, v: &WireValue, bad: &Invalid) -> Option<Value> {
     // a whole array of structs: one packed struct holding the elements back to back (codec.rs)
     if let Some(Scalar::Struct(s)) = v.as_scalar()

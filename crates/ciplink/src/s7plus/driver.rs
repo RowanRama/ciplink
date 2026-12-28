@@ -689,30 +689,80 @@ impl S7Plus {
     ) -> Result<Vec<ItemRead>> {
         let mut reads: Vec<Option<ItemRead>> = vec![None; addresses.len()];
         let limit = self.max_read.max(1);
-        for (k, chunk) in addresses.chunks(limit).enumerate() {
-            let items: Vec<ItemAddress> = chunk.iter().map(|a| self.wire_item(a)).collect();
+        let mut start = 0;
+        while start < addresses.len() {
+            // a whole array of structures in a standard DB is read as a byte range; the DB's interface timestamp,
+            // read once per DB in the same request, says that its layout is still the browsed one
+            let mut items: Vec<ItemAddress> = Vec::new();
+            let mut owners: Vec<Option<usize>> = Vec::new();
+            let mut stamps: Vec<(u32, u32)> = Vec::new(); // (area, item number)
+            let mut end = start;
+            while end < addresses.len() {
+                let a = &addresses[end];
+                let block = tree.standard_block(a);
+                let stamp = block.is_some() && !stamps.iter().any(|(area, _)| *area == a.item.area);
+                if end > start && items.len() + 1 + usize::from(stamp) > limit {
+                    break;
+                }
+                if stamp {
+                    items.push(ItemAddress {
+                        crc: 0,
+                        lids: vec![ids::DB_TIMESTAMP_LID],
+                        ..a.item.clone()
+                    });
+                    owners.push(None);
+                    stamps.push((a.item.area, items.len() as u32));
+                }
+                items.push(block.map_or_else(|| self.wire_item(a), |(item, _)| item));
+                owners.push(Some(end));
+                end += 1;
+            }
             let reply = match self.request(|l| l.get_multi(&items))? {
                 Ok(reply) => reply,
                 Err(refused) => {
-                    for i in 0..chunk.len() {
-                        reads[k * limit + i] = Some(Err(Failure::refused(&refused)));
+                    for read in &mut reads[start..end] {
+                        *read = Some(Err(Failure::refused(&refused)));
                     }
+                    start = end;
                     continue;
                 }
             };
-            for (n, v) in reply.values {
-                let i = self.reply_index(chunk.len(), n)?;
-                let a = &chunk[i];
-                reads[k * limit + i] = Some(if self.is_checked(a) && other_type(tree, a, &v) {
+            let stamp_of = |area: u32| {
+                let (_, n) = stamps.iter().find(|(a, _)| *a == area)?;
+                match reply.values.iter().find(|(i, _)| i == n)?.1.as_scalar()? {
+                    Scalar::ULInt(t) => Some(*t),
+                    _ => None,
+                }
+            };
+            for (n, v) in &reply.values {
+                let Some(i) = owners[self.reply_index(items.len(), *n)?] else {
+                    continue;
+                };
+                let a = &addresses[i];
+                let block = tree.standard_block(a);
+                let (changed, v) = match &block {
+                    Some((_, db_type)) => (
+                        stamp_of(a.item.area) != tree.types.get(db_type).map(|t| t.timestamp),
+                        values::standard_array(a, v),
+                    ),
+                    None => (other_type(tree, a, v), v.clone()),
+                };
+                reads[i] = Some(if changed && self.is_checked(a) {
                     Err(Failure::new(CRC_MISMATCH))
+                } else if changed && block.is_some() {
+                    // bytes are never read without the check: element by element instead (below), where each
+                    // value names its type
+                    Err(Failure::new(u64::from(TOO_LARGE as u16)))
                 } else {
                     values::read_value(tree, a, &v).map_err(Failure::invalid)
                 });
             }
             for (n, code) in reply.errors {
-                let i = self.reply_index(chunk.len(), n)?;
-                reads[k * limit + i] = Some(Err(Failure::new(code)));
+                if let Some(i) = owners[self.reply_index(items.len(), n)?] {
+                    reads[i] = Some(Err(Failure::new(code)));
+                }
             }
+            start = end;
         }
         // A check refused right after this request browsed is a rule this CPU does not follow (spec 11.7 has
         // types it was never tried on), not a program change: those addresses go unchecked from now on.
@@ -1711,6 +1761,113 @@ mod tests {
         plc.lock().change_crc("Count");
         let r = d.read(&["Line1.Count"]).expect("read");
         assert_eq!(r[0].error_kind(), Some(ErrorKind::TableChanged));
+    }
+
+    /// DB 6 "Std", a standard block: `skip` bytes, then `Axes`, 2 structures of { Pos INT; Ready BOOL }.
+    fn standard_block(plc: &FakePlc, skip: u32, stamp: u64, bytes: &[u8]) {
+        use super::super::browse::tests::{element, type_object};
+        use super::super::codec::Blob;
+        const HMI: u16 = 0x0A00;
+        let mut axes = element(
+            "Axes",
+            9,
+            sdt::STRUCT,
+            13,
+            HMI,
+            &[0, skip, skip, 0, 2, 4, 4, 0x9101_0001],
+        );
+        axes.1.bit_info = 0x08;
+        let mut state = plc.lock();
+        state
+            .types
+            .retain(|t| ![0x9101_0001, 0x9200_0006].contains(&t.rid));
+        state.types.push(type_object(
+            0x9101_0001,
+            "",
+            7,
+            vec![
+                element("Pos", 9, sdt::INT, 1, HMI, &[0, 0]),
+                element("Ready", 10, sdt::BOOL, 1, HMI, &[2, 2]),
+            ],
+        ));
+        state
+            .types
+            .push(type_object(0x9200_0006, "", stamp, vec![axes]));
+        state.dbs.retain(|d| d.1 != 6);
+        state.dbs.push(("Std".into(), 6, 0x9200_0006));
+        state
+            .values
+            .insert("8A0E0006.6".into(), WireValue::scalar(Scalar::ULInt(stamp)));
+        state.values.insert(
+            format!("8A0E0006.3.{skip:X}.8"),
+            WireValue::scalar(Scalar::Blob(Blob {
+                root: 0,
+                extra: None,
+                data: bytes.to_vec(),
+            })),
+        );
+        state.recompute_crcs();
+    }
+
+    fn positions(r: &TagResult) -> Vec<Value> {
+        let Some(Value::Array(axes)) = &r.value else {
+            panic!("{:?}", r.error)
+        };
+        axes.iter()
+            .map(|a| match a {
+                Value::Struct(m) => m["Pos"].clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_struct_array_of_a_standard_block_is_read_as_bytes_and_a_new_layout_is_noticed() {
+        let plc = FakePlc::start();
+        standard_block(&plc, 0, 50, &[0, 7, 1, 0, 0, 8, 0, 0]);
+        let d = driver(&plc, SessionOptions::off(), None);
+        d.open().expect("open");
+        let r = d.read(&["Std.Axes", "Line1.Count"]).expect("read");
+        assert_eq!(positions(&r[0]), [Value::Int(7), Value::Int(8)]);
+        assert_eq!(r[1].value, Some(Value::DInt(-300)));
+        // the block moves the array by 2 bytes; the old range still answers, with other data in it
+        standard_block(&plc, 2, 51, &[0, 7, 1, 0, 0, 8, 0, 0]);
+        let r = d.read(&["Std.Axes"]).expect("read");
+        assert_eq!(positions(&r[0]), [Value::Int(7), Value::Int(8)]);
+        assert_eq!(d.tags_version(), 2, "browsed again");
+        assert_eq!(plc.lock().connections, 1, "on the same link");
+        // a second change within a minute is not browsed again: an error, never the bytes of the old layout
+        standard_block(&plc, 4, 52, &[0, 7, 1, 0, 0, 8, 0, 0]);
+        let r = d.read(&["Std.Axes"]).expect("read");
+        assert_eq!(r[0].value, None);
+        assert_eq!(r[0].error_kind(), Some(ErrorKind::TableChanged));
+    }
+
+    #[test]
+    fn a_standard_block_whose_timestamp_never_matches_is_not_read_as_bytes() {
+        let plc = FakePlc::start();
+        standard_block(&plc, 0, 50, &[0, 7, 1, 0, 0, 8, 0, 0]);
+        let other = WireValue::scalar(Scalar::ULInt(1));
+        plc.lock().values.insert("8A0E0006.6".into(), other);
+        for i in 0..2u8 {
+            let element = Struct::Packed {
+                id: 0x9101_0001,
+                timestamp: 7,
+                flags: 3,
+                element_size: None,
+                data: vec![0, 20 + i, 0, 0],
+            };
+            plc.lock().values.insert(
+                format!("8A0E0006.9.{i}"),
+                WireValue::scalar(Scalar::Struct(Box::new(element))),
+            );
+        }
+        let d = driver(&plc, SessionOptions::off(), None);
+        d.open().expect("open");
+        for _ in 0..2 {
+            let r = d.read(&["Std.Axes"]).expect("read");
+            assert_eq!(positions(&r[0]), [Value::Int(20), Value::Int(21)]);
+        }
     }
 
     #[test]

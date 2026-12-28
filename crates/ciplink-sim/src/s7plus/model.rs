@@ -715,7 +715,8 @@ pub(crate) struct Target {
     block: usize,
     steps: Vec<usize>,
     shape: Shape,
-    /// The address has an index.
+    /// The value comes in the form of an array of structs: the address has an index and, for a whole element, the
+    /// literal LID 1.
     element: bool,
 }
 
@@ -974,7 +975,8 @@ impl Builder {
                 timestamp: USER_TIMESTAMP + u64::from(rid),
                 classic,
                 members: built,
-                size: layout.pos,
+                // elements of an array of structs start at even offsets
+                size: layout.pos.next_multiple_of(2),
             },
         );
         Ok(())
@@ -1144,6 +1146,10 @@ impl Model {
             udts: Vec::new(),
             fbs: Vec::new(),
         };
+        // first: the blocks' layouts need their sizes
+        for system in system_types() {
+            builder.types.insert(system.rid, system);
+        }
         for (i, name) in config.types.keys().enumerate() {
             builder.udts.push((name.clone(), UDT_BASE + 1 + i as u32));
         }
@@ -1190,9 +1196,6 @@ impl Model {
             let mut ids = StructIds { base: rid, next: 1 };
             builder.build(rid, name, Form::Db, true, members, &mut ids)?;
             areas.push((name, area, rid, members));
-        }
-        for system in system_types() {
-            builder.types.insert(system.rid, system);
         }
         let mut model = Model {
             types: builder.types,
@@ -1350,6 +1353,7 @@ impl Model {
             last_sdt = t.members[index].sdt;
             pos = Pos::Shape(t.members[index].shape.clone());
         }
+        let element = indexed && !matches!(pos, Pos::Element(_));
         let shape = match pos {
             Pos::Type(rid) if !steps.is_empty() => Shape::Struct(rid),
             Pos::Type(_) => return Err(ERR_UNSUPPORTED),
@@ -1365,7 +1369,7 @@ impl Model {
             block,
             steps,
             shape,
-            element: indexed,
+            element,
         })
     }
 
@@ -1374,6 +1378,9 @@ impl Model {
             let (area, block) = self.block(address.area, address.sub_area)?;
             return Ok(Value::Rid(self.block_ref(area, block).type_rid));
         }
+        if let Some(value) = self.block_value(address) {
+            return value;
+        }
         let target = self.target(address)?;
         let data = self
             .block_ref(target.area, target.block)
@@ -1381,7 +1388,7 @@ impl Model {
             .at(&target.steps)
             .ok_or(ERR_NO_LID)?;
         match (&target.shape, target.element) {
-            // an element of an array of structs comes as a one-element array of structs
+            // an element of an array of structs read with the literal LID 1 comes as a one-element array of structs
             (Shape::Struct(rid), true) => self.packed_array(*rid, std::slice::from_ref(data)),
             // a real CPU refuses a large whole array of structs while its elements read (spec 11.6)
             (Shape::Array { elem, counts, .. }, false)
@@ -1394,6 +1401,73 @@ impl Model {
             }
             _ => self.wire_value(&target.shape, data, self.classic_owner(&target)),
         }
+    }
+
+    /// LIDs 3 and 6 of a DB: its byte image (or `3.offset.length`, a part of it), empty for an optimized one, and
+    /// its interface timestamp (spec 11.6). None for any other address.
+    fn block_value(&self, address: &Address) -> Option<Result<Value, u64>> {
+        let block = self.dbs.iter().find(|b| b.rid == address.area)?;
+        let t = self.types.get(&block.type_rid)?;
+        let (&first, part) = address.lids.split_first()?;
+        if address.sub_area != SUB_DB || t.members.iter().any(|m| m.lid == first) {
+            return None;
+        }
+        let image = || {
+            let mut bytes = vec![0u8; if t.classic { t.size as usize } else { 0 }];
+            self.pack(t, &block.data, &mut bytes);
+            bytes
+        };
+        match (first, part) {
+            (6, []) => Some(Ok(Value::ULInt(t.timestamp))),
+            (3, []) => Some(Ok(Value::Blob(image()))),
+            (3, &[offset, length]) => {
+                let start = offset as usize;
+                let part = image()
+                    .get(start..start.saturating_add(length as usize))
+                    .map(<[u8]>::to_vec);
+                Some(part.map(Value::Blob).ok_or(ERR_INDEX))
+            }
+            _ => None,
+        }
+    }
+
+    /// The byte range (`3.offset.length`) of a whole array of structs in a standard DB, as a driver may read it.
+    fn image_part(&self, address: &Address) -> Option<Vec<u32>> {
+        let target = self.target(address).ok()?;
+        let mut shape = Shape::Struct(self.block_ref(target.area, target.block).type_rid);
+        if target.area || !matches!(&shape, Shape::Struct(rid) if self.types[rid].classic) {
+            return None;
+        }
+        let mut offset = 0;
+        for &step in &target.steps {
+            shape = match shape {
+                Shape::Struct(rid) => {
+                    let member = self.types.get(&rid)?.members.get(step)?;
+                    offset += member.offset;
+                    member.shape.clone()
+                }
+                Shape::Array { elem, .. } => {
+                    offset += step as u32 * self.elem_size(&elem).0.next_multiple_of(2);
+                    *elem
+                }
+                Shape::Leaf(_) => return None,
+            };
+        }
+        match &shape {
+            Shape::Array { elem, counts, .. } if matches!(**elem, Shape::Struct(_)) => {
+                let size = self.elem_size(elem).0.next_multiple_of(2);
+                Some(vec![3, offset, size * total(counts) as u32])
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `address` reads what `name` names, in any form.
+    pub(crate) fn names(&self, name: &str, address: &Address) -> bool {
+        self.address(name).is_ok_and(|a| {
+            (a.area, a.sub_area) == (address.area, address.sub_area)
+                && (a.lids == address.lids || self.image_part(&a).as_ref() == Some(&address.lids))
+        })
     }
 
     /// Whether the type holding the addressed member has the classic (standard) layout.
@@ -1720,7 +1794,11 @@ impl Model {
         let mut crcs = Vec::new();
         let mut last_sdt = 0;
         let mut current = Some(rid);
+        let mut element = false;
         for (segment, index) in rest {
+            if std::mem::take(&mut element) {
+                lids.push(1); // before a member of an element, not after a whole element (spec 11.6)
+            }
             let t = current
                 .and_then(|rid| self.types.get(&rid))
                 .ok_or_else(|| format!("{name}: {segment} is not inside a structure"))?;
@@ -1754,7 +1832,7 @@ impl Model {
                     lids.push(linear as u32);
                     match elem.as_ref() {
                         Shape::Struct(rid) => {
-                            lids.push(1);
+                            element = true;
                             Some(*rid)
                         }
                         _ => None,
@@ -2056,7 +2134,7 @@ impl Model {
                 match elem.as_ref() {
                     Shape::Struct(rid) => {
                         let size = self.types.get(rid).map_or(0, |t| t.size);
-                        u32le(&mut info, size);
+                        u32le(&mut info, size.next_multiple_of(2)); // standard, then optimized
                         u32le(&mut info, size);
                         u32le(&mut info, *rid);
                         info.extend_from_slice(&[0; 16]);
@@ -2374,7 +2452,7 @@ mod tests {
         assert_eq!(m.read(&beyond), Err(ERR_INDEX));
         m.set_value("D.Parts[2].Speed", &json!(4.5)).expect("part");
         assert_eq!(read(&m, "D.Parts[2].Speed"), Ok(Value::Real(4.5)));
-        // arrays of structs, whole and by element, come as one packed struct with the element size
+        // a whole array of structs comes as one packed struct with the element size
         let Ok(Value::PackedArray {
             flags, size, data, ..
         }) = read(&m, "D.Parts")
@@ -2382,8 +2460,14 @@ mod tests {
             panic!("not a packed array");
         };
         assert_eq!((flags & 0x400, data.len()), (0x400, 3 * size as usize));
-        let Ok(Value::PackedArray { size, data, .. }) = read(&m, "D.Parts[3]") else {
-            panic!("not a packed array");
+        let mut third = m.address("D.Parts[3]").expect("element");
+        let Ok(Value::Packed { data, .. }) = m.read(&third) else {
+            panic!("a whole element is a plain packed struct");
+        };
+        assert_eq!(data.len(), size as usize);
+        third.lids.push(1);
+        let Ok(Value::PackedArray { size, data, .. }) = m.read(&third) else {
+            panic!("with the literal LID 1 it is a packed array");
         };
         assert_eq!(data.len(), size as usize);
         // a whole STRUCT with its vartype CRC is a CRC error, as on a real CPU; with CRC 0 it reads
@@ -2399,6 +2483,42 @@ mod tests {
         let flags = m.address("D.Flags").expect("flags");
         let bools = Value::array(dt::BOOL, vec![Value::Bool(true); 16]);
         assert_eq!(m.write(&flags, &bools), Err(ERR_UNSUPPORTED));
+    }
+
+    #[test]
+    fn a_standard_block_has_a_byte_image() {
+        let mut m = Model::new(
+            &S7PlusConfig::from_json(
+                r#"{"s7plus": {
+                    "types": {"Axis": {"members": {"Pos": "INT", "Ready": "BOOL"}}},
+                    "dbs": [
+                      {"name": "S", "number": 1, "optimized": false,
+                       "members": {"Id": "INT", "Axes": "ARRAY[1..2] OF Axis"}},
+                      {"name": "O", "number": 2, "members": {"Axes": "ARRAY[1..2] OF Axis"}}]}}"#,
+            )
+            .expect("config"),
+        )
+        .expect("model");
+        m.set_value("S.Id", &json!(5)).expect("id");
+        m.set_value("S.Axes[2]", &json!({"Pos": 7, "Ready": true}))
+            .expect("axis");
+        let at = |name: &str, lids: &[u32]| Address {
+            crc: 0,
+            lids: lids.to_vec(),
+            ..m.address(name).expect("name")
+        };
+        let blob = |hex: &str| Ok(Value::Blob(wire::hex(hex)));
+        assert_eq!(m.read(&at("S.Id", &[3])), blob("0005 00000000 00070100"));
+        assert_eq!(m.read(&at("S.Id", &[3, 2, 8])), blob("00000000 00070100"));
+        assert_eq!(m.read(&at("S.Id", &[3, 2, 9])), Err(ERR_INDEX));
+        assert_eq!(m.read(&at("O.Axes", &[3])), blob(""));
+        assert_eq!(m.read(&at("O.Axes", &[3, 0, 8])), Err(ERR_INDEX));
+        assert!(m.names("S.Axes", &at("S.Id", &[3, 2, 8])));
+        assert!(!m.names("O.Axes", &at("O.Axes", &[3, 0, 8])));
+        let stamp = at("S.Id", &[6]);
+        let before = m.read(&stamp).expect("timestamp");
+        m.change_program();
+        assert_ne!(m.read(&stamp).expect("timestamp"), before);
     }
 
     #[test]

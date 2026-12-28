@@ -399,7 +399,7 @@ the counts.
 2. Walk members by name in the current type. For `[i]` or `[i,j,..]` on an array member: check the bounds against
    `lower_bounds` / `dims` (outside: `NotFound`, nothing sent), then add **one** LID = the zero-based linear index
    (last dimension varies fastest, spec 11.6 [R] for n > 1). An element of an array of structures then gets the
-   literal LID `1` before its member LID (spec 11.6).
+   literal LID `1` before its member LID, but not when the whole element is read (spec 11.6).
 3. Address: area (0x8A0E0000 + DB number, or 80 / 81 / 82), sub-area (2550 for a DB, 3736 for an area), LIDs.
 4. CRC (spec 11.7): if no segment has an index, CRC-32 (poly 0xF4ACFB13, init 0, MSB first, no final XOR) over
    member CRC 1 as 4 bytes LE, then for each further segment `89` + its member CRC LE. The member CRCs come from
@@ -812,8 +812,8 @@ Done after the bench run, from the spec only and tested against the simulator (n
 
 - **Arrays of structures refused whole (-47).** Spec 11.6: a whole array of structs in an optimized DB gave item
   error 0x800989000C18FFD1 while its elements read. When a read item fails with low word -47 and names a whole
-  one-dimensional array of structures, the driver reads its elements (element LID, then the literal `1`, as any
-  element) in requests of `max_read`, and returns the array as usual; one failing element fails the array, with
+  one-dimensional array of structures, the driver reads its elements (array LID, then the element's index) in
+  requests of `max_read`, and returns the array as usual; one failing element fails the array, with
   the element in the message. The simulator refuses whole struct arrays above `max_struct_array_bytes`.
 - **FB instances (offset-info type 15).** The bench saw a whole FB instance come back as a normal struct of
   element IDs, which the driver could only return generically. No guess is made about those element IDs: a name

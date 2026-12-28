@@ -8,6 +8,9 @@
   shows in `data_types`, member types and a result's type. (#3)
 - :bug: S7comm-plus: a member of a struct the driver cannot decode reads as its raw bytes and the struct's other
   members still decode; before, the whole struct read as raw bytes. (#3)
+- :bug: S7comm-plus: an array of UDTs in a data block without optimized access reads whole and by element; before,
+  the PLC dropped the connection for many UDTs (error 10054). The array is one byte-range read, so it is about as fast
+  as in an optimized block. Tested on PLCSIM Advanced V8 (S7-1200 G2 and S7-1500). (#3)
 - Tag server: `dump-tags` names a data block's type after the block (`Line1`), as the driver now does, not
   `DB_Line1`.
 

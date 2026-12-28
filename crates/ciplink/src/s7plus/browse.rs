@@ -300,6 +300,16 @@ pub(crate) struct Address {
     pub hmi_read_only: bool,
     /// Member CRCs of the path (to extend it).
     crcs: Vec<u32>,
+    /// In a standard (non-optimized) DB: where the leaf starts.
+    pub standard: Option<StandardOffset>,
+}
+
+/// A place in a standard DB's byte image (spec 11.6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StandardOffset {
+    /// The DB's type RID.
+    pub db_type: u32,
+    pub offset: u32,
 }
 
 /// What identifies a tree's content: type RIDs with interface timestamps, (name, number, type) per DB, and the
@@ -513,6 +523,7 @@ struct Walk {
     visible: bool,
     accessible: bool,
     read_only: bool,
+    standard: Option<StandardOffset>,
 }
 
 impl Walk {
@@ -525,6 +536,7 @@ impl Walk {
             visible: true,
             accessible: true,
             read_only: false,
+            standard: None,
         }
     }
 
@@ -538,10 +550,17 @@ impl Walk {
             visible: a.hmi_visible,
             accessible: a.hmi_accessible,
             read_only: a.hmi_read_only,
+            standard: a.standard,
         }
     }
 
     fn enter(&mut self, m: &Member) {
+        // a DB member's bit-offset info says if the DB is a standard one (spec 11.8); an FB instance has a layout of
+        // its own
+        if (self.lids.is_empty() && m.bit_info & 0x08 == 0) || m.layout.is_fb_instance() {
+            self.standard = None;
+        }
+        self.advance(Some(m.layout.classic));
         self.lids.push(m.lid);
         self.crcs.push(m.crc);
         self.visible &= m.hmi_visible();
@@ -549,16 +568,30 @@ impl Walk {
         self.read_only |= m.hmi_read_only();
     }
 
+    /// Moves the place in a standard DB on by `by` bytes; it is lost if that is unknown.
+    fn advance(&mut self, by: Option<u32>) {
+        self.standard = self.standard.and_then(|s| {
+            Some(StandardOffset {
+                offset: s.offset.checked_add(by?)?,
+                ..s
+            })
+        });
+    }
+
     /// Element `linear` of array member `m`, whose own LID was entered last (spec 11.6). An element of an array
-    /// of structures takes the literal LID 1 before its members (`deeper`); a whole element of a system type
-    /// (DTL, IEC_TIMER) is addressed without it, as `tag_list` lists it (unverified). Returns the type of the
-    /// element's members.
+    /// of structures takes the literal LID 1 before its members (`deeper`), and only there: a CPU drops the link
+    /// when a whole element in a standard DB is read with it. Returns the type of the element's members.
     fn element(&mut self, m: &Member, linear: u32, deeper: bool) -> Option<u32> {
         self.lids.push(linear);
         if !m.layout.is_struct_array() {
             return None;
         }
-        if !is_system(m.layout.relation) || deeper {
+        self.advance(
+            m.layout
+                .struct_size
+                .and_then(|(size, _)| size.checked_mul(linear)),
+        );
+        if deeper {
             self.lids.push(1);
         }
         m.layout.relation
@@ -597,6 +630,7 @@ impl Walk {
             hmi_accessible: self.accessible,
             hmi_read_only: self.read_only,
             crcs: self.crcs,
+            standard: self.standard,
         }
     }
 }
@@ -821,7 +855,11 @@ impl SymbolTree {
                     ErrorKind::BadRequest,
                 ));
             }
-            let walk = Walk::new(ids::DB_AREA_BASE + db.number, ids::DB_VALUE_ACTUAL);
+            let mut walk = Walk::new(ids::DB_AREA_BASE + db.number, ids::DB_VALUE_ACTUAL);
+            walk.standard = Some(StandardOffset {
+                db_type: db.type_rid,
+                offset: 0,
+            });
             return Ok((walk, db.type_rid, &segments[k..]));
         }
         let (tag, _, _) =
@@ -868,6 +906,28 @@ impl SymbolTree {
         }
         let (leaf, element) = leaf.ok_or_else(|| not_found(name))?;
         Ok(walk.address(leaf, element))
+    }
+
+    /// The bytes of a whole array of structures in a standard DB, as (item, DB type RID): LID 3 of a DB is its byte
+    /// image, and two more LIDs take a part of it (offset, length; spec 11.6). None for anything else.
+    pub fn standard_block(&self, a: &Address) -> Option<(ItemAddress, u32)> {
+        if a.element || !a.leaf.layout.is_struct_array() {
+            return None;
+        }
+        let at = a.standard?;
+        let (size, _) = a.leaf.layout.struct_size?;
+        let len = u32::try_from(a.leaf.layout.total())
+            .ok()?
+            .checked_mul(size)?;
+        let lids = vec![ids::DB_IMAGE_LID, at.offset, len];
+        (len > 0).then(|| {
+            let item = ItemAddress {
+                crc: 0,
+                lids,
+                ..a.item.clone()
+            };
+            (item, at.db_type)
+        })
     }
 
     /// The address of element `linear` of the whole one-dimensional array `a` names.
@@ -1132,7 +1192,7 @@ impl SymbolTree {
                 for i in 0..total {
                     let label = format!("{name}[{}]", index_label(&m.layout, i));
                     let mut element = walk.clone();
-                    element.element(m, i, false);
+                    element.element(m, i, !is_system(Some(rid)));
                     if is_system(Some(rid)) {
                         out.push(self.listed(&label, m, &element, true));
                     } else {
@@ -1508,7 +1568,36 @@ pub(crate) mod tests {
         let month = tree.resolve("Line1.Stamps[1].MONTH").expect("member");
         assert_eq!(month.item.access(), "8A0E0005.16.1.1.A");
         let part = tree.resolve("Line1.Parts[2]").expect("user struct element");
-        assert_eq!(part.item.access(), "8A0E0005.13.2.1");
+        assert_eq!(part.item.access(), "8A0E0005.13.2");
+        let weight = tree.resolve("Line1.Parts[2].Weight").expect("member");
+        assert_eq!(weight.item.access(), "8A0E0005.13.2.1.B");
+    }
+
+    #[test]
+    fn a_struct_array_of_a_standard_block_is_a_byte_range() {
+        let mut tree = sample_tree();
+        let whole = |tree: &SymbolTree| {
+            let a = tree.resolve("Line1.Parts").expect("array");
+            tree.standard_block(&a).map(|(item, rid)| (item.lids, rid))
+        };
+        assert_eq!(whole(&tree), None, "an optimized block has no byte image");
+        let rid = tree.db("Line1").expect("block").type_rid;
+        let t = tree.types.get_mut(&rid).expect("type");
+        for m in &mut t.members {
+            m.bit_info |= 0x08;
+        }
+        let parts = t.member("Parts").expect("member").layout.clone();
+        let (size, _) = parts.struct_size.expect("element size");
+        assert_eq!(
+            whole(&tree),
+            Some((vec![3, parts.classic, size * parts.total() as u32], rid))
+        );
+        let element = tree.resolve("Line1.Parts[2]").expect("element");
+        assert_eq!(tree.standard_block(&element), None);
+        assert_eq!(
+            element.standard.map(|s| s.offset),
+            Some(parts.classic + 2 * size)
+        );
     }
 
     #[test]
