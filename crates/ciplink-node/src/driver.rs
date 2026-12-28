@@ -1024,6 +1024,25 @@ impl NativeDriver {
         )
     }
 
+    /// Reads tags, a structure whole instead of its members when that is cheaper; `together` structures always in
+    /// one reply.
+    #[napi(ts_return_type = "Promise<Array<Tag>>")]
+    pub fn read_planned<'e>(
+        &self,
+        env: &'e Env,
+        tags: Vec<String>,
+        together: Vec<String>,
+    ) -> Result<PromiseRaw<'e, Vec<JsTag>>> {
+        self.run(env, move |k| {
+            let names: Vec<&str> = tags.iter().map(String::as_str).collect();
+            let together: Vec<&str> = together.iter().map(String::as_str).collect();
+            k.logix("readPlanned")?
+                .read_planned(&names, &together)
+                .map(crate::value::tags)
+                .map_err(core_err)
+        })
+    }
+
     /// Reads the Descriptions of tags (0x7F is the project's default language).
     #[napi(ts_return_type = "Promise<Array<Tag>>")]
     pub fn get_tag_descriptions<'e>(

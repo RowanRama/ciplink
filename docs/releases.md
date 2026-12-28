@@ -13,6 +13,24 @@
   as in an optimized block. Tested on PLCSIM Advanced V8 (S7-1200 G2 and S7-1500). (#3)
 - Tag server: `dump-tags` names a data block's type after the block (`Line1`), as the driver now does, not
   `DB_Line1`.
+- :bug: Logix: a structure type with no stored members and size 0, as an array element or a member, let one read
+  reply decode into billions of values until memory ran out. A structure value now takes at least one byte; a
+  zero-size one is an error. Only a misbehaving device sends such a template. (#4)
+- :bug: Logix: a STRING or whole-structure write allocated the structure size the controller sent, up to 4 GiB. A
+  structure makeup over 16 MiB (no Logix tag comes near it) now fails to parse, and a write of a larger type (from
+  a tag cache file, say) is refused before anything is allocated. (#5)
+- :bug: Logix trends: a panic in the worker left `running()` true with no `error()`, and the trend in the
+  controller. It is now the trend's error (an internal comm error), and the cleanup still runs. Upload replies whose
+  ticks keep going back far enough to overflow the clock are an error, not a wrong `elapsed_us` (or a panic in a
+  debug build). (#6)
+- :bug: Logix trends: `trend()` with a `duration` too long for the clock (`Duration::MAX`) panicked after the trend
+  started in the controller, leaving it there. Such a duration now means no deadline. (#7)
+- :sparkles: Logix: `read_planned(*tags, together=[...])` reads a structure once instead of several of its members (or a
+  range instead of several elements) when that is cheaper at the connection's size; `together` names structures whose
+  members must come from one reply, else they get an error. In every binding. It is the tag server's read planner, now
+  in the core. See [Planned reads](reading-writing.md#planned-reads).
+- :bug: Tag server: `LEN` or `DATA` of a string inside a structure made the read planner read the structure for
+  nothing, then its members one by one.
 
 ## ciplink 0.4.0
 

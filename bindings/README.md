@@ -127,6 +127,7 @@ Every function takes the handle first, and output arguments come last. JSON resu
 | `ciplink_s7_pdu_size(h, &size)` | S7 | `uint16_t` negotiated, 0 before open | `pdu_size()` | `PduSize` |
 | `ciplink_check_tag_table(h, &changed)` | Logix | bool | `check_tag_table()` | `CheckTagTable()` |
 | `ciplink_tag_table_version(h, &json)` | Logix | 5 numbers or null | `tag_table_version()` | `TagTableVersion()` |
+| `ciplink_read_planned(h, names, n, together, m, &json)` | Logix | results | `read_planned({...}, {together})` | `ReadPlanned(tags, params together)` |
 | `ciplink_get_tag_descriptions(h, names, n, lang, enc, &json)` | Logix | results | `get_tag_descriptions(...)` | `GetTagDescriptions(...)` |
 | `ciplink_authenticate_metadata(h, cert, n, key, n, &json)` | Logix | result, value `true` | `authenticate_metadata([cert, key])` | `AuthenticateMetadata([cert, key])` |
 | `ciplink_trend_start(h, names, n, options_json, &trend)` | Logix | `CiplinkTrend*` | `trend({...}, period_ms, capacity, duration)` | `Trend(tags, TrendOptions)` |

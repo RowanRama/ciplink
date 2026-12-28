@@ -154,6 +154,9 @@ interface CiplinkLib extends Library {
 
     int ciplink_tag_table_version(Pointer handle, PointerByReference out);
 
+    int ciplink_read_planned(Pointer handle, String[] tags, SizeT count, String[] together, SizeT togetherCount,
+        PointerByReference out);
+
     int ciplink_get_tag_descriptions(Pointer handle, String[] tags, SizeT count, short language, String encoding,
         PointerByReference out);
 

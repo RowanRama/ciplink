@@ -122,6 +122,20 @@ public final class LogixDriver extends AbstractCipDriver {
             CiplinkLib.size(certificate.length), key, CiplinkLib.size(privateKeyDer.length), out)));
     }
 
+    /**
+     * Reads tags like {@link #read}, but reads a structure (or a range of an array) once instead of several of its
+     * members when that is cheaper at the connection's size.
+     *
+     * @param together structures whose requested members must come from one reply, whatever it costs; if they cannot,
+     *     those tags get an error
+     */
+    public List<Tag> readPlanned(List<String> tags, String... together) {
+        String[] names = names(tags);
+        String[] whole = names(Arrays.asList(together));
+        return Tag.listFromJson(handle.jsonText((p, out) -> CiplinkLib.LIB.ciplink_read_planned(p, names,
+            CiplinkLib.size(names.length), whole, CiplinkLib.size(whole.length), out)));
+    }
+
     /** Reads the Description of one tag in the project's default language; the value is the text. */
     public Tag getTagDescription(String tag) {
         return getTagDescriptions(List.of(tag), 0x7F, null).get(0);

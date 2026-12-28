@@ -314,6 +314,11 @@ int main(int argc, char** argv) {
         CHECK(plc.get_plc_info()["keyswitch"].as_string() == "REMOTE RUN");
         CHECK(plc.get_module_info(1)["product_name"].as_string() == "1756-EN2T/D");
         CHECK(plc.tag_table_version().as_array().size() == 5);
+        auto plain = plc.read({"udt1.dint", "udt1.real"});
+        auto planned = plc.read_planned({"udt1.dint", "udt1.real"});
+        auto whole = plc.read_planned({"udt1.dint", "udt1.real"}, {"udt1"});
+        CHECK(planned.size() == 2 && planned[0].value == plain[0].value && planned[1].value == plain[1].value);
+        CHECK(whole.size() == 2 && whole[0].value == plain[0].value && whole[1].value == plain[1].value);
         CHECK(!plc.check_tag_table());
         CHECK(plc.get_tag_description("dint1").tag == "dint1.@Description");
     });

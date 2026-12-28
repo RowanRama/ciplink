@@ -1163,6 +1163,18 @@ public:
             return ciplink_authenticate_metadata(h(), c, certificate.size(), k, private_key_der.size(), o);
         })));
     }
+    /// Reads `tags` like read(), but reads a structure (or a range of an array) once instead of several of its
+    /// members when that is cheaper at the connection's size. `together` names structures whose requested members
+    /// must come from one reply, whatever it costs; if they cannot, those tags get an error.
+    std::vector<Tag> read_planned(const std::vector<std::string>& tags,
+                                  const std::vector<std::string>& together = {}) {
+        std::vector<const char*> names, whole;
+        for (auto& t : tags) names.push_back(t.c_str());
+        for (auto& t : together) whole.push_back(t.c_str());
+        return results(json_call([&](char** o) {
+            return ciplink_read_planned(h(), names.data(), names.size(), whole.data(), whole.size(), o);
+        }));
+    }
     /// Descriptions of `tags` (value is the text); `language` 0x7F is the project default.
     std::vector<Tag> get_tag_descriptions(const std::vector<std::string>& tags, uint16_t language = 0x7F,
                                           const std::string& encoding = "utf-8") {

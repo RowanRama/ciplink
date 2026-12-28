@@ -264,6 +264,20 @@ func TestPLCNameInfoModuleAndTagTable(t *testing.T) {
 	ok(t, plc.AuthenticateMetadata(nil, nil))
 }
 
+func TestReadPlannedGivesWhatReadGives(t *testing.T) {
+	plc := openLogix(t, LogixOptions{})
+	tags := []string{"udt1.dint", "udt1.real"}
+	plain := must(plc.Read(testCtx(t), tags...))
+	for _, got := range [][]Tag{must(plc.ReadPlanned(tags)), must(plc.ReadPlanned(tags, "udt1"))} {
+		equal(t, len(got), 2)
+		equal(t, got[0], plain[0])
+		equal(t, got[1], plain[1])
+	}
+	if must(plc.ReadPlanned([]string{"dint1"}, "dint1"))[0].Err() == nil {
+		t.Fatal("dint1 is not a structure")
+	}
+}
+
 func TestRawSendsReturnReplyFrames(t *testing.T) {
 	// Get Attribute Single of the identity's product code; its reply frame ends with 8e 00 00 00 a6 00
 	request := []byte{0x0e, 0x03, 0x20, 0x01, 0x24, 0x01, 0x30, 0x03}

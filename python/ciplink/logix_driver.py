@@ -39,7 +39,7 @@ import logging
 import os
 import time
 from functools import wraps
-from typing import List, Tuple, Optional, Union, Dict
+from typing import List, Sequence, Tuple, Optional, Union, Dict
 
 from . import _core, util
 from .cip_driver import CIPDriver, with_forward_open
@@ -380,6 +380,28 @@ class LogixDriver(CIPDriver, _Session):
         if not tags:
             return []
         results = self._core.read(list(tags))
+        return results if len(tags) > 1 else results[0]
+
+    @_definitions_may_change
+    def read_planned(self, *tags: str, together: Sequence[str] = ()) -> ReadWriteReturnType:
+        """
+        Read tag(s) like :meth:`read`, but choose what to request: members of one structure (or elements of one atomic
+        array) are read through one read of the structure (or range) when that is cheaper.  A read costs about as much
+        time as 450 reply bytes, so a structure is read whole when it adds at most that many bytes per read it saves,
+        and never when it would take more packets of ``connection_size`` than the plain reads.
+
+        :param tags: one or many tags to read
+        :param together: names of structures (``'Line1.Motor'``, ``'Tanks[3]'``) whose requested members must come from
+                         one reply, whatever it costs.  If they cannot, e.g. because the structure does not fit one
+                         reply, those tags get an error.  One reply is not one program scan: the controller may answer
+                         in the middle of a scan.
+        :return: a single or list of ``Tag`` objects
+        """
+        if isinstance(together, str):
+            together = (together,)
+        if not tags:
+            return []
+        results = self._core.read_planned(list(tags), list(together))
         return results if len(tags) > 1 else results[0]
 
     @_definitions_may_change

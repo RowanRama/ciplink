@@ -98,7 +98,7 @@ service and unsigned integers over OPC UA, converted both ways; S7comm-plus alre
 ## Tests
 
 - `tagservice_tests.rs`: the service through the WebSocket requests and outbox, and through a recording sink.
-- `planner.rs`: `plans_match_the_golden_file` (`tests/fixtures/planner_golden.txt`) pins the planner's output;
+- `planner.rs` (the plan itself is `ciplink::planner`, shared with `LogixDriver::read_planned`): `plans_match_the_golden_file` (`tests/fixtures/planner_golden.txt`) pins the planner's output;
   `UPDATE_GOLDEN=1` rewrites the file for an intended change.
 - `opcua_tests.rs`: the OPC UA server through async-opcua's client (browse, read, write, monitored items,
   quality on a lost connection, demand-driven polling).
