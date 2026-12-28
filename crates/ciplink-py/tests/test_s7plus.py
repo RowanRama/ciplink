@@ -148,11 +148,19 @@ def test_write_shapes_and_errors(sim, plc):
     assert [r.error for r in w[:3]] == [None, None, None]
     assert w[3].error.kind == ErrorKind.BAD_VALUE
     assert w[4].error.kind == ErrorKind.NOT_FOUND
-    assert w[5].error.kind == ErrorKind.BAD_REQUEST
+    assert w[5].error.kind == ErrorKind.BAD_VALUE and "is missing" in str(w[5].error)
     assert sim.cmd("value", path="Line1.Count") == 17
     assert sim.cmd("value", path="Line1.Label") == "Hi"
     assert plc.read("Line1.Items[3]").value == 7
     assert plc.write() == []
+
+
+def test_a_whole_structure_is_written_from_a_dict(sim, plc):
+    conveyor = plc.read("Line1.Conveyor").value
+    changed = {**conveyor, "Speed": conveyor["Speed"] + 1}
+    assert plc.write("Line1.Conveyor", changed).error is None
+    assert plc.read("Line1.Conveyor").value == changed
+    assert plc.write("Line1.Conveyor", conveyor).error is None
 
 
 def test_a_value_no_tag_takes_fails_only_its_tag(sim, plc):
