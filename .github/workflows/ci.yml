@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS builds the core through the python job; its Rust tests run on Linux and Windows
+        # macOS is built and its wheel tested only by the release workflow
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
@@ -110,12 +110,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.13 on every OS, the oldest supported (3.9) once. setup-python has no 3.9 for Ubuntu 26.04
+        # 3.13 on Linux and Windows, the oldest supported (3.9) once. setup-python has no 3.9 for Ubuntu 26.04
         # (ubuntu-latest): run that one on 24.04
         include:
           - { os: ubuntu-latest, python: "3.13" }
           - { os: windows-latest, python: "3.13" }
-          - { os: macos-latest, python: "3.13" }
           - { os: ubuntu-24.04, python: "3.9" }
     runs-on: ${{ matrix.os }}
     defaults:
