@@ -11,6 +11,9 @@
 - :bug: S7comm-plus: an array of UDTs in a data block without optimized access reads whole and by element; before,
   the PLC dropped the connection for many UDTs (error 10054). The array is one byte-range read, so it is about as fast
   as in an optimized block. Tested on PLCSIM Advanced V8 (S7-1200 G2 and S7-1500). (#3)
+- :sparkles: S7comm-plus: a whole structure or UDT, or one element of an array of them (`Line1.Axes[2]`), can be
+  written with a dict of every member, and so can one element of an array of DTL. They were refused. Tested on
+  PLCSIM Advanced V8, not yet on a real CPU. (#3)
 - Tag server: `dump-tags` names a data block's type after the block (`Line1`), as the driver now does, not
   `DB_Line1`.
 - :bug: Logix: a structure type with no stored members and size 0, as an array element or a member, let one read

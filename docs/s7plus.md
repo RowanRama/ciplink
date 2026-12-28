@@ -151,8 +151,10 @@ A value the PLC holds that its type cannot (a DTL of month 13 or an all-zero DAT
 or member by member; a TIME_OF_DAY past midnight) is that tag's `BadValue` error, such as `invalid DTL from the
 PLC: month 13`, rather than a date that looks right.
 
-Writes take the same forms. Not writable: whole structures (except DTL), whole arrays of structures, of STRING,
-WSTRING, DATE_AND_TIME or DTL, and whole BOOL arrays; write their members or elements instead. A value that does
+Writes take the same forms. A whole structure or UDT, or one element of an array of them, takes a dict with every
+member; the driver reads it first, to send the PLC's own type and version back, so it costs one more request. Not
+writable: timers and FB instances (write their members), whole arrays of structures, of STRING, WSTRING,
+DATE_AND_TIME or DTL, and whole BOOL arrays (write their elements). A value that does
 not fit the type is that tag's `BadValue` error; the other tags of the call are still written. DATE holds
 1990-01-01 to 2169-06-06, DATE_AND_TIME 1990 to 2089, DTL and LDT 1970-01-01 to 2262-04-11T23:47:16.854775807. A
 REAL takes NaN and infinity, but a finite number beyond its range is `BadValue`, not infinity.

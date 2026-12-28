@@ -119,9 +119,10 @@ class S7PlusDriver(_Session):
 
     def write(self, *tags_values: Union[str, TagValueType, Tuple[str, TagValueType]]) -> ReadWriteReturnType:
         """
-        Writes tags.  Refused as a whole (that tag's error; write their members or elements instead): structures
-        (except DTL), arrays of structures, BOOL arrays, and arrays of STRING, WSTRING, DATE_AND_TIME or DTL.  A
-        single STRING, WSTRING, DATE_AND_TIME or DTL is writable.
+        Writes tags.  A structure, or one element of an array of structures, takes a dict with every member.  Refused
+        as a whole (that tag's error; write their members or elements instead): timers, FB instances, arrays of
+        structures, BOOL arrays, and arrays of STRING, WSTRING, DATE_AND_TIME or DTL.  A single STRING, WSTRING,
+        DATE_AND_TIME or DTL is writable.
 
         :param tags_values: a tag name and value as two arguments, ``write('tag', value)``, or one or more (tag, value)
                             tuples, ``write(('tag1', 1), ('tag2', 2))``

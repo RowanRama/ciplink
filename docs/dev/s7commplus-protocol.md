@@ -1623,10 +1623,11 @@ its writes.]
 | DATE_AND_TIME | USInt array of 8 BCD bytes as in 11.5 | [R] |
 | DTL | packed struct 0x02000043: interface timestamp = attribute 529 of type 0x02000043, transport flags 2, byte count 12, the 12 bytes of 11.5 (the studied implementation sends weekday 0) | [R] |
 | whole elementary array | flags `10`, the element datatype, the element count, the elements | [R] |
-| whole struct / UDT | packed struct with the struct ID, interface timestamp, transport flags and byte count exactly as a read of the same address returned, with the changed bytes | [R, untested] |
+| whole struct / UDT | packed struct with the struct ID, interface timestamp, transport flags and byte count exactly as a read of the same address returned, with the changed bytes | [S, PLCSIM Advanced V8: also an element of an array of structs, in optimized and standard blocks] |
 
 * The interface timestamp of a packed struct must match the type's attribute 529; otherwise the PLC rejects the
-  item ("invalid timestamp in type-safe blob" in the studied implementation). [R]
+  item ("invalid timestamp in type-safe blob" in the studied implementation). [R] PLCSIM Advanced V8 refuses the
+  whole request (return value 0xA202A900006EFF00, -256) for a STRUCT / UDT with a wrong one. [S]
 * Whole BOOL arrays: a read returns a Byte array (8 elements per byte, 11.6) while the studied implementation writes
   a Bool array with one byte per element; which form the PLC accepts is unknown. Write BOOL array elements one by
   one until this is tested. [R]

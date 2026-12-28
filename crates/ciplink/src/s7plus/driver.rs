@@ -931,18 +931,72 @@ impl S7Plus {
             .collect())
     }
 
+    /// Reads the whole structures `writes` names (position, address), as [`values::encode_struct`] needs them. One
+    /// that fails has its error in `out`; if the program changed, its position is in the second list.
+    fn read_structs(
+        &mut self,
+        tree: &SymbolTree,
+        writes: &[(usize, Address)],
+        out: &mut [TagResult],
+    ) -> Result<(HashMap<usize, WireValue>, Vec<usize>)> {
+        let mut now = HashMap::new();
+        let mut changed = Vec::new();
+        for chunk in writes.chunks(self.max_read.max(1)) {
+            let items: Vec<ItemAddress> = chunk.iter().map(|(_, a)| a.item.clone()).collect();
+            let reply = match self.request(|l| l.get_multi(&items))? {
+                Ok(reply) => reply,
+                Err(refused) => {
+                    for (pos, _) in chunk {
+                        out[*pos].error = Some(Failure::refused(&refused).error(&out[*pos].tag));
+                    }
+                    continue;
+                }
+            };
+            let mut errors = reply.errors;
+            for (n, v) in reply.values {
+                let (pos, a) = &chunk[self.reply_index(chunk.len(), n)?];
+                if other_type(tree, a, &v) {
+                    errors.push((n, CRC_MISMATCH));
+                } else {
+                    now.insert(*pos, v);
+                }
+            }
+            for (n, code) in errors {
+                let (pos, _) = &chunk[self.reply_index(chunk.len(), n)?];
+                out[*pos].error = Some(item_error(code));
+                if program_changed(code) {
+                    changed.push(*pos);
+                }
+            }
+        }
+        Ok((now, changed))
+    }
+
     /// Resolves and encodes the writes at `positions` into `out` (type, or the tag's error); returns those to
-    /// send.
+    /// send, and the positions of whole structures whose type changed in the PLC. A whole structure is read first.
     fn prepare_writes(
         &mut self,
         tree: &SymbolTree,
         items: &[(&str, Value)],
         positions: &[usize],
         out: &mut [TagResult],
-    ) -> Vec<PendingWrite> {
+    ) -> Result<(Vec<PendingWrite>, Vec<usize>)> {
         let mut ready = Vec::new();
+        let mut structs = Vec::new();
+        for &pos in positions {
+            if let Ok(a) = self.resolve(tree, items[pos].0)
+                && values::struct_to_write(&a).is_some()
+            {
+                structs.push((pos, a));
+            }
+        }
+        let (mut now, changed) = self.read_structs(tree, &structs, out)?;
         for &pos in positions {
             let (tag, value) = &items[pos];
+            let read = now.remove(&pos);
+            if read.is_none() && structs.iter().any(|(p, _)| *p == pos) {
+                continue; // its read failed
+            }
             out[pos].error = None;
             let a = match self.resolve(tree, tag) {
                 Ok(a) => a,
@@ -952,7 +1006,12 @@ impl S7Plus {
                 }
             };
             out[pos].data_type = Some(tree.data_type(&a));
-            let wire = match values::encode(tree, tag, &a, value) {
+            let rid = values::struct_to_write(&a);
+            let wire = match rid.zip(read) {
+                Some((rid, read)) => values::encode_struct(tree, tag, rid, value, read),
+                None => values::encode(tree, tag, &a, value),
+            };
+            let wire = match wire {
                 Ok(wire) => wire,
                 Err(e) => {
                     out[pos].error = Some(e);
@@ -972,13 +1031,14 @@ impl S7Plus {
             }
             ready.push(PendingWrite {
                 pos,
-                checked: self.is_checked(&a),
+                // a structure carries its type and timestamp, which cannot be left out
+                checked: rid.is_none() && self.is_checked(&a),
                 item,
                 wire,
                 bytes: size.len() + 5,
             });
         }
-        ready
+        Ok((ready, changed))
     }
 
     /// Sends `ready` in requests of at most `max_write` items and `MAX_WRITE_BYTES`, setting each refused item's
@@ -1042,8 +1102,8 @@ impl S7Plus {
             })
             .collect();
         let all: Vec<usize> = (0..items.len()).collect();
-        let ready = self.prepare_writes(&tree, items, &all, &mut out);
-        let changed = self.send_writes(&ready, &mut out)?;
+        let (ready, mut changed) = self.prepare_writes(&tree, items, &all, &mut out)?;
+        changed.extend(self.send_writes(&ready, &mut out)?);
         if changed.is_empty() {
             return Ok(out);
         }
@@ -1057,7 +1117,7 @@ impl S7Plus {
         );
         self.browse()?;
         let tree = self.tree()?;
-        let ready = self.prepare_writes(&tree, items, &changed, &mut out);
+        let (ready, _) = self.prepare_writes(&tree, items, &changed, &mut out)?;
         let refused = self.send_writes(&ready, &mut out)?;
         // refused again right after the browse: a check this CPU does not follow (see read_addresses)
         let unchecked: Vec<usize> = ready
@@ -1074,7 +1134,7 @@ impl S7Plus {
             })
             .collect();
         if !unchecked.is_empty() {
-            let ready = self.prepare_writes(&tree, items, &unchecked, &mut out);
+            let (ready, _) = self.prepare_writes(&tree, items, &unchecked, &mut out)?;
             self.send_writes(&ready, &mut out)?;
         }
         Ok(out)
@@ -1250,9 +1310,10 @@ fn split_path(path: &str) -> Result<(String, u16)> {
 /// browses (unless `init_tags` is false); Ok(false) if the target refused the COTP connection. **Reads**: a name
 /// that does not resolve or an item the PLC refuses is that tag's error; a request the PLC refuses whole fails
 /// each of its tags and keeps the link. An item refused because the program changed is browsed and sent again.
-/// **Writes**: a value that does not fit is that item's `BadValue`; whole structures (except DTL), whole arrays
-/// of structures, whole BOOL arrays and whole arrays of STRING, WSTRING, DATE_AND_TIME or DTL are refused
-/// (`BadRequest`): write their elements.
+/// **Writes**: a value that does not fit is that item's `BadValue`. A whole structure (or one element of an array of
+/// them) takes a [`Value::Struct`] with every member and is read first. Timers, FB instances, whole arrays of
+/// structures, whole BOOL arrays and whole arrays of STRING, WSTRING, DATE_AND_TIME or DTL are refused
+/// (`BadRequest`): write their members or elements.
 pub struct S7PlusDriver {
     session: Session<S7Plus>,
     up: Arc<AtomicBool>,

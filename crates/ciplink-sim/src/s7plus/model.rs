@@ -1678,8 +1678,15 @@ impl Model {
                     let Data::Node(elements) = item else { continue };
                     let (size, align) = self.elem_size(elem);
                     let stride = stride(elem, size, align, t.classic) as usize;
+                    // a BOOL array has a bit per element in a standard block
+                    let bits = t.classic && **elem == Shape::Leaf(Elem::Bool);
                     for (i, element) in elements.iter().enumerate() {
-                        let start = (offset + i * stride).min(out.len());
+                        let (at, bit) = if bits {
+                            (i / 8, Some((i % 8) as u8))
+                        } else {
+                            (i * stride, None)
+                        };
+                        let start = (offset + at).min(out.len());
                         let end = (start + size as usize).min(out.len());
                         match elem.as_ref() {
                             Shape::Struct(rid) => {
@@ -1687,7 +1694,7 @@ impl Model {
                                     self.pack(inner, element, &mut out[start..end]);
                                 }
                             }
-                            _ => self.pack_leaf(element, None, &mut out[start..end]),
+                            _ => self.pack_leaf(element, bit, &mut out[start..end]),
                         }
                     }
                 }
@@ -1724,15 +1731,22 @@ impl Model {
                     let Data::Node(elements) = item else { continue };
                     let (size, align) = self.elem_size(elem);
                     let stride = stride(elem, size, align, t.classic) as usize;
+                    // a BOOL array has a bit per element in a standard block
+                    let bits = t.classic && **elem == Shape::Leaf(Elem::Bool);
                     for (i, element) in elements.iter_mut().enumerate() {
-                        let start = (offset + i * stride).min(bytes.len());
+                        let (at, bit) = if bits {
+                            (i / 8, Some((i % 8) as u8))
+                        } else {
+                            (i * stride, None)
+                        };
+                        let start = (offset + at).min(bytes.len());
                         match elem.as_ref() {
                             Shape::Struct(rid) => {
                                 if let Some(inner) = self.types.get(rid) {
                                     self.unpack(inner, element, &bytes[start..]);
                                 }
                             }
-                            _ => unpack_leaf(element, None, &bytes[start..]),
+                            _ => unpack_leaf(element, bit, &bytes[start..]),
                         }
                     }
                 }

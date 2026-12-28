@@ -1135,8 +1135,216 @@ fn encode_one(
     }
 }
 
-/// Encodes a write value for its address (spec 17.3). Whole structs (except DTL) and whole BOOL arrays are
-/// refused (`BadRequest`); a value that does not fit is `BadValue`.
+/// The type of the whole STRUCT or UDT `a` names (also one element of an array of them), which [`encode_struct`]
+/// writes. Not the system types: a DTL goes through [`encode`], a timer is written by its members.
+pub(crate) fn struct_to_write(a: &Address) -> Option<u32> {
+    let l = &a.leaf.layout;
+    let whole = l.is_struct() && !l.is_fb_instance() || l.is_struct_array() && a.element;
+    l.relation
+        .filter(|_| whole && a.leaf.softdatatype == sdt::STRUCT)
+}
+
+/// Encodes a whole STRUCT or UDT of type `rid` into `now`, the packed value just read from the same address: a
+/// write takes the type, the timestamp, the flags and the size of a read (spec 17.3). `value` holds every member.
+pub(crate) fn encode_struct(
+    tree: &SymbolTree,
+    name: &str,
+    rid: u32,
+    value: &Value,
+    mut now: WireValue,
+) -> Result<WireValue, TagError> {
+    let Payload::Scalar(Scalar::Struct(s)) = &mut now.payload else {
+        return Err(not_packable(name));
+    };
+    let Struct::Packed {
+        flags,
+        element_size: None,
+        data,
+        ..
+    } = s.as_mut()
+    else {
+        return Err(not_packable(name));
+    };
+    let classic = *flags & 1 != 0;
+    pack_struct(tree, name, rid, value, data, classic, 0)?;
+    Ok(now)
+}
+
+fn not_packable(name: &str) -> TagError {
+    TagError::new(
+        format!("{name} cannot be written as part of a whole structure: write the members"),
+        ErrorKind::BadRequest,
+    )
+}
+
+fn pack_struct(
+    tree: &SymbolTree,
+    name: &str,
+    rid: u32,
+    value: &Value,
+    data: &mut [u8],
+    classic: bool,
+    depth: usize,
+) -> Result<(), TagError> {
+    let t = tree
+        .types
+        .get(&rid)
+        .filter(|_| depth <= 16)
+        .ok_or_else(|| not_packable(name))?;
+    let Value::Struct(given) = value else {
+        return Err(bad_value(name, value, "expected a structure"));
+    };
+    let bad =
+        |why: String| TagError::new(format!("Cannot write {name}: {why}"), ErrorKind::BadValue);
+    if let Some(m) = t.members.iter().find(|m| !given.contains_key(&m.name)) {
+        return Err(bad(format!("member {} is missing", m.name)));
+    }
+    if let Some(k) = given
+        .keys()
+        .find(|k| t.members.iter().all(|m| m.name != **k))
+    {
+        return Err(bad(format!("no member {k}")));
+    }
+    t.members.iter().try_for_each(|m| {
+        let path = format!("{name}.{}", m.name);
+        pack_member(tree, &path, m, &given[&m.name], data, classic, depth)
+    })
+}
+
+/// Puts one member into a packed struct: the reverse of [`packed_member`].
+fn pack_member(
+    tree: &SymbolTree,
+    name: &str,
+    m: &Member,
+    value: &Value,
+    data: &mut [u8],
+    classic: bool,
+    depth: usize,
+) -> Result<(), TagError> {
+    let l = &m.layout;
+    let off = if classic { l.classic } else { l.optimized } as usize;
+    let data = data.get_mut(off..).ok_or_else(|| not_packable(name))?;
+    if !l.is_array() {
+        return match l.kind {
+            1 if m.is_bool() => {
+                let bit = (m.softdatatype != sdt::BBOOL || classic).then(|| usize::from(m.bit()));
+                pack_bool(name, value, data, bit)
+            }
+            _ => pack_one(tree, name, m, value, data, classic, depth),
+        };
+    }
+    let Value::Array(items) = value else {
+        return Err(bad_value(name, value, "expected a list"));
+    };
+    if items.len() as u64 != l.total() {
+        let why = format!("expected {} elements", l.total());
+        return Err(bad_value(name, value, &why));
+    }
+    for (i, item) in items.iter().enumerate() {
+        let name = format!("{name}[element {i}]");
+        if m.is_bool() {
+            // a byte per slot in the optimized layout, a bit per slot in the classic one
+            let slot = bool_slot(&l.counts, i).ok_or_else(|| not_packable(&name))?;
+            let (byte, bit) = if classic {
+                (slot / 8, Some(slot % 8))
+            } else {
+                (slot, None)
+            };
+            let at = data.get_mut(byte..).ok_or_else(|| not_packable(&name))?;
+            pack_bool(&name, item, at, bit)?;
+            continue;
+        }
+        let size = match (m.softdatatype, l.struct_size) {
+            (_, Some((c, o))) => Some(if classic { c } else { o } as usize),
+            (sdt::STRING, _) => l.string_length.map(|n| {
+                let n = usize::from(n) + 2;
+                if classic { n.next_multiple_of(2) } else { n }
+            }),
+            (sdt::WSTRING, _) => l.string_length.map(|n| 2 * (usize::from(n) + 2)),
+            (code, _) => scalar_size(code),
+        };
+        let at = size
+            .filter(|&n| n > 0)
+            .and_then(|n| i.checked_mul(n))
+            .and_then(|start| data.get_mut(start..))
+            .ok_or_else(|| not_packable(&name))?;
+        pack_one(tree, &name, m, item, at, classic, depth)?;
+    }
+    Ok(())
+}
+
+/// A BOOL at the start of `data`: a whole byte, or one bit of it.
+fn pack_bool(
+    name: &str,
+    value: &Value,
+    data: &mut [u8],
+    bit: Option<usize>,
+) -> Result<(), TagError> {
+    let on = value
+        .as_bool()
+        .ok_or_else(|| bad_value(name, value, "expected a BOOL"))?;
+    let byte = data.first_mut().ok_or_else(|| not_packable(name))?;
+    *byte = match bit {
+        None => u8::from(on),
+        Some(bit) => *byte & !(1 << bit) | u8::from(on) << bit,
+    };
+    Ok(())
+}
+
+/// One value that is not a BOOL (a member, or an element of an array member) at the start of `data`.
+fn pack_one(
+    tree: &SymbolTree,
+    name: &str,
+    m: &Member,
+    value: &Value,
+    data: &mut [u8],
+    classic: bool,
+    depth: usize,
+) -> Result<(), TagError> {
+    let bytes = match (m.softdatatype, m.layout.relation) {
+        (sdt::DTL, _) | (_, Some(DTL_RID)) => dtl_bytes(name, value)?,
+        (_, Some(rid)) => {
+            return pack_struct(tree, name, rid, value, data, classic, depth + 1);
+        }
+        _ => {
+            let wire = encode_one(tree, name, m, value)?;
+            let mut out = Vec::new();
+            let scalars = match &wire.payload {
+                Payload::Scalar(s) => std::slice::from_ref(s),
+                Payload::Array(items) => items.as_slice(),
+                _ => return Err(not_packable(name)),
+            };
+            for s in scalars {
+                out.extend(memory_bytes(s).ok_or_else(|| not_packable(name))?);
+            }
+            out
+        }
+    };
+    data.get_mut(..bytes.len())
+        .ok_or_else(|| not_packable(name))?
+        .copy_from_slice(&bytes);
+    Ok(())
+}
+
+/// The bytes of one scalar in a memory image (big endian).
+fn memory_bytes(s: &Scalar) -> Option<Vec<u8>> {
+    Some(match s {
+        Scalar::USInt(v) | Scalar::Byte(v) => vec![*v],
+        Scalar::SInt(v) => v.to_be_bytes().to_vec(),
+        Scalar::UInt(v) | Scalar::Word(v) => v.to_be_bytes().to_vec(),
+        Scalar::Int(v) => v.to_be_bytes().to_vec(),
+        Scalar::UDInt(v) | Scalar::DWord(v) => v.to_be_bytes().to_vec(),
+        Scalar::DInt(v) => v.to_be_bytes().to_vec(),
+        Scalar::Real(v) => v.to_be_bytes().to_vec(),
+        Scalar::LReal(v) => v.to_be_bytes().to_vec(),
+        Scalar::ULInt(v) | Scalar::LWord(v) | Scalar::Timestamp(v) => v.to_be_bytes().to_vec(),
+        Scalar::LInt(v) | Scalar::Timespan(v) => v.to_be_bytes().to_vec(),
+        _ => return None,
+    })
+}
+
+/// Encodes a write value for its address (spec 17.3), but not a whole STRUCT or UDT ([`encode_struct`]). Whole
+/// BOOL arrays are refused (`BadRequest`); a value that does not fit is `BadValue`.
 pub(crate) fn encode(
     tree: &SymbolTree,
     name: &str,
@@ -1145,7 +1353,7 @@ pub(crate) fn encode(
 ) -> Result<WireValue, TagError> {
     let leaf = &address.leaf;
     if !leaf.layout.is_array() || address.element {
-        if address.element && leaf.layout.is_struct_array() {
+        if address.element && leaf.layout.is_struct_array() && leaf.softdatatype != sdt::DTL {
             return Err(TagError::new(
                 format!("{name} is a structure: write its members"),
                 ErrorKind::BadRequest,
