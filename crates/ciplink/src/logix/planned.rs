@@ -16,8 +16,11 @@ use crate::tagpath;
 use crate::types::Elementary;
 use crate::{ErrorKind, Result, TagError, Value};
 
-/// Plans kept, one per list of tags; all are dropped when there are more.
+/// Plans kept, one per list of tags and `together` structures; all are dropped when there are more.
 const MAX_PLANS: usize = 100;
+
+/// The tags read and, sorted, those of them that must come in one reply.
+type PlanKey = (Vec<String>, Vec<String>);
 
 /// The plans made so far, for the definitions and connection size they were made with.
 #[derive(Default)]
@@ -26,7 +29,7 @@ pub(crate) struct Plans {
     connection_size: u16,
     /// Lowercase names of structures the controller refused to read whole.
     refused: HashSet<String>,
-    plans: HashMap<Vec<String>, Arc<Vec<Read>>>,
+    plans: HashMap<PlanKey, Arc<Vec<Read>>>,
 }
 
 impl Shapes for LogixFacts {
@@ -334,7 +337,10 @@ impl LogixDriver {
                 ..Plans::default()
             };
         }
-        if let Some(plan) = plans.plans.get(tags) {
+        let mut one_reply: Vec<String> = together.iter().map(|&name| name.to_owned()).collect();
+        one_reply.sort_unstable();
+        let key = (tags.to_vec(), one_reply);
+        if let Some(plan) = plans.plans.get(&key) {
             return Arc::clone(plan);
         }
         let mut reads = planner::plan(
@@ -369,7 +375,7 @@ impl LogixDriver {
             plans.plans.clear();
         }
         let plan = Arc::new(reads);
-        plans.plans.insert(tags.to_vec(), Arc::clone(&plan));
+        plans.plans.insert(key, Arc::clone(&plan));
         plan
     }
 

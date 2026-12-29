@@ -1,5 +1,10 @@
 # Release History
 
+## Unreleased
+
+- :bug: Logix: `read_planned` with `together` could take a structure's members from a read split over several replies,
+  if the same tags had been read before without `together`. The plan kept for them was used again.
+
 ## ciplink 0.4.2
 
 - Node.js: the first release on npm. The prebuilt addons are in `@ciplink/node-<platform>` packages, which
