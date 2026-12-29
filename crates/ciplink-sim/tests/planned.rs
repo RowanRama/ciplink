@@ -258,6 +258,26 @@ fn together_takes_bits_and_never_splits() {
 }
 
 #[test]
+fn together_never_splits_whatever_was_read_before() {
+    let sim = plant();
+    let plain = ["Big1", "Big1.Motor"];
+    let tags = ["Big1", "Big1.Motor.Status", "Big1.Motor.Speed"];
+    let plc = open(&sim, LogixOptions::default());
+    let cold = sent(&sim, &plc, &tags, &["Big1.Motor"]);
+    assert_eq!(cold.1.0, 1);
+
+    // both calls ask the planner for `Big1` and `Big1.Motor`, only one of them needs the motor in one reply
+    let plc = open(&sim, LogixOptions::default());
+    let (_, counts) = sent(&sim, &plc, &plain, &[]);
+    assert_eq!(counts.0, 0, "the motor comes out of the fragmented read");
+    let warm = sent(&sim, &plc, &tags, &["Big1.Motor"]);
+    assert_eq!(warm, cold);
+    // nor does the plan for `together` replace the cheaper one
+    let (_, counts) = sent(&sim, &plc, &plain, &[]);
+    assert_eq!(counts.0, 0);
+}
+
+#[test]
 fn a_structure_refused_whole_is_read_by_its_members_and_not_tried_again() {
     let sim = plant();
     let plc = open(&sim, LogixOptions::default());

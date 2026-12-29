@@ -4,7 +4,9 @@
 
 - Node.js: the first release on npm, as `@ciplink/node` (npm does not accept the name `ciplink`): `npm install
   @ciplink/node`, `import { LogixDriver } from '@ciplink/node'`. The Node-RED nodes, `node-red-contrib-ciplink`, are on
-  npm too. Nothing else changed since 0.4.1.
+  npm too.
+- :bug: Logix: `read_planned` with `together` could take a structure's members from a read split over several replies,
+  if the same tags had been read before without `together`. The plan kept for them was used again.
 
 ## ciplink 0.4.2
 
