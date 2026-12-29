@@ -5,11 +5,11 @@ Modbus TCP and RTU, Siemens S7-1500 / S7-1200 (S7comm-plus) and classic S7, and 
 TypeScript types.
 
 ```sh
-npm install ciplink
+npm install @ciplink/node
 ```
 
 ```ts
-import { LogixDriver } from 'ciplink'
+import { LogixDriver } from '@ciplink/node'
 
 const plc = new LogixDriver('192.0.2.10')
 await plc.open()

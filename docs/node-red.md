@@ -144,4 +144,4 @@ npm test
 ```
 
 A release packs `node-red-contrib-ciplink-<version>.tgz` with the dependency set to `ciplink` of the same version,
-and publishes it to npm after the `ciplink` package when the `NPM_TOKEN` secret is set.
+and publishes it to npm after the `@ciplink/node` package when the `NPM_TOKEN` secret is set.

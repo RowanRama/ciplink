@@ -13,7 +13,7 @@ The Rust core is exposed as a C ABI (`crates/ciplink-ffi`, library `ciplink`, he
 
 All of them drive the same core as the Python package, so requests on the wire are the same byte for byte.
 
-The Node.js binding (`bindings/node`, npm package `ciplink`) does not use the C ABI: it is a napi-rs addon
+The Node.js binding (`bindings/node`, npm package `@ciplink/node`) does not use the C ABI: it is a napi-rs addon
 (`crates/ciplink-node`) on the Rust core with a TypeScript wrapper. See `bindings/node/README.md` and `docs/node.md`.
 
 ## Building

@@ -1,9 +1,14 @@
 # Release History
 
+## ciplink 0.4.3
+
+- Node.js: the first release on npm, as `@ciplink/node` (npm does not accept the name `ciplink`): `npm install
+  @ciplink/node`, `import { LogixDriver } from '@ciplink/node'`. The Node-RED nodes, `node-red-contrib-ciplink`, are on
+  npm too. Nothing else changed since 0.4.1.
+
 ## ciplink 0.4.2
 
-- Node.js: the first release on npm. The prebuilt addons are in `@ciplink/node-<platform>` packages, which
-  `npm install ciplink` picks from by itself. Nothing else changed since 0.4.1.
+- Packaging only: nothing changed since 0.4.1.
 
 ## ciplink 0.4.1
 

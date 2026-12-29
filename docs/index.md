@@ -66,7 +66,7 @@ flowchart LR
 === "Node.js"
 
     ```sh
-    npm install ciplink
+    npm install @ciplink/node
     ```
 
     Node.js 18 or later, with TypeScript types. The prebuilt addon for Windows x64, Linux x64 and arm64, and macOS
@@ -167,7 +167,7 @@ that tag's result rather than thrown, so one bad tag never fails a whole batch.
 === "Node.js"
 
     ```ts
-    import { LogixDriver } from 'ciplink'
+    import { LogixDriver } from '@ciplink/node'
 
     const plc = new LogixDriver('192.0.2.10')
     await plc.open()
@@ -237,7 +237,7 @@ The C, C++, C#, Go and Java examples in this wiki are fragments: put them inside
 - Source: [github.com/RowanRama/ciplink](https://github.com/RowanRama/ciplink)
 - Packages: [PyPI](https://pypi.org/project/ciplink/), [crates.io](https://crates.io/crates/ciplink),
   [NuGet](https://www.nuget.org/packages/Ciplink), [Maven Central](https://central.sonatype.com/artifact/io.github.rowanrama/ciplink),
-  [npm](https://www.npmjs.com/package/ciplink), [GitHub releases](https://github.com/RowanRama/ciplink/releases)
+  [npm](https://www.npmjs.com/package/@ciplink/node), [GitHub releases](https://github.com/RowanRama/ciplink/releases)
 
 ## Third-party licences
 

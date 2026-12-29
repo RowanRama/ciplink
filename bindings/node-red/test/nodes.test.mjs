@@ -169,7 +169,7 @@ describe('ciplink nodes', function () {
 
   it('subscribe: a subscribe that fails later is reported on the node, not thrown', async function () {
     const { EventEmitter } = await import('node:events')
-    const { LogixDriver } = require('ciplink')
+    const { LogixDriver } = require('@ciplink/node')
     const original = LogixDriver.prototype.subscribe
     // stands in for a subscribe the PLC refuses after the call returned (an OPC UA server out of subscriptions)
     let sub = null

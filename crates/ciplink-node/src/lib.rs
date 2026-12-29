@@ -1,4 +1,4 @@
-//! The Node.js addon of the npm package `ciplink` (bindings/node), built with napi-rs directly on the Rust core.
+//! The Node.js addon of the npm package `@ciplink/node` (bindings/node), built with napi-rs directly on the Rust core.
 //!
 //! This is the thin native layer; the package's TypeScript (`bindings/node/src`) wraps it in the public API
 //! (driver classes, `EventEmitter` events, async iterators, `AbortSignal`, `CiplinkError`).

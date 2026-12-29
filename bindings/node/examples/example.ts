@@ -1,7 +1,7 @@
 // Reads, writes and subscribes to a Logix controller; `npm run typecheck` type-checks it against the built package.
 // Run it (after `npm run build`) with a controller or `ciplink-sim` at the given path:
 //   node --experimental-strip-types examples/example.ts 127.0.0.1:44818
-import { CiplinkError, LogixDriver, type Changes, type Tag } from 'ciplink'
+import { CiplinkError, LogixDriver, type Changes, type Tag } from '@ciplink/node'
 
 async function main(path: string): Promise<void> {
   const plc = new LogixDriver(path, { socketTimeout: 2000, reconnectMin: 200 })
