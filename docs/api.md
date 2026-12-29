@@ -9,7 +9,7 @@ API is documented and how its calls map to the others.
 | C# | [`Ciplink`](https://www.nuget.org/packages/Ciplink) on NuGet | XML documentation in the package (shown by IntelliSense) |
 | Go | `github.com/RowanRama/ciplink/bindings/go` (cgo over the C library) | [Go](go.md) and the package's doc comments (`go doc`) |
 | Java | `io.github.rowanrama:ciplink` on Maven Central | [Java](java.md), and the Javadoc in the package |
-| Node.js | [`ciplink`](https://www.npmjs.com/package/ciplink) on npm, napi-rs on the Rust core | [Node.js](node.md), and the TypeScript types in the package |
+| Node.js | [`@ciplink/node`](https://www.npmjs.com/package/@ciplink/node) on npm, napi-rs on the Rust core | [Node.js](node.md), and the TypeScript types in the package |
 | C++ | `ciplink.hpp`, header-only C++17 | the comments in [`ciplink.hpp`](https://github.com/RowanRama/ciplink/blob/main/bindings/cpp/include/ciplink.hpp) |
 | C | `ciplink.h` and the libraries in the `ciplink-ffi` archives of each [release](https://github.com/RowanRama/ciplink/releases) | the comments in [`ciplink.h`](https://github.com/RowanRama/ciplink/blob/main/crates/ciplink-ffi/include/ciplink.h) |
 | Python | [`ciplink`](https://pypi.org/project/ciplink/) on PyPI | [Python API](api-python.md) |

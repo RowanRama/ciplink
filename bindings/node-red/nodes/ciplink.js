@@ -1,6 +1,6 @@
 // The ciplink nodes: the config node "ciplink-plc" (one shared driver per PLC, closed on redeploy) and the
 // "ciplink read", "ciplink write" and "ciplink subscribe" nodes that use it. See docs/node-red.md.
-const ciplink = require('ciplink')
+const ciplink = require('@ciplink/node')
 
 // how long the config node waits before trying a failed open again; a lost link reconnects in the driver itself
 const RETRY_MS = 5000

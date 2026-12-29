@@ -58,7 +58,7 @@ flowchart LR
 | 🟣 **C# / .NET 8+** | `dotnet add package Ciplink` |
 | ☕ **Java 11+** | Maven `io.github.rowanrama:ciplink` (see [Java](https://rowanrama.github.io/ciplink/java/)) |
 | 🐹 **Go 1.21+** | `go get github.com/RowanRama/ciplink/bindings/go` (cgo, with the C library of a release; see [Go](https://rowanrama.github.io/ciplink/go/)) |
-| 🟢 **Node.js 18+** | `npm install ciplink` |
+| 🟢 **Node.js 18+** | `npm install @ciplink/node` |
 | 🔴 **Node-RED 3+** | `npm install node-red-contrib-ciplink` in `~/.node-red`, or **Manage palette** |
 | ⚙️ **C / C++** | `ciplink.h`, `ciplink.hpp` and prebuilt libraries on the [releases page](https://github.com/RowanRama/ciplink/releases) |
 

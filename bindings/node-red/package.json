@@ -1,6 +1,6 @@
 {
   "name": "node-red-contrib-ciplink",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Node-RED nodes for PLCs: Allen-Bradley Logix and SLC, Modbus TCP, Siemens S7comm-plus and classic S7, and OPC UA, on the ciplink driver",
   "license": "MIT",
   "author": "Rowan Ramamurthy",
@@ -22,7 +22,7 @@
     }
   },
   "dependencies": {
-    "ciplink": "file:../node"
+    "@ciplink/node": "file:../node"
   },
   "scripts": {
     "test": "mocha --timeout 30000 \"test/*.test.mjs\""

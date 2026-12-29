@@ -1,6 +1,6 @@
 # Node.js
 
-The npm package `ciplink` is a native Node.js addon built with [napi-rs](https://napi.rs) directly on the Rust core
+The npm package `@ciplink/node` is a native Node.js addon built with [napi-rs](https://napi.rs) directly on the Rust core
 (not on the C library), wrapped in an idiomatic TypeScript API: promises, `EventEmitter` events, async iterators,
 `AbortSignal` and a typed `CiplinkError`. It covers every driver: Logix, SLC, plain CIP, Modbus TCP and RTU,
 S7comm-plus, classic S7 and the OPC UA client, plus trends, the tag server and the adapter.
@@ -8,7 +8,7 @@ S7comm-plus, classic S7 and the OPC UA client, plus trends, the tag server and t
 ## Getting started
 
 ```sh
-npm install ciplink
+npm install @ciplink/node
 ```
 
 Node.js 18 or later (N-API 8). The package ships TypeScript types. Prebuilt native addons come as optional platform
@@ -16,7 +16,7 @@ packages, one of which npm installs for you: `@ciplink/node-win32-x64-msvc`, `@c
 `@ciplink/node-linux-arm64-gnu` and `@ciplink/node-darwin-arm64`. On any other platform, build from source (below).
 
 ```ts
-import { LogixDriver } from 'ciplink'
+import { LogixDriver } from '@ciplink/node'
 
 const plc = new LogixDriver('192.0.2.10')
 await plc.open()
@@ -26,7 +26,7 @@ await plc.write({ Counter: 0, 'Tank.Setpoint': 75.5 })
 await plc.close()
 ```
 
-CommonJS works too: `const { LogixDriver } = require('ciplink')`.
+CommonJS works too: `const { LogixDriver } = require('@ciplink/node')`.
 
 ## Reading and writing
 
@@ -74,7 +74,7 @@ A write's result echoes the value in the form it was given: a `number` written c
 === "Logix"
 
     ```ts
-    import { LogixDriver } from 'ciplink'
+    import { LogixDriver } from '@ciplink/node'
     const plc = new LogixDriver('192.0.2.10/0', { initProgramTags: false })
     await plc.open()
     await plc.read('Program:Main.Speed')
@@ -87,7 +87,7 @@ A write's result echoes the value in the form it was given: a `number` written c
 === "SLC / MicroLogix"
 
     ```ts
-    import { SlcDriver } from 'ciplink'
+    import { SlcDriver } from '@ciplink/node'
     const slc = new SlcDriver('192.0.2.20')
     await slc.open()
     await slc.read(['N7:0', 'F8:1{4}', 'B3:0/2'])
@@ -97,7 +97,7 @@ A write's result echoes the value in the form it was given: a `number` written c
 === "Plain CIP"
 
     ```ts
-    import { CipDriver } from 'ciplink'
+    import { CipDriver } from '@ciplink/node'
     const devices = await CipDriver.discover()
     const cip = new CipDriver('192.0.2.30')
     await cip.open()
@@ -108,7 +108,7 @@ A write's result echoes the value in the form it was given: a `number` written c
 === "Modbus"
 
     ```ts
-    import { ModbusDriver } from 'ciplink'
+    import { ModbusDriver } from '@ciplink/node'
     const mb = new ModbusDriver('tcp://192.0.2.40?unit=1', { mapFile: 'pumps.csv' })
     // RTU: 'rtu://COM3?baud=19200&parity=E', RTU over TCP: 'rtu+tcp://192.0.2.41:4001'
     await mb.open()
@@ -119,7 +119,7 @@ A write's result echoes the value in the form it was given: a `number` written c
 === "S7-1500 / S7-1200"
 
     ```ts
-    import { S7PlusDriver } from 'ciplink'
+    import { S7PlusDriver } from '@ciplink/node'
     const plc = new S7PlusDriver('192.0.2.50', { tlsFingerprint: 'AB:CD:...' })
     await plc.open()
     await plc.read(['Line1.Conveyor.Speed', 'Line1.Items[3]'])
@@ -129,7 +129,7 @@ A write's result echoes the value in the form it was given: a `number` written c
 === "Classic S7"
 
     ```ts
-    import { S7Driver } from 'ciplink'
+    import { S7Driver } from '@ciplink/node'
     const plc = new S7Driver('192.0.2.60', { rack: 0, slot: 2 })
     await plc.open()
     await plc.read(['DB1.DBD4:REAL', 'MW10', 'I0.1'])
@@ -138,7 +138,7 @@ A write's result echoes the value in the form it was given: a `number` written c
 === "OPC UA"
 
     ```ts
-    import { OpcUaDriver } from 'ciplink'
+    import { OpcUaDriver } from '@ciplink/node'
     const ua = new OpcUaDriver('opc.tcp://192.0.2.70:4840', { securityPolicy: 'Basic256Sha256', securityMode: 'SignAndEncrypt' })
     await ua.open()
     await ua.read('ns=2;s=Line1.Speed')
@@ -210,7 +210,7 @@ await plc.read('Speed', { signal: AbortSignal.timeout(500) })
 A whole-call failure rejects with a `CiplinkError`:
 
 ```ts
-import { CiplinkError } from 'ciplink'
+import { CiplinkError } from '@ciplink/node'
 try {
   await plc.open()
 } catch (e) {
@@ -231,7 +231,7 @@ them. `maxQueue` and `requestDeadline` bound the queue.
 The native library's log, the `hexDump` frames included, goes to a callback:
 
 ```ts
-import { LogLevel, setLogCallback } from 'ciplink'
+import { LogLevel, setLogCallback } from '@ciplink/node'
 setLogCallback((level, target, message) => console.log(LogLevel[level], target, message), LogLevel.Debug)
 const plc = new LogixDriver('192.0.2.10', { hexDump: true })   // target 'ciplink::traffic'
 setLogCallback(null)                                          // off
@@ -252,9 +252,9 @@ The callback runs on the JavaScript thread, after the record was logged, and nev
 
 ## How the native library is found and packaged
 
-`ciplink` contains the JavaScript, the types and a loader generated by napi-rs. At `require` the loader picks the
+`@ciplink/node` contains the JavaScript, the types and a loader generated by napi-rs. At `require` the loader picks the
 addon for the platform: a `ciplink.<platform>.node` file next to it (a source build), else the optional package
-`ciplink-<platform>` npm installed (`NAPI_RS_NATIVE_LIBRARY_PATH` overrides both). It then checks the addon's ABI
+`@ciplink/node-<platform>` npm installed (`NAPI_RS_NATIVE_LIBRARY_PATH` overrides both). It then checks the addon's ABI
 version against the JavaScript's and throws a `CiplinkError` (`unsupported`) on a mismatch, so a stale addon fails
 at load rather than on a call.
 
