@@ -218,6 +218,7 @@ A version tag runs `.github/workflows/release.yml`, which publishes everything:
 | `go` | the Go module, built and vetted against the released Linux library; its source as the `go-module` artifact | the tag `bindings/go/vX.Y.Z`, pushed with the `GO_TAG_TOKEN` secret (environment `go`), then fetched once through proxy.golang.org |
 | `maven` | the `io.github.rowanrama:ciplink` jar with the native library of every platform under JNA's resource prefixes (`win32-x86-64/`, `linux-x86-64/`, ...), kept as the `maven-jar` artifact | Maven Central (environment `maven-central`), only once its secrets exist |
 | `node`, `npm` | the Node.js addon (`crates/ciplink-node`) for win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu and darwin-arm64, each in its optional package `@ciplink/node-<platform>`, and the `ciplink` package | npm, with the `NPM_TOKEN` secret of the environment `npm`; without it the packages are built and checked but not published |
+| `mac` | the macOS part of `wheels`, `ffi` and `node` in one job, so a release waits for a single macOS runner | with theirs |
 | `node-red` | the Node-RED nodes' tarball `node-red-contrib-ciplink-<version>.tgz` (its `ciplink` dependency set to the same version), published after `ciplink` | npm, with the same `NPM_TOKEN`; without it the tarball is packed and kept as a workflow artifact |
 
 Each publishing job waits for every wheel to build and pass its tests.  To release:

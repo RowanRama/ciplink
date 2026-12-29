@@ -54,7 +54,6 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64, manylinux: "2_28", test: true }
           - { os: ubuntu-latest, target: x86_64, manylinux: musllinux_1_2 }
           - { os: ubuntu-latest, target: aarch64, manylinux: musllinux_1_2 }
-          - { os: macos-latest, target: universal2-apple-darwin, test: true }
           - { os: windows-latest, target: x64, test: true }
     runs-on: ${{ matrix.os }}
     steps:
@@ -94,7 +93,7 @@ jobs:
           path: dist/
 
   pypi:
-    needs: [wheels, sdist]
+    needs: [wheels, mac, sdist]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -108,7 +107,7 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
 
   crates:
-    needs: [wheels, sdist]
+    needs: [wheels, mac, sdist]
     runs-on: ubuntu-latest
     environment: crates
     permissions:
@@ -145,8 +144,6 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, rid: linux-x64, shared: libciplink.so, static: libciplink.a }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, rid: linux-arm64, shared: libciplink.so, static: libciplink.a }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, rid: win-x64, shared: ciplink.dll, static: ciplink.lib, import: ciplink.dll.lib }
-          - { os: macos-latest, target: aarch64-apple-darwin, rid: osx-arm64, shared: libciplink.dylib, static: libciplink.a }
-          - { os: macos-latest, target: x86_64-apple-darwin, rid: osx-x64, shared: libciplink.dylib, static: libciplink.a }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -159,25 +156,7 @@ jobs:
       - name: cargo build
         run: cargo build --release -p ciplink-ffi -p ciplink-server --target ${{ matrix.target }}
       - name: Package
-        run: |
-          built="target/${{ matrix.target }}/release"
-          name="ciplink-ffi-${GITHUB_REF_NAME}-${{ matrix.rid }}"
-          mkdir -p "out/$name/include" "out/$name/lib" "out/runtimes/${{ matrix.rid }}/native"
-          cp crates/ciplink-ffi/include/ciplink.h "out/$name/include/"
-          cp LICENSE "out/$name/"
-          printf '%s\n' "ciplink $GITHUB_REF_NAME C library. Documentation: https://rowanrama.github.io/ciplink/" \
-            "It includes async-opcua (MPL-2.0); its source is at https://github.com/freeopcua/async-opcua and https://crates.io/crates/async-opcua." > "out/$name/README.txt"
-          for f in ${{ matrix.shared }} ${{ matrix.static }} ${{ matrix.import }}; do cp "$built/$f" "out/$name/lib/"; done
-          cp "$built/${{ matrix.shared }}" "out/runtimes/${{ matrix.rid }}/native/"
-          server="ciplink-server-${GITHUB_REF_NAME}-${{ matrix.rid }}"
-          exe=""
-          [ "$RUNNER_OS" = Windows ] && exe=.exe
-          mkdir -p "out/$server"
-          cp "$built/ciplink-server$exe" crates/ciplink-server/README.md LICENSE "out/$server/"
-          cd out
-          for archive in "$name" "$server"; do
-            if [ "$RUNNER_OS" = Windows ]; then 7z a "$archive.zip" "$archive" >/dev/null; else tar -czf "$archive.tar.gz" "$archive"; fi
-          done
+        run: bash .github/scripts/package-ffi.sh ${{ matrix.target }} ${{ matrix.rid }} ${{ matrix.shared }} ${{ matrix.static }} ${{ matrix.import }}
       - uses: actions/upload-artifact@v7
         with:
           name: ffi-${{ matrix.rid }}
@@ -188,7 +167,7 @@ jobs:
           if-no-files-found: error
 
   nuget:
-    needs: [ffi, wheels, sdist]
+    needs: [ffi, wheels, mac, sdist]
     runs-on: ubuntu-latest
     environment: nuget
     permissions:
@@ -227,7 +206,7 @@ jobs:
   # the released Linux library and keeps its source as an artifact; it pushes the module tag only when the
   # GO_TAG_TOKEN secret is set (a token that may push tags to this repository), so it is inert until then.
   go:
-    needs: [ffi, wheels, sdist]
+    needs: [ffi, wheels, mac, sdist]
     runs-on: ubuntu-latest
     environment: go
     permissions:
@@ -279,7 +258,7 @@ jobs:
   # io.github.rowanrama namespace), MAVEN_GPG_PRIVATE_KEY (an armored private key whose public key is on a key server)
   # and MAVEN_GPG_PASSPHRASE. See "Releasing" in CONTRIBUTING.md.
   maven:
-    needs: [ffi, wheels, sdist]
+    needs: [ffi, wheels, mac, sdist]
     runs-on: ubuntu-latest
     environment: maven-central
     env:
@@ -341,7 +320,6 @@ jobs:
           - { os: windows-latest, target: x86_64-pc-windows-msvc, platform: win32-x64-msvc }
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, platform: linux-x64-gnu, js: true }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, platform: linux-arm64-gnu }
-          - { os: macos-latest, target: aarch64-apple-darwin, platform: darwin-arm64 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -375,11 +353,66 @@ jobs:
             bindings/node/native/index.d.ts
           if-no-files-found: error
 
+  # everything for macOS in one job, so a release waits for one macOS runner, which GitHub is often short of: the
+  # universal wheel, the C library and ciplink-server for both CPUs, and the Node.js addon
+  mac:
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: universal2-apple-darwin
+          args: --release --out dist
+      - name: Install the wheel and run the public-API tests
+        run: |
+          python -m pip install pytest
+          python -m pip install ciplink --no-index --find-links dist --only-binary :all:
+          python -m pytest tests/offline -q -p no:cacheprovider
+      - name: Build and package the C library and ciplink-server
+        run: |
+          for pair in aarch64-apple-darwin:osx-arm64 x86_64-apple-darwin:osx-x64; do
+            cargo build --release -p ciplink-ffi -p ciplink-server --target "${pair%%:*}"
+            bash .github/scripts/package-ffi.sh "${pair%%:*}" "${pair#*:}" libciplink.dylib libciplink.a
+          done
+      - name: Build the Node.js addon, load it and check its ABI
+        working-directory: bindings/node
+        run: |
+          npm ci
+          npm run build -- --target aarch64-apple-darwin
+          node -e "console.log(require('.').version())"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ffi-osx
+          path: |
+            out/*.tar.gz
+            out/runtimes/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: node-darwin-arm64
+          path: bindings/node/native/ciplink.darwin-arm64.node
+          if-no-files-found: error
+
   # npm: one optional package per platform (@ciplink/node-win32-x64-msvc, ...) and ciplink itself, which depends on them.
   # Inert until the maintainer adds the NPM_TOKEN secret (an npm automation token) to the `npm` environment: without
   # it the packages are still assembled and checked, and nothing is published.
   npm:
-    needs: [node, wheels, sdist]
+    needs: [node, wheels, mac, sdist]
     runs-on: ubuntu-latest
     environment: npm
     defaults:
@@ -474,7 +507,7 @@ jobs:
         run: npm publish node-red-contrib-ciplink-*.tgz --access public
 
   github-release:
-    needs: [ffi, pypi]
+    needs: [ffi, mac, pypi]
     runs-on: ubuntu-latest
     permissions:
       contents: write
