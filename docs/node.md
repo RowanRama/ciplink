@@ -12,8 +12,8 @@ npm install ciplink
 ```
 
 Node.js 18 or later (N-API 8). The package ships TypeScript types. Prebuilt native addons come as optional platform
-packages, one of which npm installs for you: `ciplink-win32-x64-msvc`, `ciplink-linux-x64-gnu`,
-`ciplink-linux-arm64-gnu` and `ciplink-darwin-arm64`. On any other platform, build from source (below).
+packages, one of which npm installs for you: `@ciplink/node-win32-x64-msvc`, `@ciplink/node-linux-x64-gnu`,
+`@ciplink/node-linux-arm64-gnu` and `@ciplink/node-darwin-arm64`. On any other platform, build from source (below).
 
 ```ts
 import { LogixDriver } from 'ciplink'
