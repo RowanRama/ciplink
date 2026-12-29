@@ -1,5 +1,10 @@
 # Release History
 
+## ciplink 0.4.2
+
+- Node.js: the first release on npm. The prebuilt addons are in `@ciplink/node-<platform>` packages, which
+  `npm install ciplink` picks from by itself. Nothing else changed since 0.4.1.
+
 ## ciplink 0.4.1
 
 - :sparkles: S7comm-plus: a STRUCT declared inline in a UDT or data block (not as a UDT of its own) has a type name

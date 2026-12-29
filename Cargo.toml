@@ -4,7 +4,7 @@ members = ["crates/ciplink", "crates/ciplink-sim", "crates/ciplink-py", "crates/
 exclude = ["fuzz"]  # cargo-fuzz targets, built with nightly
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"

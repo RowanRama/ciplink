@@ -375,7 +375,7 @@ jobs:
             bindings/node/native/index.d.ts
           if-no-files-found: error
 
-  # npm: one optional package per platform (ciplink-win32-x64-msvc, ...) and ciplink itself, which depends on them.
+  # npm: one optional package per platform (@ciplink/node-win32-x64-msvc, ...) and ciplink itself, which depends on them.
   # Inert until the maintainer adds the NPM_TOKEN secret (an npm automation token) to the `npm` environment: without
   # it the packages are still assembled and checked, and nothing is published.
   npm:
@@ -387,6 +387,8 @@ jobs:
         working-directory: bindings/node
     env:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # setup-node replaces an empty NODE_AUTH_TOKEN with a placeholder, so the steps check this instead
+      HAS_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
@@ -414,20 +416,23 @@ jobs:
           done
           npm pack --dry-run
       - name: No NPM_TOKEN secret, nothing published
-        if: env.NODE_AUTH_TOKEN == ''
+        if: env.HAS_TOKEN != 'true'
         run: echo "::notice::NPM_TOKEN is not set in the npm environment; the npm packages were built but not published"
       - name: npm publish
-        if: env.NODE_AUTH_TOKEN != ''
+        if: env.HAS_TOKEN == 'true'
         run: |
+          version=$(node -p "require('./package.json').version")
           for p in win32-x64-msvc linux-x64-gnu linux-arm64-gnu darwin-arm64; do
+            # already there when a failed job is run again
+            if [ -n "$(npm view "@ciplink/node-$p@$version" version 2>/dev/null)" ]; then continue; fi
             (cd "npm/$p" && npm publish --access public)
           done
           # ciplink depends on every platform package, optionally: npm installs the one for its platform
           node -e "
             const fs = require('fs'), pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'))
-            pkg.optionalDependencies = Object.fromEntries(fs.readdirSync('npm').map((p) => ['ciplink-' + p, pkg.version]))
+            pkg.optionalDependencies = Object.fromEntries(fs.readdirSync('npm').map((p) => ['@ciplink/node-' + p, pkg.version]))
             fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n')"
-          npm publish --access public
+          if [ -z "$(npm view "ciplink@$version" version 2>/dev/null)" ]; then npm publish --access public; fi
 
   # node-red-contrib-ciplink: the tarball, its `ciplink` dependency (file:../node while developing) set to this
   # version, kept as an artifact. Published after ciplink itself, only when NPM_TOKEN is set, like the npm job.
@@ -440,6 +445,8 @@ jobs:
         working-directory: bindings/node-red
     env:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # setup-node replaces an empty NODE_AUTH_TOKEN with a placeholder, so the steps check this instead
+      HAS_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
@@ -460,10 +467,10 @@ jobs:
           path: bindings/node-red/node-red-contrib-ciplink-*.tgz
           if-no-files-found: error
       - name: No NPM_TOKEN secret, nothing published
-        if: env.NODE_AUTH_TOKEN == ''
+        if: env.HAS_TOKEN != 'true'
         run: echo "::notice::NPM_TOKEN is not set in the npm environment; node-red-contrib-ciplink was packed but not published"
       - name: npm publish
-        if: env.NODE_AUTH_TOKEN != ''
+        if: env.HAS_TOKEN == 'true'
         run: npm publish node-red-contrib-ciplink-*.tgz --access public
 
   github-release:
