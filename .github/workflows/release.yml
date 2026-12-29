@@ -357,7 +357,7 @@ jobs:
   # universal wheel, the C library and ciplink-server for both CPUs, and the Node.js addon
   mac:
     needs: version
-    runs-on: macos-latest
+    runs-on: macos-26  # macos-latest waited for hours without getting a machine
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
