@@ -1,1 +1,2 @@
 crates/ciplink/tests/fixtures/*.json linguist-generated=true -diff
+*.sh text eol=lf
